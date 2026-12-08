@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -41,6 +43,27 @@ class RelayOrchestrator:
         self.db.migrate()
         self.config.apply_persisted_settings(self.db)
         self.model_manager = model_manager or OllamaModelManager(self.config, db=self.db)
+        self._sample_import_lock = threading.RLock()
+
+    @staticmethod
+    def _plan_error_response(
+        *,
+        project_id: Optional[int],
+        error: str,
+        error_category: str = "PLANNING_FAILED",
+        plan_version_id: Optional[int] = None,
+        run_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "FAILED",
+            "project_id": project_id,
+            "plan_version_id": plan_version_id,
+            "version_number": None,
+            "run_id": run_id,
+            "error": error,
+            "error_category": error_category,
+        }
 
     # --- Job helpers ---
     def create_job(self, job_type: str, project_id: Optional[int] = None, idempotency_key: Optional[str] = None) -> Tuple[bool, str, Dict[str, Any]]:
@@ -53,7 +76,6 @@ class RelayOrchestrator:
                     return False, d["id"], d
         jid = f"job_{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
-        _emit("persisting_plan", 93, "Persisting plan version, requirements, allocations, and forecasts")
         with self.db.write() as conn:
             conn.execute(
                 "INSERT INTO processing_jobs (id, project_id, job_type, status, progress_pct, current_step, request_idempotency_key, created_at, updated_at) VALUES (?, ?, ?, 'IN_PROGRESS', 10, 'Initializing', ?, ?, ?)",
@@ -263,6 +285,7 @@ class RelayOrchestrator:
         use_cache: bool = True,
         model_override: Optional[str] = None,
         progress_callback: Optional[Callable[[str, int, str], None]] = None,
+        use_llm: bool = True,
     ) -> Dict[str, Any]:
         def _emit(stage: str, pct: int, msg: str) -> None:
             if progress_callback is not None:
@@ -272,10 +295,25 @@ class RelayOrchestrator:
                     pass
 
         run_id = f"plan_{uuid.uuid4().hex[:10]}"
+        with self.db.read() as conn:
+            proj_exists = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj_exists:
+            return self._plan_error_response(
+                project_id=project_id,
+                error=f"Project #{project_id} not found.",
+                error_category="NOT_FOUND",
+                run_id=run_id,
+            )
+
         _emit("format_validation", 12, f"Validating uploaded {'clarification reply' if is_clarification_reply else 'brief'} '{filename}'")
         v = validate_upload_bytes(filename, raw_bytes, self.config, override_doc_type="clarification_reply" if is_clarification_reply else "client_brief")
         if not v.is_valid:
-            return {"ok": False, "error": v.error_message}
+            return self._plan_error_response(
+                project_id=project_id,
+                error=v.error_message or "Invalid upload payload.",
+                error_category="INVALID_UPLOAD",
+                run_id=run_id,
+            )
 
         _emit("text_extraction", 20, f"Extracting text and metadata from '{filename}'")
         text_content = ""
@@ -283,7 +321,12 @@ class RelayOrchestrator:
         if v.mime_type == "application/pdf":
             pages, meta, err = extract_pdf_pages(raw_bytes, self.config)
             if err:
-                return {"ok": False, "error": err}
+                return self._plan_error_response(
+                    project_id=project_id,
+                    error=err,
+                    error_category="PDF_EXTRACTION_FAILED",
+                    run_id=run_id,
+                )
             pages = enrich_pdf_pages_with_selective_ocr(raw_bytes, pages, config=self.config, model_manager=self.model_manager)
             text_content = "\n\n".join(p.extracted_text for p in pages if p.extracted_text)
             pages_meta = [{"page_number": p.page_number, "method": p.extraction_method, "review_status": p.review_status, "warnings": p.warnings} for p in pages]
@@ -411,6 +454,7 @@ class RelayOrchestrator:
             model_override=model_override,
             source_texts_by_doc_id=source_texts_by_doc_id,
             progress_callback=progress_callback,
+            use_llm=use_llm,
         )
 
         record_agent_trace(
@@ -447,7 +491,12 @@ class RelayOrchestrator:
                 source_document_id=doc_id, evidence_quote=text_content[:240],
                 idempotency_key=f"plan_fail:{doc_id}",
             )
-            return {"ok": False, "error": plan_res.get("error_message"), "error_category": plan_res.get("error_category")}
+            return self._plan_error_response(
+                project_id=project_id,
+                error=str(plan_res.get("error_message") or "Planner extraction failed."),
+                error_category=str(plan_res.get("error_category") or "PLANNING_FAILED"),
+                run_id=run_id,
+            )
 
         p_out = plan_res["planner_output"]
         alloc = plan_res["allocation"]
@@ -510,6 +559,7 @@ class RelayOrchestrator:
             "forecast": forecast["grand_total_paise"],
         })
 
+        _emit("persisting_plan", 93, "Persisting plan version, requirements, allocations, and forecasts")
         with self.db.write() as conn:
             # Update client contact & project metadata from verified brief fields
             if p_out.contact_email.value or p_out.contact_name.value:
@@ -802,6 +852,7 @@ class RelayOrchestrator:
                 model_manager=self.model_manager,
                 policy_version=str(policy.get("version_tag")),
                 allow_fallback=self.config.allow_deterministic_fallback,
+                use_llm=use_llm,
             )
             if dr["ok"] and dr.get("draft"):
                 _, draft_id = create_draft(
@@ -831,6 +882,7 @@ class RelayOrchestrator:
                 model_manager=self.model_manager,
                 policy_version=str(policy.get("version_tag")),
                 allow_fallback=self.config.allow_deterministic_fallback,
+                use_llm=use_llm,
             )
             if dr_al["ok"] and dr_al.get("draft"):
                 create_draft(
@@ -881,13 +933,28 @@ class RelayOrchestrator:
         with self.db.read() as conn:
             pv = conn.execute("SELECT * FROM plan_versions WHERE id = ? AND project_id = ?", (plan_version_id, project_id)).fetchone()
             if not pv:
-                return {"ok": False, "error": "Plan version not found."}
+                return self._plan_error_response(
+                    project_id=project_id,
+                    plan_version_id=plan_version_id,
+                    error="Plan version not found.",
+                    error_category="NOT_FOUND",
+                )
             if pv["status"] in {"ACTIVE", "APPROVED", "SUPERSEDED"}:
-                return {"ok": False, "error": "Cannot re-extract an immutable approved/active plan version in place."}
+                return self._plan_error_response(
+                    project_id=project_id,
+                    plan_version_id=plan_version_id,
+                    error="Cannot re-extract an immutable approved/active plan version in place.",
+                    error_category="IMMUTABLE_PLAN",
+                )
             doc_id = pv["source_document_id"]
             doc = conn.execute("SELECT * FROM source_documents WHERE id = ?", (doc_id,)).fetchone() if doc_id else None
             if not doc:
-                return {"ok": False, "error": "Original source brief document not found for this plan version."}
+                return self._plan_error_response(
+                    project_id=project_id,
+                    plan_version_id=plan_version_id,
+                    error="Original source brief document not found for this plan version.",
+                    error_category="MISSING_SOURCE_DOCUMENT",
+                )
             doc_d = dict(doc)
         sp = Path(str(doc_d.get("storage_path") or ""))
         if sp.exists():
@@ -1727,42 +1794,175 @@ class RelayOrchestrator:
         }
 
     # --- Sample Pack Read-Only Seeding & Day Simulation ---
-    def import_sample_pack(self) -> Dict[str, Any]:
-        """Import the unmodified reference sample pack defined in relay.sample_manifest."""
-        if not SAMPLE_PACK_DIR.exists():
-            return {"ok": False, "error": f"Sample pack directory not found at {SAMPLE_PACK_DIR}"}
-
-        v_bytes = (SAMPLE_PACK_DIR / SAMPLE_PACK_MANIFEST["vendors"][1]).read_bytes()
-        vb_bytes = (SAMPLE_PACK_DIR / SAMPLE_PACK_MANIFEST["vendor_batches"][1]).read_bytes()
-        vr = self.import_vendors_csv(v_bytes, project_scope="GLOBAL")
-        vbr = self.import_vendor_batches_csv(vb_bytes, project_scope="GLOBAL")
-
-        # Read-only reference project seeding driven strictly from isolated sample_manifest.py
-        meta_a = SAMPLE_PROJECTS_META["project_A"]
-        proj_a = self.create_project(**meta_a)
-        roster_bytes = (SAMPLE_PACK_DIR / SAMPLE_PACK_MANIFEST["roster_NL01"][1]).read_bytes()
-        rr = self.import_roster_csv(int(proj_a["id"]), roster_bytes)
-        ba_logical, ba_actual = SAMPLE_PACK_MANIFEST["brief_A"]
-        ba_bytes = (SAMPLE_PACK_DIR / ba_actual).read_bytes()
+    def _find_existing_sample_plan(self, project_id: int, brief_sha256: str) -> Optional[Dict[str, Any]]:
+        """Return existing valid plan_version row if the project already has an active or matching seeded plan."""
         with self.db.read() as conn:
-            has_a_active = conn.execute("SELECT active_plan_version_id FROM projects WHERE id = ?", (proj_a["id"],)).fetchone()["active_plan_version_id"]
-        plan_a = None
-        if not has_a_active:
-            plan_a = self.ingest_brief_and_plan(project_id=int(proj_a["id"]), filename=ba_logical, raw_bytes=ba_bytes)
+            proj = conn.execute("SELECT active_plan_version_id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if proj and proj["active_plan_version_id"]:
+                pv = conn.execute(
+                    "SELECT id, status, version_number FROM plan_versions WHERE id = ? AND project_id = ?",
+                    (proj["active_plan_version_id"], project_id),
+                ).fetchone()
+                if pv and str(pv["status"] or "").strip() and pv["status"] != "FAILED":
+                    return dict(pv)
+            pv_match = conn.execute(
+                """
+                SELECT pv.id, pv.status, pv.version_number
+                FROM plan_versions pv
+                JOIN source_documents sd ON sd.id = pv.source_document_id
+                WHERE pv.project_id = ? AND sd.sha256_hash = ? AND pv.status != 'FAILED'
+                ORDER BY pv.version_number DESC LIMIT 1
+                """,
+                (project_id, brief_sha256),
+            ).fetchone()
+            return dict(pv_match) if pv_match else None
 
-        meta_b = SAMPLE_PROJECTS_META["project_B"]
-        proj_b = self.create_project(**meta_b)
-        bb_logical, bb_actual = SAMPLE_PACK_MANIFEST["brief_B"]
-        bb_bytes = (SAMPLE_PACK_DIR / bb_actual).read_bytes()
-        plan_b = self.ingest_brief_and_plan(project_id=int(proj_b["id"]), filename=bb_logical, raw_bytes=bb_bytes)
+    @staticmethod
+    def _validate_sample_plan_contract(project_label: str, plan_res: Any) -> Tuple[str, Optional[int]]:
+        """Explicitly validate plan result contract without suppressing missing/malformed status fields."""
+        if not isinstance(plan_res, dict):
+            raise ValueError(f"{project_label} planning returned invalid response type: {type(plan_res).__name__}")
+        if not plan_res.get("ok"):
+            err = str(plan_res.get("error") or f"{project_label} planning failed.")
+            cat = str(plan_res.get("error_category") or "PLANNING_FAILED")
+            raise RuntimeError(f"{cat}: {err}")
+        raw_status = plan_res.get("status")
+        if not isinstance(raw_status, str) or not raw_status.strip() or raw_status.strip().upper() == "FAILED":
+            raise ValueError(
+                f"{project_label} planner response violated contract: missing or invalid 'status' ({raw_status!r})."
+            )
+        return raw_status.strip(), (int(plan_res["plan_version_id"]) if plan_res.get("plan_version_id") is not None else None)
 
-        return {
-            "ok": True,
-            "vendors": vr,
-            "batches": vbr,
-            "northstar": {"project_id": proj_a["id"], "roster": rr, "plan_status": plan_a["status"] if plan_a else "ALREADY_ACTIVE"},
-            "lumen": {"project_id": proj_b["id"], "plan_status": plan_b["status"] if plan_b else "UNKNOWN"},
-        }
+    def import_sample_pack(self) -> Dict[str, Any]:
+        """Import the unmodified reference sample pack defined in relay.sample_manifest atomically and idempotently."""
+        with self._sample_import_lock:
+            if not SAMPLE_PACK_DIR.exists():
+                return {
+                    "ok": False,
+                    "status": "FAILED",
+                    "rolled_back": False,
+                    "error": f"Sample pack directory not found at {SAMPLE_PACK_DIR}",
+                    "error_category": "MISSING_SAMPLE_DATA",
+                }
+
+            required_keys = ("vendors", "vendor_batches", "roster_NL01", "brief_A", "brief_B")
+            for mk in required_keys:
+                rel_path = SAMPLE_PACK_MANIFEST[mk][1]
+                if not (SAMPLE_PACK_DIR / rel_path).exists():
+                    return {
+                        "ok": False,
+                        "status": "FAILED",
+                        "rolled_back": False,
+                        "error": f"Required sample pack file missing: {rel_path}",
+                        "error_category": "MISSING_SAMPLE_DATA",
+                    }
+
+            v_bytes = (SAMPLE_PACK_DIR / SAMPLE_PACK_MANIFEST["vendors"][1]).read_bytes()
+            vb_bytes = (SAMPLE_PACK_DIR / SAMPLE_PACK_MANIFEST["vendor_batches"][1]).read_bytes()
+            roster_bytes = (SAMPLE_PACK_DIR / SAMPLE_PACK_MANIFEST["roster_NL01"][1]).read_bytes()
+            ba_logical, ba_actual = SAMPLE_PACK_MANIFEST["brief_A"]
+            ba_bytes = (SAMPLE_PACK_DIR / ba_actual).read_bytes()
+            bb_logical, bb_actual = SAMPLE_PACK_MANIFEST["brief_B"]
+            bb_bytes = (SAMPLE_PACK_DIR / bb_actual).read_bytes()
+
+            ba_sha = hashlib.sha256(ba_bytes).hexdigest()
+            bb_sha = hashlib.sha256(bb_bytes).hexdigest()
+
+            before_uploads: set[Path] = set()
+            if self.config.uploads_dir.exists():
+                before_uploads = {p for p in self.config.uploads_dir.rglob("*") if p.is_file()}
+
+            with tempfile.TemporaryDirectory(prefix="relay_sample_snap_") as snap_td:
+                snapshot_path = Path(snap_td) / "pre_import.db"
+                had_db = self.db.db_path.exists() and self.db.db_path.stat().st_size > 0
+                if had_db:
+                    self.db.snapshot_to(snapshot_path)
+
+                try:
+                    vr = self.import_vendors_csv(v_bytes, project_scope="GLOBAL")
+                    vbr = self.import_vendor_batches_csv(vb_bytes, project_scope="GLOBAL")
+
+                    meta_a = SAMPLE_PROJECTS_META["project_A"]
+                    proj_a = self.create_project(**meta_a)
+                    rr = self.import_roster_csv(int(proj_a["id"]), roster_bytes)
+
+                    existing_a = self._find_existing_sample_plan(int(proj_a["id"]), ba_sha)
+                    if existing_a is not None:
+                        plan_a_status = str(existing_a["status"])
+                        plan_a_pv_id: Optional[int] = int(existing_a["id"])
+                        a_reused = True
+                    else:
+                        plan_a = self.ingest_brief_and_plan(
+                            project_id=int(proj_a["id"]),
+                            filename=ba_logical,
+                            raw_bytes=ba_bytes,
+                            use_llm=False,
+                        )
+                        plan_a_status, plan_a_pv_id = self._validate_sample_plan_contract(meta_a["project_code"], plan_a)
+                        a_reused = False
+
+                    meta_b = SAMPLE_PROJECTS_META["project_B"]
+                    proj_b = self.create_project(**meta_b)
+                    existing_b = self._find_existing_sample_plan(int(proj_b["id"]), bb_sha)
+                    if existing_b is not None:
+                        plan_b_status = str(existing_b["status"])
+                        plan_b_pv_id: Optional[int] = int(existing_b["id"])
+                        b_reused = True
+                    else:
+                        plan_b = self.ingest_brief_and_plan(
+                            project_id=int(proj_b["id"]),
+                            filename=bb_logical,
+                            raw_bytes=bb_bytes,
+                            use_llm=False,
+                        )
+                        plan_b_status, plan_b_pv_id = self._validate_sample_plan_contract(meta_b["project_code"], plan_b)
+                        b_reused = False
+
+                    return {
+                        "ok": True,
+                        "status": "COMPLETED",
+                        "vendors": vr,
+                        "batches": vbr,
+                        "northstar": {
+                            "project_id": proj_a["id"],
+                            "roster": rr,
+                            "plan_status": plan_a_status,
+                            "plan_version_id": plan_a_pv_id,
+                            "already_imported": a_reused,
+                        },
+                        "lumen": {
+                            "project_id": proj_b["id"],
+                            "plan_status": plan_b_status,
+                            "plan_version_id": plan_b_pv_id,
+                            "already_imported": b_reused,
+                        },
+                    }
+                except Exception as exc:
+                    rolled_back = False
+                    if had_db and snapshot_path.exists():
+                        try:
+                            self.db.restore_from(snapshot_path)
+                            rolled_back = True
+                        except Exception:
+                            rolled_back = False
+                    if self.config.uploads_dir.exists():
+                        for fpath in list(self.config.uploads_dir.rglob("*")):
+                            if fpath.is_file() and fpath not in before_uploads:
+                                try:
+                                    fpath.unlink()
+                                except OSError:
+                                    pass
+                    err_msg = str(exc)
+                    err_cat = "INVALID_PLAN_RESPONSE" if isinstance(exc, ValueError) else "SAMPLE_IMPORT_FAILED"
+                    if ":" in err_msg and err_msg.split(":", 1)[0].replace("_", "").isalnum() and err_msg.split(":", 1)[0].isupper():
+                        err_cat, err_msg = [s.strip() for s in err_msg.split(":", 1)]
+                    return {
+                        "ok": False,
+                        "status": "FAILED",
+                        "rolled_back": rolled_back,
+                        "error": err_msg,
+                        "error_category": err_cat,
+                    }
 
     def run_sample_day(
         self,

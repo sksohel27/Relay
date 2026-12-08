@@ -49,6 +49,9 @@ class JobInferenceBudget:
     def elapsed_sec(self) -> float:
         return max(0.0, time.monotonic() - self.started_monotonic)
 
+    def remaining_sec(self) -> float:
+        return max(0.0, self.max_duration_sec - self.elapsed_sec())
+
     def can_call(self) -> Tuple[bool, str]:
         with self._lock:
             if self.calls_used >= self.max_calls:
@@ -1059,6 +1062,30 @@ class OllamaModelManager:
         except Exception:
             pass
 
+    def commit_validated_cache(self, response: Dict[str, Any]) -> bool:
+        """Persist an inference response to SQLite cache ONLY after downstream schema & evidence verification."""
+        if not self.db or not isinstance(response, dict) or not response.get("ok"):
+            return False
+        if response.get("cache_hit") or response.get("output_truncated"):
+            return False
+        meta = response.get("_cache_entry")
+        if not isinstance(meta, dict):
+            return False
+        clean_resp = {k: v for k, v in response.items() if k != "_cache_entry"}
+        self._cache_put(
+            key=str(meta["key"]),
+            source_hash=str(meta["source_hash"]),
+            model_id=str(meta["model_id"]),
+            model_digest=str(meta["model_digest"]),
+            prompt_version=str(meta["prompt_version"]),
+            schema_version=str(meta["schema_version"]),
+            context_hash=str(meta["context_hash"]),
+            params_hash=str(meta["params_hash"]),
+            policy_version=str(meta["policy_version"]),
+            response=clean_resp,
+        )
+        return True
+
     def _build_ollama_options(self, *, num_ctx: int, num_predict: int, temperature: float) -> Dict[str, Any]:
         cfg = self.active_config
         opts: Dict[str, Any] = {
@@ -1119,6 +1146,7 @@ class OllamaModelManager:
         use_cache: bool = True,
         model_override: Optional[str] = None,
         max_output_tokens_override: Optional[int] = None,
+        defer_cache_write: bool = False,
     ) -> Dict[str, Any]:
         """Execute a bounded, serialized structured JSON chat call against local Ollama."""
         self._stats["total_calls"] += 1
@@ -1192,7 +1220,7 @@ class OllamaModelManager:
             if cached is not None:
                 self._stats["cache_hits"] += 1
                 return {
-                    **cached,
+                    **{k: v for k, v in cached.items() if k != "_cache_entry"},
                     "cache_hit": True,
                     "is_live_llm": False,  # Distinguish cached output from fresh live inference!
                     "duration_ms": 0,
@@ -1200,7 +1228,7 @@ class OllamaModelManager:
 
         job_budget = self.active_budget
         if job_budget is not None:
-            ok_budget, budget_reason = job_budget.consume_call()
+            ok_budget, budget_reason = job_budget.can_call()
             if not ok_budget:
                 self._stats["budget_exhausted"] += 1
                 return {
@@ -1307,6 +1335,19 @@ class OllamaModelManager:
                             if send_think:
                                 payload["think"] = think_val
 
+                            if job_budget is not None:
+                                ok_call, call_err = job_budget.consume_call()
+                                if not ok_call:
+                                    self._stats["budget_exhausted"] += 1
+                                    last_err_cat = "BUDGET_EXHAUSTED"
+                                    last_err_msg = call_err
+                                    oom_on_model = False
+                                    break
+                                rem_sec = job_budget.remaining_sec()
+                                req_timeout = max(1, min(int(budget.timeout_seconds), int(rem_sec) if rem_sec >= 1.0 else 1))
+                            else:
+                                req_timeout = int(budget.timeout_seconds)
+
                             self._in_flight = {
                                 "model": model_name,
                                 "task": task_name,
@@ -1314,7 +1355,7 @@ class OllamaModelManager:
                                 "started_at": utc_now_iso(),
                             }
                             try:
-                                resp = self._http_json("/api/chat", payload, timeout=budget.timeout_seconds)
+                                resp = self._http_json("/api/chat", payload, timeout=req_timeout)
                                 ms = int((time.monotonic() - t0) * 1000)
                                 self._active_model = model_name if cfg.keep_alive_seconds > 0 else None
                                 self._stats["live_calls"] += 1
@@ -1349,18 +1390,21 @@ class OllamaModelManager:
                                     "params_used": {k: v for k, v in options.items()},
                                 }
                                 if use_cache and content and not out_truncated and model_name == target_model and attempt_ctx == budget.context_length:
-                                    self._cache_put(
-                                        key=cache_key,
-                                        source_hash=src_h,
-                                        model_id=model_name,
-                                        model_digest=result["model_digest"],
-                                        prompt_version=prompt_version,
-                                        schema_version=schema_version,
-                                        context_hash=ctx_h,
-                                        params_hash=params_hash,
-                                        policy_version=policy_version,
-                                        response=result,
-                                    )
+                                    cache_meta = {
+                                        "key": cache_key,
+                                        "source_hash": src_h,
+                                        "model_id": model_name,
+                                        "model_digest": result["model_digest"],
+                                        "prompt_version": prompt_version,
+                                        "schema_version": schema_version,
+                                        "context_hash": ctx_h,
+                                        "params_hash": params_hash,
+                                        "policy_version": policy_version,
+                                    }
+                                    if defer_cache_write:
+                                        result["_cache_entry"] = cache_meta
+                                    else:
+                                        self._cache_put(response=result, **cache_meta)
                                 return result
                             except (TimeoutError, socket.timeout):
                                 self._stats["timeouts"] += 1
@@ -1428,9 +1472,9 @@ class OllamaModelManager:
                             finally:
                                 self._in_flight = None
 
-                        if not oom_on_model:
+                        if last_err_cat == "BUDGET_EXHAUSTED" or not oom_on_model:
                             break
-                    if not oom_on_model:
+                    if last_err_cat == "BUDGET_EXHAUSTED" or not oom_on_model:
                         break
 
                 if last_err_cat == "OUT_OF_MEMORY":
@@ -1467,7 +1511,7 @@ class OllamaModelManager:
         ocr_model = cfg.model_for_task("ocr", explicit_override=model_override)
         job_budget = self.active_budget
         if job_budget is not None:
-            ok_budget, budget_reason = job_budget.consume_call()
+            ok_budget, budget_reason = job_budget.can_call()
             if not ok_budget:
                 self._stats["budget_exhausted"] += 1
                 return {
@@ -1499,6 +1543,18 @@ class OllamaModelManager:
 
                 idx = 0
                 while idx < len(attempts):
+                    if job_budget is not None:
+                        ok_call, call_err = job_budget.consume_call()
+                        if not ok_call:
+                            self._stats["budget_exhausted"] += 1
+                            last_err_cat = "BUDGET_EXHAUSTED"
+                            last_err_msg = call_err
+                            break
+                        rem_sec = job_budget.remaining_sec()
+                        req_timeout = max(1, min(int(budget.timeout_seconds), int(rem_sec) if rem_sec >= 1.0 else 1))
+                    else:
+                        req_timeout = int(budget.timeout_seconds)
+
                     ctx_len, max_out, cur_b64 = attempts[idx]
                     idx += 1
                     options: Dict[str, Any] = {
@@ -1527,7 +1583,7 @@ class OllamaModelManager:
                         "started_at": utc_now_iso(),
                     }
                     try:
-                        resp = self._http_json("/api/generate", payload, timeout=budget.timeout_seconds)
+                        resp = self._http_json("/api/generate", payload, timeout=req_timeout)
                         self._active_model = ocr_model if cfg.keep_alive_seconds > 0 else None
                         self._stats["live_calls"] += 1
                         return {

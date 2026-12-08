@@ -1,18 +1,18 @@
 {
-  "generated_at": "2026-12-08T16:49:01.901953+00:00",
+  "generated_at": "2026-12-08T18:57:38.959765+00:00",
   "platform": "linux",
   "memory_snapshot": {
     "platform": "linux",
-    "current_rss_mb": 34.97,
-    "peak_working_set_mb": 35.09,
+    "current_rss_mb": 36.18,
+    "peak_working_set_mb": 36.2,
     "memory_method": "proc_status+posix_rusage"
   },
   "ollama_live_status": "offline",
   "requested_models": null,
   "summary": {
-    "total_cases": 16,
-    "deterministic_total": 15,
-    "passed": 15,
+    "total_cases": 20,
+    "deterministic_total": 19,
+    "passed": 19,
     "failed": 0,
     "skipped_live_ollama": 1,
     "pass_rate_executed_pct": 100.0,
@@ -28,7 +28,7 @@
       "title": "Clear brief extraction & allocation (fallback parser)",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 92,
+      "duration_ms": 91,
       "details": "Extracted headcount=18, mode=on-site, Computer (CLIENT, cert=True), allocated NV-1"
     },
     {
@@ -46,7 +46,7 @@
       "title": "Multi-round clarification merges into v2",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 105,
+      "duration_ms": 104,
       "details": "Merged clarification round v1 -> v2 (NEEDS_CLARIFICATION)"
     },
     {
@@ -82,7 +82,7 @@
       "title": "WhatsApp consent YES/NO/QUESTION/UNDECIDED split",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 1,
+      "duration_ms": 0,
       "details": "4/4 consent modalities separated strictly"
     },
     {
@@ -127,7 +127,7 @@
       "title": "Unapproved send block & edit hash invalidation",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 72,
+      "duration_ms": 62,
       "details": "Blocked unapproved dispatch and invalidated approval on body edit"
     },
     {
@@ -136,7 +136,7 @@
       "title": "Account Lead & PR-05 enforcement + no double charge",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 145,
+      "duration_ms": 132,
       "details": "Blocked Coordinator on v1 & v2; enforced Account Lead + PR-05 at \u20b91,00,000 COMMITTED ABC spend (\u20b90 premature INCURRED); zero double-charging"
     },
     {
@@ -156,6 +156,42 @@
       "status": "PASSED",
       "duration_ms": 1,
       "details": "Extracted 41 chars natively from synthetic PDF (pages=1)"
+    },
+    {
+      "id": "EV-17",
+      "category": "Evidence Integrity",
+      "title": "Multi-source clarification merge without synthetic quotes",
+      "mode": "deterministic_fallback",
+      "status": "PASSED",
+      "duration_ms": 102,
+      "details": "Merged v1->v2 across 13 fields with 0 synthetic pipe concatenations and preserved source_document_id lineage"
+    },
+    {
+      "id": "EV-18",
+      "category": "Vendor Optimizer",
+      "title": "Generic provisional ranking on unseen city & tentative dates",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 2,
+      "details": "Provisional optimizer ranked timeline-aligned cert-capable local batch JT-MAR-02 #1 on unseen Jaipur cohort"
+    },
+    {
+      "id": "EV-19",
+      "category": "Performance",
+      "title": "SQLite 006 index query plans & indexed N=500 identity resolution",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 665,
+      "details": "Verified 006 index query plans (0 table scans/temp sorts) and N=500 RosterIndex (200 exact + 50 fuzzy in 596.1ms)"
+    },
+    {
+      "id": "EV-20",
+      "category": "Inference Budget",
+      "title": "Coordinated per-job LLM call & repair budget enforcement",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "JobInferenceBudget enforced hard cap (2/2 calls; blocked 3rd call & excess repair)"
     },
     {
       "id": "EV-16",
@@ -175,7 +211,7 @@
       "title": "Clear brief extraction & allocation (fallback parser)",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 92,
+      "duration_ms": 91,
       "details": "Extracted headcount=18, mode=on-site, Computer (CLIENT, cert=True), allocated NV-1"
     },
     {
@@ -193,7 +229,7 @@
       "title": "Multi-round clarification merges into v2",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 105,
+      "duration_ms": 104,
       "details": "Merged clarification round v1 -> v2 (NEEDS_CLARIFICATION)"
     },
     {
@@ -229,7 +265,7 @@
       "title": "WhatsApp consent YES/NO/QUESTION/UNDECIDED split",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 1,
+      "duration_ms": 0,
       "details": "4/4 consent modalities separated strictly"
     },
     {
@@ -274,7 +310,7 @@
       "title": "Unapproved send block & edit hash invalidation",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 72,
+      "duration_ms": 62,
       "details": "Blocked unapproved dispatch and invalidated approval on body edit"
     },
     {
@@ -283,7 +319,7 @@
       "title": "Account Lead & PR-05 enforcement + no double charge",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 145,
+      "duration_ms": 132,
       "details": "Blocked Coordinator on v1 & v2; enforced Account Lead + PR-05 at \u20b91,00,000 COMMITTED ABC spend (\u20b90 premature INCURRED); zero double-charging"
     },
     {
@@ -303,6 +339,42 @@
       "status": "PASSED",
       "duration_ms": 1,
       "details": "Extracted 41 chars natively from synthetic PDF (pages=1)"
+    },
+    {
+      "id": "EV-17",
+      "category": "Evidence Integrity",
+      "title": "Multi-source clarification merge without synthetic quotes",
+      "mode": "deterministic_fallback",
+      "status": "PASSED",
+      "duration_ms": 102,
+      "details": "Merged v1->v2 across 13 fields with 0 synthetic pipe concatenations and preserved source_document_id lineage"
+    },
+    {
+      "id": "EV-18",
+      "category": "Vendor Optimizer",
+      "title": "Generic provisional ranking on unseen city & tentative dates",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 2,
+      "details": "Provisional optimizer ranked timeline-aligned cert-capable local batch JT-MAR-02 #1 on unseen Jaipur cohort"
+    },
+    {
+      "id": "EV-19",
+      "category": "Performance",
+      "title": "SQLite 006 index query plans & indexed N=500 identity resolution",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 665,
+      "details": "Verified 006 index query plans (0 table scans/temp sorts) and N=500 RosterIndex (200 exact + 50 fuzzy in 596.1ms)"
+    },
+    {
+      "id": "EV-20",
+      "category": "Inference Budget",
+      "title": "Coordinated per-job LLM call & repair budget enforcement",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "JobInferenceBudget enforced hard cap (2/2 calls; blocked 3rd call & excess repair)"
     }
   ],
   "availability_probe": {
@@ -556,56 +628,56 @@
     {
       "trainees": 20,
       "seed_ms": 13,
-      "attendance_ingest_ms": 3,
-      "recalc_ms": 6,
+      "attendance_ingest_ms": 1,
+      "recalc_ms": 3,
       "paginated_query_ms": 2,
-      "ledger_reconcile_ms": 2,
-      "db_size_kb": 432,
-      "current_rss_mb": 35.08,
-      "peak_working_set_mb": 35.34,
-      "rss_mb": 35.08,
+      "ledger_reconcile_ms": 1,
+      "db_size_kb": 464,
+      "current_rss_mb": 36.19,
+      "peak_working_set_mb": 36.44,
+      "rss_mb": 36.19,
       "memory_method": "proc_status+posix_rusage",
       "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
     },
     {
       "trainees": 100,
-      "seed_ms": 51,
+      "seed_ms": 49,
       "attendance_ingest_ms": 3,
       "recalc_ms": 5,
       "paginated_query_ms": 2,
-      "ledger_reconcile_ms": 9,
-      "db_size_kb": 488,
-      "current_rss_mb": 35.11,
-      "peak_working_set_mb": 35.34,
-      "rss_mb": 35.11,
+      "ledger_reconcile_ms": 3,
+      "db_size_kb": 520,
+      "current_rss_mb": 36.27,
+      "peak_working_set_mb": 36.52,
+      "rss_mb": 36.27,
       "memory_method": "proc_status+posix_rusage",
       "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
     },
     {
       "trainees": 1000,
-      "seed_ms": 77,
-      "attendance_ingest_ms": 14,
-      "recalc_ms": 27,
-      "paginated_query_ms": 4,
-      "ledger_reconcile_ms": 20,
-      "db_size_kb": 1152,
-      "current_rss_mb": 38.14,
-      "peak_working_set_mb": 38.83,
-      "rss_mb": 38.14,
+      "seed_ms": 74,
+      "attendance_ingest_ms": 15,
+      "recalc_ms": 25,
+      "paginated_query_ms": 2,
+      "ledger_reconcile_ms": 17,
+      "db_size_kb": 1184,
+      "current_rss_mb": 39.27,
+      "peak_working_set_mb": 39.96,
+      "rss_mb": 39.27,
       "memory_method": "proc_status+posix_rusage",
       "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
     },
     {
       "trainees": 10000,
-      "seed_ms": 743,
-      "attendance_ingest_ms": 140,
-      "recalc_ms": 231,
-      "paginated_query_ms": 9,
-      "ledger_reconcile_ms": 182,
-      "db_size_kb": 7576,
-      "current_rss_mb": 64.32,
-      "peak_working_set_mb": 72.46,
-      "rss_mb": 64.32,
+      "seed_ms": 734,
+      "attendance_ingest_ms": 136,
+      "recalc_ms": 241,
+      "paginated_query_ms": 8,
+      "ledger_reconcile_ms": 165,
+      "db_size_kb": 7608,
+      "current_rss_mb": 64.45,
+      "peak_working_set_mb": 72.87,
+      "rss_mb": 64.45,
       "memory_method": "proc_status+posix_rusage",
       "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
     }

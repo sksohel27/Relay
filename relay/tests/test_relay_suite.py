@@ -5149,22 +5149,23 @@ class TestPerformanceAccuracyReliabilityOptimization(unittest.TestCase):
             pid = int(proj["id"])
 
             r1 = orch.ingest_brief_and_plan(project_id=pid, filename="brief_B_lumen.txt", raw_bytes=brief_b_bytes)
-            self.assertEqual(r1["readiness_status"], "NEEDS_CLARIFICATION")
+            self.assertEqual(r1["readiness"]["overall_readiness"], "NEEDS_CLARIFICATION")
 
             r2 = orch.ingest_brief_and_plan(
                 project_id=pid, filename="clarification.txt", raw_bytes=clarification_text.encode("utf-8"),
+                is_clarification_reply=True,
             )
             self.assertEqual(r2["version_number"], 2)
-            self.assertEqual(r2["readiness_status"], "READY_FOR_APPROVAL")
-            self.assertEqual(len(r2["blocking_questions"]), 0)
+            self.assertEqual(r2["readiness"]["overall_readiness"], "READY_FOR_APPROVAL")
+            self.assertEqual(len(r2["readiness"]["blocking_reasons"]), 0)
 
             with orch.db.read() as conn:
                 reqs = conn.execute("SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ?", (pid, r2["plan_version_id"])).fetchall()
             for row in reqs:
-                self.assertNotIn(" | ", str(row["supporting_quote"] or ""), f"Synthetic pipe quote found in {row['field_name']}")
-            by_name = {r["field_name"]: r for r in reqs}
-            self.assertEqual(str(by_name["headcount"]["field_value"]), "15")
-            self.assertEqual(str(by_name["location"]["field_value"]).casefold(), "bhubaneswar")
+                self.assertNotIn(" | ", str(row["supporting_quote"] or ""), f"Synthetic pipe quote found in {row['field_key']}")
+            by_name = {r["field_key"]: r for r in reqs}
+            self.assertEqual(str(json.loads(by_name["headcount"]["value_json"])), "15")
+            self.assertEqual(str(json.loads(by_name["location"]["value_json"])).casefold(), "bhubaneswar")
 
         # 2) Mocked Live Compact 1-call mode (clarification reply intentionally omits location & client_name so merge preserves them from brief 1!)
         call_counter = {"count": 0}
@@ -5223,29 +5224,44 @@ class TestPerformanceAccuracyReliabilityOptimization(unittest.TestCase):
 
             # Round 1 offline deterministic brief B
             r1 = orch.ingest_brief_and_plan(project_id=pid, filename="brief_B_lumen.txt", raw_bytes=brief_b_bytes)
-            doc1_id = int(r1["source_document_id"])
-            self.assertEqual(r1["readiness_status"], "NEEDS_CLARIFICATION")
+            with orch.db.read() as conn:
+                doc1_id = int(conn.execute("SELECT source_document_id FROM plan_versions WHERE id = ?", (r1["plan_version_id"],)).fetchone()["source_document_id"])
+            self.assertEqual(r1["readiness"]["overall_readiness"], "NEEDS_CLARIFICATION")
 
             # Round 2 live mocked Ollama with compact 1-call path (allow_fallback=False to ensure NO fallback!)
             orch.config.allow_deterministic_fallback = False
             orch.model_manager._transport = self._mock_ollama_transport(live_chat)
             r2 = orch.ingest_brief_and_plan(
                 project_id=pid, filename="clarification.txt", raw_bytes=clarification_text.encode("utf-8"),
+                is_clarification_reply=True,
             )
             self.assertEqual(call_counter["count"], 1, "Short clarification reply MUST use compact 1-call extraction instead of 3 modular calls")
             self.assertEqual(r2["version_number"], 2)
-            self.assertEqual(r2["readiness_status"], "READY_FOR_APPROVAL")
-            self.assertEqual(len(r2["blocking_questions"]), 0)
+            self.assertEqual(r2["readiness"]["overall_readiness"], "READY_FOR_APPROVAL")
+            self.assertEqual(len(r2["readiness"]["blocking_reasons"]), 0)
 
             with orch.db.read() as conn:
                 reqs2 = conn.execute("SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ?", (pid, r2["plan_version_id"])).fetchall()
-            by_name2 = {r["field_name"]: r for r in reqs2}
+                allocs2 = conn.execute(
+                    """
+                    SELECT va.*, tt.skill, vb.batch_code
+                    FROM vendor_allocations va
+                    JOIN training_tracks tt ON tt.id = va.training_track_id
+                    JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+                    WHERE va.plan_version_id = ? AND va.allocation_status != 'REJECTED'
+                    """,
+                    (r2["plan_version_id"],),
+                ).fetchall()
+            by_name2 = {r["field_key"]: r for r in reqs2}
             for row in reqs2:
-                self.assertNotIn(" | ", str(row["supporting_quote"] or ""), f"Live merge produced synthetic pipe quote on {row['field_name']}")
-            self.assertEqual(str(by_name2["location"]["field_value"]).casefold(), "bhubaneswar")
+                self.assertNotIn(" | ", str(row["supporting_quote"] or ""), f"Live merge produced synthetic pipe quote on {row['field_key']}")
+            self.assertEqual(str(json.loads(by_name2["location"]["value_json"])).casefold(), "bhubaneswar")
             self.assertEqual(int(by_name2["location"]["source_document_id"]), doc1_id, "Preserved prior location must retain original brief source_document_id")
-            self.assertEqual(str(by_name2["headcount"]["field_value"]), "15")
-            self.assertGreaterEqual(len(r2["vendor_allocations"]), 2)
+            self.assertEqual(str(json.loads(by_name2["headcount"]["value_json"])), "15")
+            self.assertGreaterEqual(len(allocs2), 2)
+            alloc_batches = {str(a["skill"]): str(a["batch_code"]) for a in allocs2}
+            self.assertEqual(alloc_batches.get("Computer"), "ES-C-02")
+            self.assertEqual(alloc_batches.get("Business"), "ES-B-02")
 
     def test_opt2_field_level_recovery_vs_hard_contradiction(self) -> None:
         """A single missing/unverified quote on a non-contradicted field downgrades ONLY that field instead of failing
@@ -5399,7 +5415,26 @@ class TestPerformanceAccuracyReliabilityOptimization(unittest.TestCase):
                 project_id=int(proj["id"]), filename="brief_B_lumen.txt",
                 raw_bytes=self._sample_bytes("brief_B"),
             )
-            comp_allocs = [a for a in r["vendor_allocations"] if str(a["skill"]).casefold() == "computer"]
+            # Confirm headcount & required track while keeping 'early Jan' target window & uncertain certification (provisional!)
+            r_prov = orch.ingest_brief_and_plan(
+                project_id=int(proj["id"]), filename="brief_B_track_confirm.txt",
+                raw_bytes=(
+                    "From: Anita Rao <anita@lumenhealth.example.com>\n\n"
+                    "Confirmed headcount is 15 trainees. Computer training is mandatory (client will pay); some trainees may need certification."
+                ).encode("utf-8"),
+                is_clarification_reply=True,
+            )
+            with orch.db.read() as conn:
+                comp_allocs = conn.execute(
+                    """
+                    SELECT va.*, tt.skill, vb.batch_code
+                    FROM vendor_allocations va
+                    JOIN training_tracks tt ON tt.id = va.training_track_id
+                    JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+                    WHERE va.plan_version_id = ? AND va.allocation_status != 'REJECTED' AND lower(tt.skill) = 'computer'
+                    """,
+                    (r_prov["plan_version_id"],),
+                ).fetchall()
             self.assertTrue(comp_allocs, "Expected provisional Computer allocation for Brief B")
             self.assertEqual(comp_allocs[0]["batch_code"], "ES-C-02", f"Expected Jan cert-capable Bhubaneswar batch ES-C-02, got {comp_allocs[0]['batch_code']}")
 
@@ -5453,24 +5488,28 @@ class TestPerformanceAccuracyReliabilityOptimization(unittest.TestCase):
             self.assertFalse(any("TEMP B-TREE" in d.upper() for d in plan_tr), f"Unexpected temp B-tree sort: {plan_tr}")
 
         # N=500 synthetic roster benchmark + accuracy verification
+        _first = ("Arjun", "Bhavna", "Chetan", "Divya", "Ekta", "Farhan", "Gauri", "Harsh", "Ishaan", "Jaya", "Kabir", "Lavanya", "Manav", "Niharika", "Omkar", "Pranav", "Qasim", "Riya", "Sagar", "Tanvi", "Uday", "Varsha", "Waqar", "Xena", "Yash", "Zoya")
+        _last = ("Kapoor", "Mehta", "Rao", "Verma", "Patel", "Nair", "Sinha", "Joshi", "Desai", "Kulkarni", "Menon", "Iyer", "Sethi", "Gupta", "Bhatia", "Chauhan", "Malhotra", "Trivedi", "Saxena", "Banerjee", "Bose", "Reddy", "Pillai", "Rathore", "Chopra")
+        _pairs = [f"{fn} {ln}" for ln in _last for fn in _first]
         roster = [
             {
                 "id": i, "trainee_code": f"TR{i:04d}",
-                "full_name": f"Aarav{i} Sharma{i % 37}",
+                "full_name": _pairs[i - 1],
                 "email": f"aarav{i}@cohort.example.com",
                 "phone": f"98000{i:05d}",
             }
             for i in range(1, 501)
         ]
-        idx = RosterIndex.from_roster(roster)
+        idx = RosterIndex(roster)
         t0 = time.perf_counter()
         for i in range(1, 201):
-            r_ex = resolve_trainee_identity(raw_ref=f"Aarav{i} Sharma{i % 37}", email=f"aarav{i}@cohort.example.com", roster=roster, roster_index=idx)
-            self.assertEqual(r_ex.status, "RESOLVED")
+            r_ex = resolve_trainee_identity(name=_pairs[i - 1], email=f"aarav{i}@cohort.example.com", roster=roster, roster_index=idx)
+            self.assertEqual(r_ex.status, "MATCHED")
             self.assertEqual(r_ex.trainee_id, i)
         for i in range(1, 51):
-            r_fz = resolve_trainee_identity(raw_ref=f"Aaraav{i} Sharma{i % 37}", roster=roster, roster_index=idx)
-            self.assertEqual(r_fz.status, "RESOLVED", f"Fuzzy lookup failed for i={i}: {r_fz}")
+            p0, p1 = _pairs[i - 1].split()
+            r_fz = resolve_trainee_identity(name=f"{p0}{p0[-1]} {p1}", roster=roster, roster_index=idx)
+            self.assertEqual(r_fz.status, "MATCHED", f"Fuzzy lookup failed for i={i}: {r_fz}")
             self.assertEqual(r_fz.trainee_id, i)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(elapsed_ms, 1500.0, f"Indexed N=500 resolution took {elapsed_ms:.1f}ms (expected <1500ms)")
@@ -5562,25 +5601,979 @@ class TestPerformanceAccuracyReliabilityOptimization(unittest.TestCase):
                 )
                 doc_id = int(cur_doc.lastrowid)
                 cur_ev = conn.execute(
-                    "INSERT INTO events (project_id, source_document_id, event_type, entity_type, entity_id, raw_entity_ref, effective_date, payload_json, certainty, confidence_estimate, review_required, created_at) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, 'Kiran Rao', '2026-11-18', ?, 'CONFIRMED', 0.9, 1, ?)",
-                    (pid, doc_id, str(tr["id"]), json.dumps({"written": True, "sender_email": "kiran@example.com"}), now),
+                    "INSERT INTO update_events (project_id, canonical_event_key, event_type, entity_type, entity_id, raw_entity_ref, effective_at, payload_json, certainty, event_state, confidence_estimate, review_required, source_document_id, ingested_at) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, 'Kiran Rao', '2026-11-18', ?, 'CONFIRMED', 'NEEDS_REVIEW', 0.9, 1, ?, ?)",
+                    (pid, f"leg_wd_{tr['id']}", str(tr["id"]), json.dumps({"written": True, "sender_email": "kiran@example.com"}), doc_id, now),
                 )
                 ev_id = int(cur_ev.lastrowid)
                 conn.execute(
-                    "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source, created_at) VALUES (?, ?, 'I will withdraw if I get another job.', 1, ?)",
-                    (ev_id, doc_id, now),
+                    "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source) VALUES (?, ?, 'I will withdraw if I get another job.', 1)",
+                    (ev_id, doc_id),
                 )
-                cur_rev = conn.execute(
-                    "INSERT INTO review_items (project_id, category, entity_type, entity_id, summary, details_json, status, created_at) VALUES (?, 'DROPOUT_CONFIRMATION', 'trainee', ?, 'Confirm dropout', ?, 'OPEN', ?)",
-                    (pid, str(tr["id"]), json.dumps({"event_id": ev_id}), now),
-                )
-                rev_id = int(cur_rev.lastrowid)
+            from relay.services.review_service import open_review_item
+            _, rev_id = open_review_item(
+                orch.db, project_id=pid, category="DROPOUT_CONFIRMATION", severity="HIGH",
+                title="Confirm dropout", description="Legacy conditional withdrawal check",
+                source_document_id=doc_id, evidence_quote="I will withdraw if I get another job.",
+                entity_type="trainee", entity_id=str(tr["id"]), idempotency_key=f"leg_rev_{tr['id']}",
+            )
 
             ok, msg, _ = resolve_review_item(
                 orch.db, review_id=rev_id, action="CONFIRM_DROPOUT", payload={},
                 reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
             )
             self.assertFalse(ok, f"Legacy conditional withdrawal without semantic_validation MUST be rejected: {msg}")
+
+    def test_opt8_validated_inference_caching_rejects_poisoned_responses(self) -> None:
+        """Rejected schema or unsupported-evidence model outputs are NEVER written to SQLite inference_cache;
+        only post-validation outputs are cached and reused safely."""
+        with tempfile.TemporaryDirectory() as td:
+            mode_state = {"phase": "bad_evidence", "calls": 0}
+
+            def phased_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                mode_state["calls"] += 1
+                if mode_state["phase"] == "bad_json":
+                    return {"message": {"content": "{not valid json"}, "done_reason": "stop"}
+                if mode_state["phase"] == "bad_evidence":
+                    return {
+                        "message": {"content": json.dumps({"city": "Pune", "quote": "fabricated quote"})},
+                        "done_reason": "stop",
+                    }
+                return {
+                    "message": {"content": json.dumps({"city": "Pune", "quote": "on-site in Pune"})},
+                    "done_reason": "stop",
+                }
+
+            orch = _make_temp_orch(td, transport_fn=self._mock_ollama_transport(phased_chat), allow_fallback=False)
+            source_doc = "We need 20 trainees on-site in Pune."
+
+            def _val(obj: Any):
+                if not isinstance(obj, dict) or not obj.get("city"):
+                    return None, ["missing city"]
+                return obj, []
+
+            def _ev(obj: Any):
+                if str(obj.get("quote") or "") not in source_doc:
+                    return ["unsupported quote"], []
+                return [], []
+
+            # 1) Invalid JSON must NOT be cached
+            mode_state["phase"] = "bad_json"
+            r_bad_json = invoke_and_validate(
+                model_manager=orch.model_manager, task_name="planner", system_prompt="sys", user_prompt="extract",
+                json_schema={"type": "object"}, prompt_version="p.v1", schema_version="s.v1",
+                validation_version="v.v1", source_hash="doc-cache-test", validator_fn=_val, evidence_fn=_ev,
+                max_retries=0, use_cache=True,
+            )
+            self.assertFalse(r_bad_json["ok"])
+            with orch.db.read() as conn:
+                self.assertEqual(int(conn.execute("SELECT COUNT(*) AS c FROM inference_cache").fetchone()["c"]), 0)
+
+            # 2) Valid JSON/schema that FAILS evidence_fn must NOT be cached
+            mode_state["phase"] = "bad_evidence"
+            r_bad_ev = invoke_and_validate(
+                model_manager=orch.model_manager, task_name="planner", system_prompt="sys", user_prompt="extract",
+                json_schema={"type": "object"}, prompt_version="p.v1", schema_version="s.v1",
+                validation_version="v.v1", source_hash="doc-cache-test", validator_fn=_val, evidence_fn=_ev,
+                max_retries=0, use_cache=True,
+            )
+            self.assertFalse(r_bad_ev["ok"])
+            self.assertEqual(r_bad_ev["error_category"], "UNSUPPORTED_OUTPUT")
+            with orch.db.read() as conn:
+                self.assertEqual(int(conn.execute("SELECT COUNT(*) AS c FROM inference_cache").fetchone()["c"]), 0)
+
+            # 3) Next call with valid evidence runs live (NOT poisoned cache!) and THEN populates cache
+            mode_state["phase"] = "valid"
+            calls_before_valid = mode_state["calls"]
+            r_good = invoke_and_validate(
+                model_manager=orch.model_manager, task_name="planner", system_prompt="sys", user_prompt="extract",
+                json_schema={"type": "object"}, prompt_version="p.v1", schema_version="s.v1",
+                validation_version="v.v1", source_hash="doc-cache-test", validator_fn=_val, evidence_fn=_ev,
+                max_retries=0, use_cache=True,
+            )
+            self.assertTrue(r_good["ok"])
+            self.assertFalse(r_good["cache_hit"])
+            self.assertEqual(mode_state["calls"], calls_before_valid + 1)
+            with orch.db.read() as conn:
+                self.assertEqual(int(conn.execute("SELECT COUNT(*) AS c FROM inference_cache").fetchone()["c"]), 1)
+
+            # 4) Subsequent validated call hits cache without another HTTP call
+            r_hit = invoke_and_validate(
+                model_manager=orch.model_manager, task_name="planner", system_prompt="sys", user_prompt="extract",
+                json_schema={"type": "object"}, prompt_version="p.v1", schema_version="s.v1",
+                validation_version="v.v1", source_hash="doc-cache-test", validator_fn=_val, evidence_fn=_ev,
+                max_retries=0, use_cache=True,
+            )
+            self.assertTrue(r_hit["ok"])
+            self.assertTrue(r_hit["cache_hit"])
+            self.assertEqual(mode_state["calls"], calls_before_valid + 1)
+
+            # 5) use_cache=False or bumped validation_version bypasses cache safely
+            r_uncached = invoke_and_validate(
+                model_manager=orch.model_manager, task_name="planner", system_prompt="sys", user_prompt="extract",
+                json_schema={"type": "object"}, prompt_version="p.v1", schema_version="s.v1",
+                validation_version="v.v2", source_hash="doc-cache-test", validator_fn=_val, evidence_fn=_ev,
+                max_retries=0, use_cache=True,
+            )
+            self.assertTrue(r_uncached["ok"])
+            self.assertFalse(r_uncached["cache_hit"])
+            self.assertEqual(mode_state["calls"], calls_before_valid + 2)
+
+    def test_opt9_coordinated_budget_retries_timeout_capping_and_partial_preservation(self) -> None:
+        """JobInferenceBudget counts every real HTTP request (think retry + OOM + fallback),
+        caps request timeout to remaining deadline, and preserves validated partial planner/extractor results."""
+        import urllib.error
+        import io
+        from relay.services.model_manager import JobInferenceBudget
+        from relay.agents.planner import run_planner_agent
+        from relay.agents.extractor import run_extractor_agent
+
+        # A) Count internal think-param retry + OOM context retry, and cap timeout by deadline_seconds
+        seen_timeouts: List[int] = []
+        http_count = {"n": 0}
+        with tempfile.TemporaryDirectory() as td:
+            def retry_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                http_count["n"] += 1
+                seen_timeouts.append(int(timeout))
+                if payload.get("think") is not None:
+                    raise urllib.error.HTTPError(
+                        "http://localhost/api/chat", 400, "Bad Request", {},
+                        io.BytesIO(b'{"error":"model does not support think parameter"}'),
+                    )
+                if payload.get("options", {}).get("num_ctx", 0) >= 4096:
+                    raise urllib.error.HTTPError(
+                        "http://localhost/api/chat", 507, "Out Of Memory", {},
+                        io.BytesIO(b'{"error":"model requires more system memory (out of memory)"}'),
+                    )
+                return {"message": {"content": json.dumps({"ok": True})}, "done_reason": "stop"}
+
+            orch = _make_temp_orch(td, transport_fn=self._mock_ollama_transport(retry_chat, model_name="qwen3:4b"), allow_fallback=False)
+            orch.config.hardware_mode = "balanced"
+            orch.config.text_model = "qwen3:4b"
+            orch.config.planner_model = "qwen3:4b"
+            orch.config.think_mode = True
+            orch.config.text_context_length = 4096
+            orch.config.planner_context_length = 4096
+            orch.config.low_memory_context_length = 2048
+            orch.config.planner_timeout_seconds = 60
+            # Expect 3 real HTTP attempts inside ONE chat_structured call:
+            # 1) think=True at 4096 (400 think unsupported)
+            # 2) without think at 4096 (507 OOM)
+            # 3) reduced ctx (2048) -> success
+            jb = JobInferenceBudget(max_calls=3, max_repairs=1, max_duration_sec=5.0)
+            with orch.model_manager.use_job_budget(jb):
+                res = orch.model_manager.chat_structured(
+                    task_name="planner", system_prompt="sys", user_prompt="hello",
+                    json_schema={"type": "object"}, prompt_version="v1", schema_version="v1", use_cache=False,
+                )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(http_count["n"], 3)
+            self.assertEqual(jb.calls_used, 3)
+            self.assertTrue(all(t <= 5 for t in seen_timeouts), f"Timeouts must be capped to <= 5s deadline, got {seen_timeouts}")
+
+            # When max_calls=2, the 3rd internal OOM retry is blocked cleanly with BUDGET_EXHAUSTED
+            orch.model_manager._think_unsupported_models.clear()
+            jb2 = JobInferenceBudget(max_calls=2, max_repairs=1, max_duration_sec=5.0)
+            with orch.model_manager.use_job_budget(jb2):
+                res2 = orch.model_manager.chat_structured(
+                    task_name="planner", system_prompt="sys", user_prompt="hello2",
+                    json_schema={"type": "object"}, prompt_version="v1", schema_version="v1", use_cache=False,
+                )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["error_category"], "BUDGET_EXHAUSTED")
+            self.assertEqual(jb2.calls_used, 2)
+
+        # B) Planner preserves validated partial results when modular budget exhausts before Task 3/3 (tracks)
+        with tempfile.TemporaryDirectory() as td:
+            modular_calls = {"n": 0}
+            brief = (
+                "From: Ritu Rao <ritu@acme.example.com>\nDate: 2027-02-01\nSubject: Pune\n\n"
+                "We need 12 trainees on-site in Pune starting 2027-03-01. Interview 2027-03-10. Business paid by ABC."
+            )
+
+            def modular_budget_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                modular_calls["n"] += 1
+                user_txt = str((payload.get("messages") or [{}])[-1].get("content") or "")
+                if "Compact Brief Extraction" in user_txt:
+                    # Force modular path cleanly via truncation
+                    return {"message": {"content": "{}"}, "done_reason": "length"}
+                if "Task 1/3 (Profile)" in user_txt:
+                    return {
+                        "message": {"content": json.dumps({
+                            "fields": [
+                                {"field_key": "location", "value": "Pune", "extraction_status": "KNOWN", "supporting_quote": "on-site in Pune"},
+                                {"field_key": "headcount", "value": "12", "extraction_status": "KNOWN", "supporting_quote": "need 12 trainees"},
+                                {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site in Pune"},
+                            ]
+                        })},
+                        "done_reason": "stop",
+                    }
+                return {
+                    "message": {"content": json.dumps({
+                        "fields": [
+                            {"field_key": "start_date", "value": "2027-03-01", "extraction_status": "KNOWN", "supporting_quote": "starting 2027-03-01"},
+                            {"field_key": "interview_date", "value": "2027-03-10", "extraction_status": "KNOWN", "supporting_quote": "Interview 2027-03-10"},
+                        ]
+                    })},
+                    "done_reason": "stop",
+                }
+
+            orch = _make_temp_orch(td, transport_fn=self._mock_ollama_transport(modular_budget_chat), allow_fallback=False)
+            jb_p = JobInferenceBudget(max_calls=3, max_repairs=1)
+            with orch.model_manager.use_job_budget(jb_p):
+                p_res = run_planner_agent(
+                    brief_text=brief, catalog_batches=[], reserved_by_batch={}, policy={"version_tag": "p1"},
+                    model_manager=orch.model_manager, allow_fallback=False, default_year=2027, use_cache=False,
+                )
+            self.assertTrue(p_res["ok"], f"Planner should preserve validated profile+timeline results on mid-job budget exhaustion: {p_res}")
+            self.assertEqual(str(p_res["planner_output"].headcount.value), "12")
+            self.assertEqual(str(p_res["planner_output"].location.value), "Pune")
+            self.assertEqual(str(p_res["planner_output"].start_date.value), "2027-03-01")
+
+        # C) Extractor preserves validated chunk 1 events when chunk 2 hits BUDGET_EXHAUSTED
+        with tempfile.TemporaryDirectory() as td:
+            def ext_budget_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                return {
+                    "message": {"content": json.dumps({
+                        "events": [{
+                            "event_type": "CONTACT_RECEIVED",
+                            "entity_type": "trainee",
+                            "raw_entity_ref": "Priya",
+                            "certainty": "CONFIRMED",
+                            "supporting_quote": "Priya requested morning slot.",
+                            "confidence_estimate": 0.9,
+                        }],
+                        "warnings": [],
+                    })},
+                    "done_reason": "stop",
+                }
+
+            orch = _make_temp_orch(td, transport_fn=self._mock_ollama_transport(ext_budget_chat), allow_fallback=False)
+            orch.config.text_context_length = 2048
+            orch.config.extractor_context_length = 1200
+            long_note = (
+                "Note line: Priya requested morning slot.\n"
+                + "\n".join(f"Coordinator log line {k}: Additional operational filler notes for cohort tracking." for k in range(1, 95))
+            )
+            jb_e = JobInferenceBudget(max_calls=1, max_repairs=0)
+            with orch.model_manager.use_job_budget(jb_e):
+                e_res = run_extractor_agent(
+                    text=long_note,
+                    doc_type="note",
+                    effective_date="2027-02-01",
+                    roster=[],
+                    known_skills=["Computer", "Business"],
+                    known_vendors=[],
+                    model_manager=orch.model_manager,
+                    allow_fallback=False,
+                    use_cache=False,
+                )
+            self.assertTrue(e_res["ok"], f"Extractor should preserve validated chunk 1 events when chunk 2 exhausts budget: {e_res}")
+            self.assertTrue(e_res["human_review_required"])
+            self.assertEqual(len(e_res["extractor_output"].events), 1)
+            self.assertEqual(e_res["extractor_output"].events[0].raw_entity_ref, "Priya")
+
+    def test_opt10_lumen_health_exact_clarification_repeated_fields_e2e_progress(self) -> None:
+        """Lumen Health original vague brief + clarification email repeating client_name, contact_email, and location
+        merges cleanly with 0 unnecessary retries, allocates ES-C-02 & ES-B-02, sets payers/certs/dates, preserves valid evidence,
+        and emits real async job progress stages."""
+        import time
+
+        brief_b_bytes = self._sample_bytes("brief_B")
+        vendors_bytes = self._sample_bytes("vendors")
+        batches_bytes = self._sample_bytes("vendor_batches")
+        clarification_text = (
+            "From: Anita Rao <anita@lumenhealth.example.com>\n"
+            "To: Neha Kapoor <neha@abctalent.example.com>\n"
+            "Date: Wed, 25 Nov 2026 11:30:00 +0530\n"
+            "Subject: Re: Lumen Health Billing Back-Office Freshers - Bhubaneswar\n\n"
+            "Hi Neha,\n"
+            "Confirmed details for Lumen Health (Bhubaneswar):\n"
+            "- Client: Lumen Health, Contact: anita@lumenhealth.example.com\n"
+            "- Location: Bhubaneswar, Work mode: on-site, Training mode: classroom\n"
+            "- Exact headcount: 15 trainees.\n"
+            "- Training starts 2027-01-04; client interview 2027-01-12; offer release 2027-01-15; joining 2027-01-20.\n"
+            "- Computer training is mandatory with certification required, paid by client.\n"
+            "- Business communication training is mandatory, no certification needed, paid by ABC.\n"
+            "- Logic training is not needed.\n\n"
+            "Regards,\n"
+            "Anita Rao\n"
+        )
+
+        call_stats = {"calls": 0}
+        with tempfile.TemporaryDirectory() as td:
+            def lumen_live_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                call_stats["calls"] += 1
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "fields": [
+                                {"field_key": "client_name", "value": "Lumen Health", "extraction_status": "KNOWN", "supporting_quote": "Client: Lumen Health", "confidence_estimate": 0.98},
+                                {"field_key": "contact_name", "value": "Anita Rao", "extraction_status": "KNOWN", "supporting_quote": "From: Anita Rao <anita@lumenhealth.example.com>", "confidence_estimate": 0.97},
+                                {"field_key": "contact_email", "value": "anita@lumenhealth.example.com", "extraction_status": "KNOWN", "supporting_quote": "Contact: anita@lumenhealth.example.com", "confidence_estimate": 0.98},
+                                {"field_key": "location", "value": "Bhubaneswar", "extraction_status": "KNOWN", "supporting_quote": "Location: Bhubaneswar", "confidence_estimate": 0.98},
+                                {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "Work mode: on-site", "confidence_estimate": 0.96},
+                                {"field_key": "training_mode_preference", "value": "classroom", "extraction_status": "KNOWN", "supporting_quote": "Training mode: classroom", "confidence_estimate": 0.96},
+                                {"field_key": "headcount", "value": "15", "extraction_status": "KNOWN", "supporting_quote": "Exact headcount: 15 trainees.", "confidence_estimate": 0.98},
+                                {"field_key": "start_date", "value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Training starts 2027-01-04", "confidence_estimate": 0.97},
+                                {"field_key": "interview_date", "value": "2027-01-12", "extraction_status": "KNOWN", "supporting_quote": "client interview 2027-01-12", "confidence_estimate": 0.97},
+                                {"field_key": "offer_date", "value": "2027-01-15", "extraction_status": "KNOWN", "supporting_quote": "offer release 2027-01-15", "confidence_estimate": 0.96},
+                                {"field_key": "joining_date", "value": "2027-01-20", "extraction_status": "KNOWN", "supporting_quote": "joining 2027-01-20", "confidence_estimate": 0.96},
+                            ],
+                            "tracks": [
+                                {
+                                    "skill": "Computer", "required": True, "payer": "CLIENT",
+                                    "certification_required": True, "certification_status": "KNOWN",
+                                    "supporting_quote": "Computer training is mandatory with certification required, paid by client.",
+                                    "confidence_estimate": 0.97,
+                                },
+                                {
+                                    "skill": "Business", "required": True, "payer": "ABC",
+                                    "certification_required": False, "certification_status": "KNOWN",
+                                    "supporting_quote": "Business communication training is mandatory, no certification needed, paid by ABC.",
+                                    "confidence_estimate": 0.96,
+                                },
+                                {
+                                    "skill": "Logic", "required": False, "payer": "UNKNOWN",
+                                    "certification_required": False, "certification_status": "KNOWN",
+                                    "supporting_quote": "Logic training is not needed.",
+                                    "confidence_estimate": 0.97,
+                                },
+                            ],
+                            "contradictions": [],
+                            "client_questions": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                    "prompt_eval_count": 380,
+                    "eval_count": 260,
+                    "total_duration": 420000000,
+                }
+
+            orch = _make_temp_orch(td, allow_fallback=True)
+            router = RelayRouter(orch)
+            try:
+                orch.import_vendors_csv(vendors_bytes)
+                orch.import_vendor_batches_csv(batches_bytes)
+                proj = orch.create_project(client_name="Lumen Health", project_code="LH-E2E", title="Lumen E2E", simulated_date="2026-11-24")
+                pid = int(proj["id"])
+
+                r1 = orch.ingest_brief_and_plan(project_id=pid, filename="brief_B_lumen.txt", raw_bytes=brief_b_bytes)
+                self.assertEqual(r1["status"], "NEEDS_CLARIFICATION")
+                self.assertEqual(r1["readiness"]["overall_readiness"], "NEEDS_CLARIFICATION")
+
+                orch.config.allow_deterministic_fallback = False
+                orch.model_manager._transport = self._mock_ollama_transport(lumen_live_chat)
+                s_post, p_post, _ = router.dispatch(
+                    "POST", f"/api/projects/{pid}/brief", {},
+                    {
+                        "filename": "lumen_clarification.txt",
+                        "content_text": clarification_text,
+                        "is_clarification_reply": True,
+                        "async": True,
+                    },
+                    headers={"Origin": "http://localhost:3000"},
+                )
+                self.assertEqual(s_post, 202, p_post)
+                job_id = str((p_post.get("job") or p_post.get("data") or p_post)["id"])
+                final_job = None
+                for _ in range(100):
+                    s_j, p_j, _ = router.dispatch("GET", f"/api/jobs/{job_id}", {}, None)
+                    self.assertEqual(s_j, 200)
+                    jd = p_j.get("job") or p_j.get("data") or p_j
+                    if jd["status"] in {"COMPLETED", "FAILED_RETRYABLE", "FAILED_PERMANENT"}:
+                        final_job = jd
+                        break
+                    time.sleep(0.05)
+                router._executor.shutdown(wait=True)
+
+                self.assertIsNotNone(final_job)
+                self.assertEqual(final_job["status"], "COMPLETED", final_job)
+                self.assertEqual(final_job["progress_pct"], 100)
+                completed_stages = (final_job.get("progress") or {}).get("completed_stages") or []
+                for stage in ("format_validation", "text_extraction", "semantic_extraction", "field_validation", "clarification_merge", "plan_finalized", "persisting_plan"):
+                    self.assertIn(stage, completed_stages, f"Expected progress stage '{stage}' in {completed_stages}")
+
+                self.assertEqual(call_stats["calls"], 1, "Exact Lumen clarification must succeed in 1 LLM call with 0 unnecessary retries")
+
+                versions = compare_plan_versions(orch.db, pid)["versions"]
+                v2 = next(v for v in versions if v["version_number"] == 2)
+                self.assertEqual(v2["status"], "AWAITING_APPROVAL")
+                self.assertEqual(v2["readiness"]["overall_readiness"], "READY_FOR_APPROVAL")
+                self.assertEqual(v2["headcount"], 15)
+                self.assertEqual(v2["start_date"], "2027-01-04")
+                self.assertEqual(v2["interview_date"], "2027-01-12")
+                self.assertEqual(v2["offer_date"], "2027-01-15")
+                self.assertEqual(v2["joining_date"], "2027-01-20")
+
+                tracks_v2 = {t["skill"]: t for t in v2["tracks"]}
+                self.assertEqual(tracks_v2["Computer"]["payer"], "CLIENT")
+                self.assertIs(tracks_v2["Computer"]["certification_required"], True)
+                self.assertEqual(tracks_v2["Business"]["payer"], "ABC")
+                self.assertIs(tracks_v2["Business"]["certification_required"], False)
+
+                with orch.db.read() as conn:
+                    reqs_v2 = conn.execute("SELECT * FROM client_requirements WHERE plan_version_id = ?", (v2["id"],)).fetchall()
+                    allocs_v2 = conn.execute(
+                        """
+                        SELECT tt.skill, vb.batch_code
+                        FROM vendor_allocations va
+                        JOIN training_tracks tt ON tt.id = va.training_track_id
+                        JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+                        WHERE va.plan_version_id = ? AND va.allocation_status != 'REJECTED'
+                        """,
+                        (v2["id"],),
+                    ).fetchall()
+                    tr_rows = conn.execute("SELECT retry_count FROM agent_traces WHERE project_id = ? ORDER BY id DESC LIMIT 1", (pid,)).fetchall()
+                req_map = {r["field_key"]: r for r in reqs_v2}
+                self.assertEqual(json.loads(req_map["client_name"]["value_json"]), "Lumen Health")
+                self.assertEqual(json.loads(req_map["contact_email"]["value_json"]), "anita@lumenhealth.example.com")
+                self.assertEqual(json.loads(req_map["location"]["value_json"]), "Bhubaneswar")
+                for row in reqs_v2:
+                    self.assertNotIn(" | ", str(row["supporting_quote"] or ""))
+                alloc_map = {str(a["skill"]): str(a["batch_code"]) for a in allocs_v2}
+                self.assertEqual(alloc_map.get("Computer"), "ES-C-02")
+                self.assertEqual(alloc_map.get("Business"), "ES-B-02")
+                self.assertEqual(int(tr_rows[0]["retry_count"]), 0)
+            finally:
+                router._executor.shutdown(wait=True)
+
+
+class TestResetAndSampleImportRegressionSuite(unittest.TestCase):
+    """14 regression tests covering DB reset, sample import contracts, concurrency, rollback, performance, and frontend recovery."""
+
+    @staticmethod
+    def _mock_online_transport(chat_handler=None, *, models=None):
+        installed = models or [
+            {"name": "qwen3:4b", "size": 2500_000_000, "digest": "dig_qwen_1", "details": {"family": "qwen3"}},
+            {"name": "glm-ocr:q8_0", "size": 1800_000_000, "digest": "dig_ocr_1", "details": {"family": "glmocr"}},
+        ]
+
+        def transport(path: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if path == "/api/version":
+                return {"version": "0.6.5"}
+            if path == "/api/tags":
+                return {"models": installed}
+            if path == "/api/ps":
+                return {"models": []}
+            if path == "/api/show":
+                nm = str((payload or {}).get("name") or "")
+                if "ocr" in nm:
+                    return {"capabilities": ["vision", "ocr"], "details": {"family": "glmocr"}}
+                return {"capabilities": ["completion"], "details": {"family": "qwen3"}}
+            if path == "/api/chat":
+                if chat_handler is not None:
+                    return chat_handler(payload or {}, timeout)
+                raise AssertionError("/api/chat should not be called in this path")
+            return {}
+
+        return transport
+
+    # 1. Database reset followed by sample pack import via API
+    def test_01_reset_db_followed_by_sample_pack_import_via_api(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                router.dispatch("POST", "/api/settings", {}, {"text_model": "qwen3:4b"})
+                c_p, _, _ = router.dispatch("POST", "/api/projects", {}, {
+                    "client_name": "Before Reset Corp",
+                    "project_code": "BR-01",
+                    "title": "Before Reset Project",
+                })
+                self.assertEqual(c_p, 201)
+
+                c_rst, b_rst, _ = router.dispatch("POST", "/api/settings/reset-db", {}, {"confirm": "RESET_RELAY_DB"})
+                self.assertEqual(c_rst, 200, b_rst)
+                self.assertTrue(b_rst["ok"])
+                self.assertTrue(b_rst.get("backup_path"))
+                self.assertTrue(Path(str(b_rst["backup_path"])).exists())
+
+                c_list, b_list, _ = router.dispatch("GET", "/api/projects", {}, None)
+                self.assertEqual(c_list, 200)
+                self.assertEqual(b_list["data"], [])
+                c_set, b_set, _ = router.dispatch("GET", "/api/settings", {}, None)
+                self.assertEqual(c_set, 200)
+                self.assertEqual(b_set["data"]["config"]["text_model"], "qwen3:4b")
+
+                c_imp, b_imp, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                self.assertEqual(c_imp, 200, b_imp)
+                self.assertTrue(b_imp["ok"])
+                self.assertEqual(b_imp["status"], "COMPLETED")
+                self.assertEqual(b_imp["northstar"]["plan_status"], "AWAITING_APPROVAL")
+                self.assertEqual(b_imp["lumen"]["plan_status"], "NEEDS_CLARIFICATION")
+
+                c_aud, b_aud, _ = router.dispatch("GET", "/api/admin/audit", {}, None)
+                self.assertEqual(c_aud, 200)
+                self.assertTrue(b_aud["data"]["ok"], b_aud)
+            finally:
+                router._executor.shutdown(wait=True)
+
+    # 2. Sample pack import on fresh DB
+    def test_02_sample_pack_import_on_fresh_database(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            self.assertTrue(imp["ok"], imp)
+            self.assertEqual(imp["status"], "COMPLETED")
+            self.assertEqual(imp["northstar"]["plan_status"], "AWAITING_APPROVAL")
+            self.assertEqual(imp["lumen"]["plan_status"], "NEEDS_CLARIFICATION")
+            self.assertEqual(imp["northstar"]["roster"]["trainees_total"], 20)
+            self.assertGreaterEqual(imp["vendors"]["vendors_upserted"], 5)
+            self.assertGreaterEqual(imp["batches"]["batches_upserted"], 9)
+            audit = orch.audit_database_integrity()
+            self.assertTrue(audit["ok"], audit)
+            self.assertEqual(audit["table_counts"]["projects"], 2)
+            self.assertEqual(audit["table_counts"]["plan_versions"], 2)
+
+    # 3. Sample pack import on existing DB
+    def test_03_sample_pack_import_on_existing_database(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            custom = orch.create_project(client_name="Existing Client", project_code="EX-01", title="Existing Custom")
+            custom_id = int(custom["id"])
+            imp = orch.import_sample_pack()
+            self.assertTrue(imp["ok"], imp)
+            with orch.db.read() as conn:
+                codes = {r["project_code"] for r in conn.execute("SELECT project_code FROM projects").fetchall()}
+            self.assertEqual(codes, {"EX-01", "NL-01", "LH-01"})
+            ov_custom = orch.get_project_overview(custom_id)
+            self.assertIsNotNone(ov_custom)
+
+    # 4. Repeated sample pack import
+    def test_04_repeated_sample_pack_import_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp1 = orch.import_sample_pack()
+            self.assertTrue(imp1["ok"], imp1)
+            self.assertFalse(imp1["northstar"]["already_imported"])
+            self.assertFalse(imp1["lumen"]["already_imported"])
+
+            imp2 = orch.import_sample_pack()
+            self.assertTrue(imp2["ok"], imp2)
+            self.assertEqual(imp2["northstar"]["project_id"], imp1["northstar"]["project_id"])
+            self.assertEqual(imp2["lumen"]["project_id"], imp1["lumen"]["project_id"])
+            self.assertTrue(imp2["northstar"]["already_imported"])
+            self.assertTrue(imp2["lumen"]["already_imported"])
+            self.assertEqual(imp2["northstar"]["plan_status"], "AWAITING_APPROVAL")
+            self.assertEqual(imp2["lumen"]["plan_status"], "NEEDS_CLARIFICATION")
+
+            with orch.db.read() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0], 2)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM plan_versions").fetchone()[0], 2)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_documents").fetchone()[0], 2)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM trainees").fetchone()[0], 20)
+
+    # 5. Database reset and repeated sample pack import
+    def test_05_reset_db_and_repeated_sample_pack_import_cycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                for cycle in range(2):
+                    c1, b1, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                    self.assertEqual(c1, 200, (cycle, b1))
+                    c2, b2, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                    self.assertEqual(c2, 200, (cycle, b2))
+                    self.assertTrue(b2["northstar"]["already_imported"])
+                    c_r, b_r, _ = router.dispatch("POST", "/api/settings/reset-db", {}, {"confirm": "RESET_RELAY_DB"})
+                    self.assertEqual(c_r, 200, (cycle, b_r))
+                c3, b3, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                self.assertEqual(c3, 200, b3)
+                self.assertTrue(orch.audit_database_integrity()["ok"])
+            finally:
+                router._executor.shutdown(wait=True)
+
+    # 6. Consistent plan response contracts
+    def test_06_consistent_plan_response_contracts_across_all_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, allow_fallback=False)
+            required_keys = {"ok", "status", "project_id", "plan_version_id", "version_number"}
+
+            # Missing project
+            r_missing = orch.ingest_brief_and_plan(project_id=99999, filename="b.txt", raw_bytes=b"hello")
+            self.assertFalse(r_missing["ok"])
+            self.assertEqual(r_missing["status"], "FAILED")
+            self.assertTrue(required_keys.issubset(r_missing.keys()), r_missing)
+
+            proj = orch.create_project(client_name="Contract Test", project_code="CT-01", title="Contract Test")
+            pid = int(proj["id"])
+
+            # Invalid upload (empty file)
+            r_empty = orch.ingest_brief_and_plan(project_id=pid, filename="empty.txt", raw_bytes=b"")
+            self.assertFalse(r_empty["ok"])
+            self.assertEqual(r_empty["status"], "FAILED")
+            self.assertTrue(required_keys.issubset(r_empty.keys()), r_empty)
+
+            # Corrupt PDF
+            r_pdf = orch.ingest_brief_and_plan(project_id=pid, filename="bad.pdf", raw_bytes=b"%PDF-corrupt-bytes")
+            self.assertFalse(r_pdf["ok"])
+            self.assertEqual(r_pdf["status"], "FAILED")
+            self.assertTrue(required_keys.issubset(r_pdf.keys()), r_pdf)
+
+            # Planner failure with fallback disabled
+            r_llm_fail = orch.ingest_brief_and_plan(
+                project_id=pid, filename="b.txt",
+                raw_bytes=b"Need 10 trainees in Pune starting 2027-05-03 for Computer skills.",
+            )
+            self.assertFalse(r_llm_fail["ok"])
+            self.assertEqual(r_llm_fail["status"], "FAILED")
+            self.assertTrue(required_keys.issubset(r_llm_fail.keys()), r_llm_fail)
+            self.assertTrue(r_llm_fail.get("error_category"))
+
+            # Reextract failure contract
+            r_reex = orch.reextract_brief_plan(pid, 99999)
+            self.assertFalse(r_reex["ok"])
+            self.assertEqual(r_reex["status"], "FAILED")
+            self.assertTrue(required_keys.issubset(r_reex.keys()), r_reex)
+
+            # Success contract
+            r_ok = orch.ingest_brief_and_plan(
+                project_id=pid, filename="b_ok.txt",
+                raw_bytes=b"Need 10 trainees in Pune starting 2027-05-03 for Computer skills.",
+                use_llm=False,
+            )
+            self.assertTrue(r_ok["ok"], r_ok)
+            self.assertNotEqual(r_ok["status"], "FAILED")
+            self.assertTrue(required_keys.issubset(r_ok.keys()), r_ok)
+
+    # 7. Graceful failure handling when plan status is missing or malformed
+    def test_07_graceful_failure_when_plan_status_missing_or_malformed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                orig_ingest = orch.ingest_brief_and_plan
+                # Case A: missing 'status' despite ok=True
+                orch.ingest_brief_and_plan = lambda **kwargs: {"ok": True, "project_id": kwargs["project_id"]}  # type: ignore[method-assign]
+                c_a, b_a, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                self.assertEqual(c_a, 500, b_a)
+                self.assertFalse(b_a["ok"])
+                self.assertEqual(b_a["status"], "FAILED")
+                self.assertIn("status", str(b_a.get("error", "")).lower())
+
+                # Case B: ok=False without 'status'
+                orch.ingest_brief_and_plan = lambda **kwargs: {"ok": False, "error": "Simulated planner failure"}  # type: ignore[method-assign]
+                c_b, b_b, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                self.assertIn(c_b, {400, 500}, b_b)
+                self.assertFalse(b_b["ok"])
+                self.assertEqual(b_b["status"], "FAILED")
+                self.assertIn("Simulated planner failure", str(b_b.get("error", "")))
+
+                # Restore and confirm clean import still succeeds
+                orch.ingest_brief_and_plan = orig_ingest  # type: ignore[method-assign]
+                c_ok, b_ok, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                self.assertEqual(c_ok, 200, b_ok)
+                self.assertTrue(b_ok["ok"])
+            finally:
+                router._executor.shutdown(wait=True)
+
+    # 8. Northstar and Lumen Health project imports
+    def test_08_northstar_and_lumen_health_project_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            self.assertTrue(imp["ok"], imp)
+            nl_id = int(imp["northstar"]["project_id"])
+            lh_id = int(imp["lumen"]["project_id"])
+
+            nl_ov = orch.get_project_overview(nl_id)
+            lh_ov = orch.get_project_overview(lh_id)
+            self.assertIsNotNone(nl_ov)
+            self.assertIsNotNone(lh_ov)
+            self.assertEqual(nl_ov["project"]["project_code"], "NL-01")
+            self.assertEqual(nl_ov["trainee_count"], 20)
+            self.assertEqual(nl_ov["latest_plan"]["status"], "AWAITING_APPROVAL")
+            self.assertEqual(nl_ov["latest_plan"]["feasibility_status"], "FEASIBLE")
+
+            self.assertEqual(lh_ov["project"]["project_code"], "LH-01")
+            self.assertEqual(lh_ov["latest_plan"]["status"], "NEEDS_CLARIFICATION")
+            with orch.db.read() as conn:
+                lh_clars = conn.execute("SELECT COUNT(*) FROM clarification_requests WHERE project_id = ? AND status = 'OPEN'", (lh_id,)).fetchone()[0]
+                lh_drafts = conn.execute("SELECT COUNT(*) FROM message_drafts WHERE project_id = ? AND purpose = 'CLIENT_CLARIFICATION'", (lh_id,)).fetchone()[0]
+            self.assertGreaterEqual(lh_clars, 1)
+            self.assertEqual(lh_drafts, 1)
+
+    # 9. Database rollback or recovery after failed sample import
+    def test_09_database_rollback_after_failed_sample_import(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            keeper = orch.create_project(client_name="Keeper Corp", project_code="KP-01", title="Keeper Project")
+            keeper_id = int(keeper["id"])
+
+            orig_ingest = orch.ingest_brief_and_plan
+            calls = {"n": 0}
+
+            def fail_on_second(**kwargs: Any) -> Dict[str, Any]:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    return {"ok": False, "status": "FAILED", "error": "Injected Lumen failure", "error_category": "INJECTED_ERROR"}
+                return orig_ingest(**kwargs)
+
+            orch.ingest_brief_and_plan = fail_on_second  # type: ignore[method-assign]
+            try:
+                res = orch.import_sample_pack()
+            finally:
+                orch.ingest_brief_and_plan = orig_ingest  # type: ignore[method-assign]
+
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "FAILED")
+            self.assertTrue(res["rolled_back"])
+            with orch.db.read() as conn:
+                projs = [dict(r) for r in conn.execute("SELECT id, project_code FROM projects ORDER BY id").fetchall()]
+                self.assertEqual(projs, [{"id": keeper_id, "project_code": "KP-01"}])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM vendors").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM vendor_batches").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM trainees").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM plan_versions").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM source_documents").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM review_items").fetchone()[0], 0)
+            self.assertEqual(list(orch.config.uploads_dir.rglob("*")), [p for p in orch.config.uploads_dir.rglob("*") if p.is_dir()])
+
+            # Recovery: subsequent healthy import succeeds cleanly
+            res_ok = orch.import_sample_pack()
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertTrue(orch.audit_database_integrity()["ok"])
+
+    # 10. Concurrent reset protection
+    def test_10_concurrent_reset_and_import_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                acquired = router._admin_op_lock.acquire(blocking=False)
+                self.assertTrue(acquired)
+                router._admin_op_name = "database_reset"
+                try:
+                    c_rst, b_rst, _ = router.dispatch("POST", "/api/settings/reset-db", {}, {"confirm": "RESET_RELAY_DB"})
+                    self.assertEqual(c_rst, 409, b_rst)
+                    self.assertFalse(b_rst["ok"])
+                    self.assertEqual(b_rst["error_category"], "CONFLICT")
+
+                    c_imp, b_imp, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                    self.assertEqual(c_imp, 409, b_imp)
+                    self.assertFalse(b_imp["ok"])
+                    self.assertEqual(b_imp["error_category"], "CONFLICT")
+                finally:
+                    router._admin_op_name = None
+                    router._admin_op_lock.release()
+
+                # Active background job also blocks destructive reset cleanly with 409
+                _, jid, _ = orch.create_job("BRIEF_PLAN", project_id=None)
+                try:
+                    c_job, b_job, _ = router.dispatch("POST", "/api/settings/reset-db", {}, {"confirm": "RESET_RELAY_DB"})
+                    self.assertEqual(c_job, 409, b_job)
+                    self.assertEqual(b_job["error_category"], "ACTIVE_JOBS_CONFLICT")
+                finally:
+                    orch.finish_job(jid, "COMPLETED")
+            finally:
+                router._executor.shutdown(wait=True)
+
+    # 11. No unnecessary LLM or OCR inference during database reset
+    def test_11_no_unnecessary_llm_or_ocr_inference_during_reset_and_sample_import(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            chat_calls = {"count": 0}
+            show_calls = {"count": 0}
+
+            def transport(path: str, payload: Any, timeout: int) -> Dict[str, Any]:
+                if path == "/api/chat":
+                    chat_calls["count"] += 1
+                    raise AssertionError("LLM /api/chat must NOT be invoked during DB reset or sample seeding")
+                if path == "/api/show":
+                    show_calls["count"] += 1
+                return self._mock_online_transport()(path, payload, timeout)
+
+            orch = _make_temp_orch(td)
+            orch.model_manager = OllamaModelManager(orch.config, orch.db, transport_fn=transport)
+            router = RelayRouter(orch)
+            try:
+                c_r, b_r, _ = router.dispatch("POST", "/api/settings/reset-db", {}, {"confirm": "RESET_RELAY_DB"})
+                self.assertEqual(c_r, 200, b_r)
+                self.assertEqual(chat_calls["count"], 0)
+                self.assertEqual(show_calls["count"], 0)
+
+                c_i, b_i, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                self.assertEqual(c_i, 200, b_i)
+                self.assertEqual(chat_calls["count"], 0)
+                with orch.db.read() as conn:
+                    traces = conn.execute("SELECT is_live_llm, processing_status, model_id FROM agent_traces").fetchall()
+                self.assertGreaterEqual(len(traces), 2)
+                for tr in traces:
+                    self.assertEqual(int(tr["is_live_llm"]), 0)
+                    self.assertEqual(tr["model_id"], "deterministic-parser-v1")
+            finally:
+                router._executor.shutdown(wait=True)
+
+    # 12. Frontend loading-state recovery after API failure and timeout
+    def test_12_frontend_loading_state_recovery_and_timeout_handling(self) -> None:
+        import shutil
+        import subprocess
+
+        app_src = (ROOT_DIR / "src" / "App.tsx").read_text(encoding="utf-8")
+        settings_src = (ROOT_DIR / "src" / "pages" / "SettingsPage.tsx").read_text(encoding="utf-8")
+        api_src = (ROOT_DIR / "src" / "services" / "api.ts").read_text(encoding="utf-8")
+
+        self.assertIn("importInFlightRef", app_src)
+        self.assertIn("resetInFlightRef", settings_src)
+        self.assertIn("setResettingDb(false)", settings_src)
+        self.assertIn("setBusy(false)", settings_src)
+        self.assertIn("AbortController", api_src)
+        self.assertNotIn("onRefreshGlobal={() => {\n                    void refreshGlobal(true);", app_src)
+
+        node_bin = shutil.which("npx") or shutil.which("node")
+        tsx_local = ROOT_DIR / "node_modules" / ".bin" / ("tsx.cmd" if shutil.os.name == "nt" else "tsx")
+        if not tsx_local.exists() and not node_bin:
+            self.skipTest("tsx runtime not available for frontend module execution test.")
+
+        script = r"""
+import assert from 'node:assert/strict';
+import { API_TIMEOUTS, relayApi, requestJson } from './src/services/api.ts';
+
+assert.ok(API_TIMEOUTS.resetDbMs >= 10000);
+assert.ok(API_TIMEOUTS.sampleImportMs >= 30000);
+
+// 1. Structured backend JSON error (e.g. 500 or 409) rejects cleanly with exact message
+globalThis.fetch = async () =>
+  new Response(JSON.stringify({ ok: false, error: 'Database reset conflict' }), {
+    status: 409,
+    headers: { 'Content-Type': 'application/json' },
+  });
+await assert.rejects(() => relayApi.resetDatabase('RESET_RELAY_DB'), /Database reset conflict/);
+
+// 2. HTML error page from proxy strips HTML safely
+globalThis.fetch = async () =>
+  new Response('<html><body>502 Bad Gateway</body></html>', { status: 502 });
+await assert.rejects(() => relayApi.importSamplePack(), /HTTP 502: 502 Bad Gateway/);
+
+// 3. Hanging request aborts on per-operation timeout (never infinite spinner)
+globalThis.fetch = (_url, init) =>
+  new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => {
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      reject(err);
+    });
+  });
+await assert.rejects(() => requestJson('/api/settings/reset-db', { method: 'POST', body: '{}' }, 30), /Request timed out/);
+
+console.log('FRONTEND_API_RECOVERY_OK');
+"""
+        cmd = [str(tsx_local), "-"] if tsx_local.exists() else ["npx", "tsx", "-"]
+        proc = subprocess.run(cmd, input=script, cwd=str(ROOT_DIR), capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, f"Frontend recovery test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        self.assertIn("FRONTEND_API_RECOVERY_OK", proc.stdout)
+
+    # 13. Reset and sample import performance benchmark
+    def test_13_reset_and_sample_import_performance_benchmark(self) -> None:
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                # Seed once first so reset exercises backup + unlink + migrations
+                self.assertTrue(orch.import_sample_pack()["ok"])
+
+                t0 = time.perf_counter()
+                c_r, _, _ = router.dispatch("POST", "/api/settings/reset-db", {}, {"confirm": "RESET_RELAY_DB"})
+                reset_s = time.perf_counter() - t0
+                self.assertEqual(c_r, 200)
+
+                t1 = time.perf_counter()
+                c_i, b_i, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                import_s = time.perf_counter() - t1
+                self.assertEqual(c_i, 200, b_i)
+
+                t2 = time.perf_counter()
+                c_ov, _, _ = router.dispatch("GET", f"/api/projects/{b_i['northstar']['project_id']}/overview", {}, None)
+                ov_s = time.perf_counter() - t2
+                self.assertEqual(c_ov, 200)
+
+                t3 = time.perf_counter()
+                c_rep, _, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                repeat_s = time.perf_counter() - t3
+                self.assertEqual(c_rep, 200)
+
+                total_s = reset_s + import_s + ov_s
+                self.assertLess(total_s, 5.0, f"Reset+Import+Overview exceeded 5s target: {total_s:.3f}s")
+                self.assertLess(repeat_s, 1.0, f"Idempotent repeat import too slow: {repeat_s:.3f}s")
+            finally:
+                router._executor.shutdown(wait=True)
+
+    # 14. Compatibility with an unseen new project
+    def test_14_unseen_project_compatibility_uses_real_llm_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            live_calls = {"count": 0}
+            brief = (
+                "From: Meera Nair <meera@kestrelmed.example.com>\n"
+                "Subject: Diagnostics Coordinators Cohort\n\n"
+                "Client: Kestrel MedTech\n"
+                "We need 12 trainees on-site in Bengaluru for Diagnostics Associates.\n"
+                "Preferred training mode: classroom.\n"
+                "Training start date: 2027-04-05. Client interview: 2027-04-19.\n"
+                "Computer training is required (client will pay, certification required).\n"
+                "Business skills not required. Logic not required.\n"
+            )
+
+            def live_chat(payload: Dict[str, Any], _timeout: int) -> Dict[str, Any]:
+                live_calls["count"] += 1
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "fields": [
+                                {"field_key": "client_name", "value": "Kestrel MedTech", "extraction_status": "KNOWN", "supporting_quote": "Client: Kestrel MedTech", "confidence_estimate": 0.99},
+                                {"field_key": "contact_name", "value": "Meera Nair", "extraction_status": "KNOWN", "supporting_quote": "From: Meera Nair <meera@kestrelmed.example.com>", "confidence_estimate": 0.99},
+                                {"field_key": "contact_email", "value": "meera@kestrelmed.example.com", "extraction_status": "KNOWN", "supporting_quote": "From: Meera Nair <meera@kestrelmed.example.com>", "confidence_estimate": 0.99},
+                                {"field_key": "role_title", "value": "Diagnostics Associates", "extraction_status": "KNOWN", "supporting_quote": "for Diagnostics Associates.", "confidence_estimate": 0.98},
+                                {"field_key": "location", "value": "Bengaluru", "extraction_status": "KNOWN", "supporting_quote": "on-site in Bengaluru", "confidence_estimate": 0.99},
+                                {"field_key": "headcount", "value": 12, "extraction_status": "KNOWN", "supporting_quote": "We need 12 trainees", "confidence_estimate": 0.99},
+                                {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site in Bengaluru", "confidence_estimate": 0.98},
+                                {"field_key": "training_mode_preference", "value": "classroom", "extraction_status": "KNOWN", "supporting_quote": "Preferred training mode: classroom.", "confidence_estimate": 0.98},
+                                {"field_key": "start_date", "value": "2027-04-05", "extraction_status": "KNOWN", "supporting_quote": "Training start date: 2027-04-05.", "confidence_estimate": 0.99},
+                                {"field_key": "interview_date", "value": "2027-04-19", "extraction_status": "KNOWN", "supporting_quote": "Client interview: 2027-04-19.", "confidence_estimate": 0.99},
+                            ],
+                            "tracks": [
+                                {"skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN", "certification_required": True, "certification_status": "KNOWN", "supporting_quote": "Computer training is required (client will pay, certification required)."},
+                                {"skill": "Business", "required": False, "payer": "ABC", "payer_status": "KNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Business skills not required."},
+                                {"skill": "Logic", "required": False, "payer": "UNKNOWN", "payer_status": "UNKNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Logic not required."},
+                            ],
+                            "contradictions": [],
+                            "client_questions": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                    "prompt_eval_count": 320,
+                    "eval_count": 240,
+                    "total_duration": 310000000,
+                }
+
+            orch = _make_temp_orch(td)
+            orch.model_manager = OllamaModelManager(orch.config, orch.db, transport_fn=self._mock_online_transport(live_chat))
+            router = RelayRouter(orch)
+            try:
+                c_i, b_i, _ = router.dispatch("POST", "/api/datasets/import-sample", {}, {})
+                self.assertEqual(c_i, 200, b_i)
+                self.assertEqual(live_calls["count"], 0, "Sample import must not consume LLM calls")
+
+                c_p, b_p, _ = router.dispatch("POST", "/api/projects", {}, {
+                    "client_name": "Kestrel MedTech",
+                    "project_code": "KM-01",
+                    "title": "Diagnostics Coordinators",
+                    "simulated_date": "2027-03-15",
+                })
+                self.assertEqual(c_p, 201, b_p)
+                kpid = int(b_p["data"]["id"])
+
+                c_b, b_b, _ = router.dispatch("POST", f"/api/projects/{kpid}/brief", {}, {
+                    "filename": "kestrel_brief.txt",
+                    "content_text": brief,
+                })
+                self.assertEqual(c_b, 200, b_b)
+                self.assertTrue(b_b["ok"])
+                self.assertTrue(b_b["is_live_llm"])
+                self.assertGreaterEqual(live_calls["count"], 1)
+                self.assertEqual(b_b["headcount_qualification"], "EXACT")
+                self.assertNotEqual(b_b["status"], "FAILED")
+            finally:
+                router._executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

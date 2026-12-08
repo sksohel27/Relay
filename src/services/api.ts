@@ -121,21 +121,68 @@ export async function pollJobUntilDone(
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'relay-ui',
-      ...(init?.headers || {}),
-    },
-  });
+export const API_TIMEOUTS = {
+  defaultMs: 20_000,
+  resetDbMs: 30_000,
+  sampleImportMs: 60_000,
+  modelProbeMs: 45_000,
+  syncLongOpMs: 180_000,
+} as const;
+
+export async function requestJson<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutMs: number = API_TIMEOUTS.defaultMs,
+): Promise<T> {
+  const controller = new AbortController();
+  const externalSignal = init?.signal;
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer =
+    timeoutMs > 0
+      ? globalThis.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'relay-ui',
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Request timed out after ${Math.max(1, Math.ceil(timeoutMs / 1000))}s calling ${url}.`);
+    }
+    throw err;
+  } finally {
+    if (timer !== null) globalThis.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
   try {
     parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   } catch {
-    throw new Error(`HTTP ${res.status}: ${text.slice(0, 180)}`);
+    const cleanSnippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+    throw new Error(`HTTP ${res.status}: ${cleanSnippet || 'Unexpected non-JSON response from server'}`);
   }
   if (!res.ok || parsed.ok === false) {
     const msg =
@@ -189,22 +236,30 @@ export const relayApi = {
         error?: string | null;
         recovery_hint?: string | null;
       };
-    }>(`/api/models/discover?include_show=${includeShow ? 'true' : 'false'}`),
+    }>(`/api/models/discover?include_show=${includeShow ? 'true' : 'false'}`, undefined, API_TIMEOUTS.modelProbeMs),
 
   testModel: (model: string, taskType: 'text' | 'ocr' = 'text') =>
-    requestJson<{ ok: boolean; data: Record<string, unknown> }>('/api/models/test', {
-      method: 'POST',
-      body: JSON.stringify({ model, task_type: taskType }),
-    }),
+    requestJson<{ ok: boolean; data: Record<string, unknown> }>(
+      '/api/models/test',
+      {
+        method: 'POST',
+        body: JSON.stringify({ model, task_type: taskType }),
+      },
+      API_TIMEOUTS.modelProbeMs,
+    ),
 
   getHardware: (refresh = false) =>
     requestJson<{ ok: boolean; data: Record<string, unknown> }>(`/api/hardware${refresh ? '?refresh=1' : ''}`),
 
   unloadModel: (model?: string) =>
-    requestJson<{ ok: boolean; unloaded: boolean }>('/api/models/unload', {
-      method: 'POST',
-      body: JSON.stringify(model ? { model } : {}),
-    }),
+    requestJson<{ ok: boolean; unloaded: boolean }>(
+      '/api/models/unload',
+      {
+        method: 'POST',
+        body: JSON.stringify(model ? { model } : {}),
+      },
+      API_TIMEOUTS.modelProbeMs,
+    ),
 
   getSettings: () =>
     requestJson<{
@@ -271,13 +326,21 @@ export const relayApi = {
     }>('/api/admin/audit'),
 
   resetDatabase: (confirm: string) =>
-    requestJson<{ ok: boolean; message: string; backup_path: string | null }>('/api/settings/reset-db', {
-      method: 'POST',
-      body: JSON.stringify({ confirm }),
-    }),
+    requestJson<{ ok: boolean; message: string; backup_path: string | null }>(
+      '/api/settings/reset-db',
+      {
+        method: 'POST',
+        body: JSON.stringify({ confirm }),
+      },
+      API_TIMEOUTS.resetDbMs,
+    ),
 
   importSamplePack: () =>
-    requestJson<Record<string, unknown>>('/api/datasets/import-sample', { method: 'POST', body: '{}' }),
+    requestJson<Record<string, unknown>>(
+      '/api/datasets/import-sample',
+      { method: 'POST', body: '{}' },
+      API_TIMEOUTS.sampleImportMs,
+    ),
 
   listVendors: () =>
     requestJson<{ ok: boolean; data: { vendors: Array<Record<string, unknown>>; batches: Array<Record<string, unknown>> } }>('/api/vendors'),
@@ -316,10 +379,14 @@ export const relayApi = {
       model_override?: string;
     },
   ) =>
-    requestJson<Record<string, unknown>>(`/api/projects/${projectId}/brief`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    requestJson<Record<string, unknown>>(
+      `/api/projects/${projectId}/brief`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      API_TIMEOUTS.syncLongOpMs,
+    ),
 
   uploadBriefAsync: (
     projectId: number,
@@ -538,10 +605,14 @@ export const relayApi = {
     ),
 
   runSampleDay: (projectId: number, dayNumber: number) =>
-    requestJson<Record<string, unknown>>(`/api/projects/${projectId}/sample-days/${dayNumber}`, {
-      method: 'POST',
-      body: '{}',
-    }),
+    requestJson<Record<string, unknown>>(
+      `/api/projects/${projectId}/sample-days/${dayNumber}`,
+      {
+        method: 'POST',
+        body: '{}',
+      },
+      API_TIMEOUTS.syncLongOpMs,
+    ),
 
   runSampleDayAsync: (projectId: number, dayNumber: number, idempotencyKey: string) =>
     requestJson<AsyncJobSubmitResponse>(`/api/projects/${projectId}/sample-days/${dayNumber}?async=1`, {
@@ -558,10 +629,14 @@ export const relayApi = {
       files: Array<{ filename: string; content_base64?: string; content_text?: string }>;
     },
   ) =>
-    requestJson<Record<string, unknown>>(`/api/projects/${projectId}/daily-run`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    requestJson<Record<string, unknown>>(
+      `/api/projects/${projectId}/daily-run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      API_TIMEOUTS.syncLongOpMs,
+    ),
 
   runDailyBatchAsync: (
     projectId: number,
@@ -719,10 +794,14 @@ export const relayApi = {
     requestJson<{ ok: boolean; data: EvaluationReport | null; message?: string }>('/api/evaluation'),
 
   runEvaluation: (includeScale = false, models?: string[]) =>
-    requestJson<{ ok: boolean; data: EvaluationReport }>('/api/evaluation/run', {
-      method: 'POST',
-      body: JSON.stringify({ include_scale: includeScale, ...(models && models.length ? { models } : {}) }),
-    }),
+    requestJson<{ ok: boolean; data: EvaluationReport }>(
+      '/api/evaluation/run',
+      {
+        method: 'POST',
+        body: JSON.stringify({ include_scale: includeScale, ...(models && models.length ? { models } : {}) }),
+      },
+      API_TIMEOUTS.syncLongOpMs,
+    ),
 
   runEvaluationAsync: (includeScale: boolean, idempotencyKey: string, models?: string[]) =>
     requestJson<AsyncJobSubmitResponse>('/api/evaluation/run?async=1', {

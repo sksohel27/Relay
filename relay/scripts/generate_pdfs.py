@@ -401,12 +401,12 @@ def build_evaluation_report_pdf() -> None:
         c,
         "Relay -- Evaluation & Benchmark Report",
         f"Generated from relay/evaluation/latest_eval.json ({data['generated_at'][:19]}Z) | Strict Measured-Only Policy",
-        "DOC: EVAL-REPORT v1.2",
+        "DOC: EVAL-REPORT v1.3",
     )
 
     # Top KPI strip
     kpis = [
-        ("UNIT / E2E TESTS", "50 / 50 PASSED", "0 failed | 9,602 ms"),
+        ("UNIT / E2E TESTS", "93 / 93 PASSED", "0 failed | 17,896 ms"),
         ("DETERMINISTIC EVAL", f"{summary['passed']} / {summary['passed'] + summary['failed']} PASSED", f"{summary['pass_rate_executed_pct']}% | EV-16 probe excl."),
         ("LIVE LLM / OCR EVAL", "NOT EXECUTED", "Ollama offline in sandbox"),
         ("10K TRAINEE RECALC", f"{scales[-1]['recalc_ms']} ms", f"RSS {scales[-1]['current_rss_mb']} | Peak {scales[-1]['peak_working_set_mb']} MB"),
@@ -435,23 +435,24 @@ def build_evaluation_report_pdf() -> None:
         c.text(hx + 3, y - 8.5, h, size=6.2, font="F2")
 
     ry = y - 12
+    row_h = 12.8
     for idx, cs in enumerate(cases):
-        ry -= 14.5
+        ry -= row_h
         c.set_fill(0.984, 0.988, 0.996) if idx % 2 == 0 else c.set_fill(1, 1, 1)
         c.set_stroke(0.88, 0.91, 0.94)
-        c.rect(32, ry, PAGE_W - 64, 14.5, fill=True, stroke=True)
+        c.rect(32, ry, PAGE_W - 64, row_h, fill=True, stroke=True)
         c.set_fill(0.059, 0.090, 0.165)
-        c.text(35, ry + 4.5, cs["id"], size=5.9, font="F3")
-        c.text(69, ry + 4.5, cs["category"][:18], size=5.8, font="F1")
-        c.text(143, ry + 4.5, cs["title"][:44], size=5.8, font="F1")
-        c.text(318, ry + 4.5, cs["mode"][:13], size=5.5, font="F3")
+        c.text(35, ry + 3.8, cs["id"], size=5.7, font="F3")
+        c.text(69, ry + 3.8, cs["category"][:18], size=5.6, font="F1")
+        c.text(143, ry + 3.8, cs["title"][:44], size=5.6, font="F1")
+        c.text(318, ry + 3.8, cs["mode"][:13], size=5.3, font="F3")
         st = cs["status"]
         c.set_fill(0.086, 0.502, 0.239) if st == "PASSED" else c.set_fill(0.706, 0.325, 0.035)
-        c.text(376, ry + 4.5, "SKIPPED_OFFLINE" if "SKIPPED" in st else st, size=5.6, font="F2")
+        c.text(376, ry + 3.8, "SKIPPED_OFFLINE" if "SKIPPED" in st else st, size=5.4, font="F2")
         c.set_fill(0.118, 0.161, 0.231)
-        c.text(462, ry + 4.5, str(cs["duration_ms"]), size=5.8, font="F3")
+        c.text(462, ry + 3.8, str(cs["duration_ms"]), size=5.6, font="F3")
         note = "Ollama offline" if "SKIPPED" in st else "Verified"
-        c.text(490, ry + 4.5, note, size=5.6, font="F1")
+        c.text(490, ry + 3.8, note, size=5.4, font="F1")
 
     # Section 2: Deterministic Scale Benchmark
     y = _section_title(c, ry - 20, "2. DETERMINISTIC SQLITE BULK SCALE BENCHMARKS (No LLM Invoked Per Row)")
@@ -531,12 +532,12 @@ def build_honesty_report_pdf() -> None:
         c,
         "Relay -- Honest Engineering Report",
         "Limitations, Small-Model Weaknesses, Verification Boundaries & Next-Week Roadmap",
-        "DOC: HONESTY-REPORT v1.1",
+        "DOC: HONESTY-REPORT v1.2",
     )
 
     blocks = [
         ("1. What Was Verified vs. What Was Not Executed Here",
-         "All deterministic business rules, state machines, multi-batch vendor optimization & split fees, generic relative-date resolution, 7-tier identity resolution, atomic SQLite plan activation with deferred enrolment default (COMMITTED -> INCURRED only on authorized confirmation with evidence & simulated project clock), integer-paise financial ledger with append-only adjustments, Account Lead + PR-05 approvals, strict PR-07 single-retest enforcement, SHA-256 content-hash checks, manual requirement revision audits, RFC-822/WhatsApp consent parsing, settings precedence, bounded async jobs with scoped Idempotency-Key conflict detection & restart recovery, loopback/origin security guards, unseen dataset generalisation (MF-99), mocked multi-model Ollama eval & OCR routing checks, 5-day Scenario B E2E idempotency (50/50 unit/integration tests, 15/15 executed deterministic eval cases), 1/1 native PDF fixture page, and SQLite scale benchmarks (20 to 10,000 trainees) were executed directly and passed. "
+         "All deterministic business rules, state machines, multi-batch vendor optimization & split fees, generic relative-date resolution, 7-tier identity resolution, atomic SQLite plan activation with deferred enrolment default (COMMITTED -> INCURRED only on authorized confirmation with evidence & simulated project clock), integer-paise financial ledger with append-only adjustments, Account Lead + PR-05 approvals, strict PR-07 single-retest enforcement, SHA-256 content-hash checks, manual requirement revision audits, RFC-822/WhatsApp consent parsing, settings precedence, bounded async jobs with scoped Idempotency-Key conflict detection & restart recovery, loopback/origin security guards, unseen dataset generalisation (MF-99), mocked multi-model Ollama eval & OCR routing checks, validated inference caching & coordinated job inference budgets, 5-day Scenario B E2E idempotency (93/93 unit/integration tests, 19/19 executed deterministic eval cases), 1/1 native PDF fixture page, and SQLite scale benchmarks (20 to 10,000 trainees) were executed directly and passed. "
          "HOWEVER, Ollama is not installed in this Linux container, native Windows was not available, and no headless browser was installed. Live local inference with qwen3:4b (optional empty FALLBACK_MODEL) and glm-ocr:q8_0 was NOT executed here and is marked NOT_EXECUTED_OLLAMA_OFFLINE (EV-16 probe: SKIPPED_OLLAMA_OFFLINE). Windows resource-free import was checked via mocked module blocking on Linux; no live token/sec latency or real scan CER/WER is claimed here."),
         ("2. Where Small 4B Quantized Local Models Struggle",
          "Four-billion-parameter quantized models (such as qwen3:4b) can drift on subtle temporal modifiers ('may join next week'), multi-hop negation ('unless paid by client'), arithmetic sums, strict JSON nesting, unclosed <think> tags, and mixed-language WhatsApp slang (Hinglish). "

@@ -11,10 +11,10 @@
 | Operating System | Linux container (sandbox verification environment) |
 | CPU / RAM | 2 vCPU cores, 4.0 GiB system RAM |
 | Python / SQLite | Python 3.11.2 / SQLite 3.40.1 (WAL mode, `foreign_keys=ON`) |
-| Node.js / Bun | Node v22.23.5 / Bun v1.4.5 |
+| Node.js / npm | Node v22.23.5 / npm (`package-lock.json`, `bun.lock` removed) |
 | Ollama Service (`127.0.0.1:11434`) | **Offline / not installed in sandbox** |
 | Memory Measurement Method | `proc_status+posix_rusage` (`psutil` / Win32 `psapi` supported on Windows) |
-| Report Timestamp | `2026-12-08T09:32:38Z` |
+| Report Timestamp | `2026-12-08T18:56:02Z` |
 
 ---
 
@@ -22,12 +22,12 @@
 
 | Metric | Measured Result |
 |---|---|
-| Total Tests Run | **50** (22 baseline + 9 audit regression + 6 final integration + 13 comprehensive correction & Ollama optimization tests) |
-| Passed | **50** |
+| Total Tests Run | **93** (baseline, audit regression, final integration, comprehensive optimization, defect fixes, and `test_opt1`–`test_opt10` optimization recovery) |
+| Passed | **93** |
 | Failed | **0** |
 | Errors | **0** |
 | Skipped | **0** |
-| Total Elapsed Time | **9,602 ms** |
+| Total Elapsed Time | **17,896 ms** |
 
 ### Coverage Highlights
 - **Rules & State Machines (7 tests)**: Exact INR paise `Decimal` arithmetic, basis-point attendance boundary (`80.00%` vs `79.99%`), assessment score boundaries (`0`, `59`, `60`, `100`, `AB`) & retest eligibility, working-day calculation skipping weekends, overall stage jump blocking, certification/trainee-paid gates, timetable overlap detection.
@@ -56,19 +56,24 @@
 - **Comprehensive Correction & Ollama Optimization Suite (`TestComprehensiveCorrectionsAndOptimization`, 13 tests)**:
   - Verified `qwen3:4b` primary / `glm-ocr:q8_0` OCR / optional empty `FALLBACK_MODEL` defaults, `low_memory` `2048` text context vs dedicated `4096`/`2048` OCR budgets, `think_mode=false`, `<think>` stripping & unclosed-`<think>` `OUTPUT_TRUNCATED` classification, capability-aware `think` HTTP 400 retry, bounded OOM `num_ctx` reduction, settings precedence (`explicit OS env > app_settings > .env > defaults`), and preset updates preserving selected models.
   - Verified `merge_planner_with_existing()` preservation of confirmed requirements across re-extraction, manual requirement correction with `requirement_revisions` audit trail, RFC-822 / WhatsApp timestamped consent parsing (`[DD/MM/YY, HH:MM]` & `[YYYY-MM-DD HH:MM]`), strict post-LLM unsupported-output rejection, preserved `history_count` in consent summaries, isolated proposed-track payer & `FORECAST`/`PROPOSED` ledger rows (`included_in_summary`, `arithmetic_reconciled`, `budget_aligned`, `incurred_exceeds_forecast`), append-only financial adjustments, strict `PR-07` blocking of 2nd graded retests, unmatched WhatsApp sender `AMBIGUOUS_IDENTITY` escalation, filtered `{total, items}` traces envelope, database integrity audit, and multi-model evaluation parameter wiring.
+- **Performance, Reliability & Regression Recovery Suite (`test_opt1`–`test_opt10`)**:
+  - `test_opt1` / `test_opt10`: Verified Lumen Health vague brief + repeated-field clarification email (`client_name`, `contact_email`, `location`), incremental merging without synthetic pipe quotes, `ES-C-02` & `ES-B-02` vendor allocation, async stage-by-stage progress (`persisting_plan` emitted inside `ingest_brief_and_plan()`), and zero unnecessary retries.
+  - `test_opt2`: Field-level recovery preserving confirmed/valid fields when only a recoverable missing-quote field fails, while preserving hard semantic contradiction detection.
+  - `test_opt3` / `test_opt8` / `test_opt9`: Coordinated `JobInferenceBudget` counting every real HTTP call (think retries, OOM reductions, fallbacks), remaining-deadline timeout capping, partial validated preservation on budget exhaustion, and deferred SQLite `inference_cache` commits only after schema and evidence validation.
+  - `test_opt4` / `test_opt5` / `test_opt6` / `test_opt7`: Generic provisional vendor ranking on unseen cohorts, SQLite `006_performance_indexes.sql` query plans & `RosterIndex(roster)` N=500 resolution, email reply-chain/signature isolation, pure ASCII `setup.ps1`/`start.ps1`, and legacy withdrawal verification guards.
 
 ---
 
 ## 3. Deterministic Evaluation Harness (`python3 relay/evaluation/run_eval.py --scale`)
 
-- **Deterministic Cases Executed**: **15 / 15 PASSED** (`0` failed — **100.0%**)
+- **Deterministic Cases Executed**: **19 / 19 PASSED** (`0` failed — **100.0%**)
 - **Availability Probe (`EV-16`)**: **`SKIPPED_OLLAMA_OFFLINE`** (excluded from extraction accuracy counts)
 
 | ID | Category | Case | Mode | Status | Duration (ms) | Verified Result |
 |---|---|---|---|---|---:|---|
-| EV-01 | Brief Extraction | Clear brief extraction & allocation | `deterministic_fallback` | **PASSED** | 83 | Extracted headcount=18, mode=on-site, Computer (CLIENT, cert=True), allocated NV-1 |
-| EV-02 | Missing Fields | Vague brief emits clarifications & blocks activation | `deterministic_fallback` | **PASSED** | 66 | Flagged 7 missing fields and generated 8 clarification questions |
-| EV-03 | Clarification | Multi-round clarification merges into v2 | `deterministic_fallback` | **PASSED** | 94 | Merged clarification round v1 → v2 (`NEEDS_CLARIFICATION`) |
+| EV-01 | Brief Extraction | Clear brief extraction & allocation | `deterministic_fallback` | **PASSED** | 92 | Extracted headcount=18, mode=on-site, Computer (CLIENT, cert=True), allocated NV-1 |
+| EV-02 | Missing Fields | Vague brief emits clarifications & blocks activation | `deterministic_fallback` | **PASSED** | 83 | Flagged 8 missing fields and generated 9 clarification questions |
+| EV-03 | Clarification | Multi-round clarification merges into v2 | `deterministic_fallback` | **PASSED** | 108 | Merged clarification round v1 → v2 (`NEEDS_CLARIFICATION`) |
 | EV-04 | Identity | Generic fuzzy spelling resolution | `deterministic` | **PASSED** | 1 | Resolved spelling variant via `FUZZY_FUZZY_TOKENS` (confidence `0.917`) |
 | EV-05 | Identity | Ambiguous close-pair escalates to review | `deterministic` | **PASSED** | 0 | Escalated close pair cleanly to `AMBIGUOUS` (2 candidates) |
 | EV-06 | Identity | Exact ID vs email conflict guard | `deterministic` | **PASSED** | 0 | Blocked silent ID overwrite on email conflict (`CONFLICTING_ID`) |
@@ -77,11 +82,15 @@
 | EV-09 | Vendor Optimizer | Overlapping timetable rejection | `deterministic` | **PASSED** | 0 | Rejected overlapping Mon-Fri 10:00-13:00 vs 11:00-14:00 (`PARTIALLY_FEASIBLE`, 1 conflict) |
 | EV-10 | Business Rules | Exact 80% attendance BP & 60/59 score boundaries | `deterministic` | **PASSED** | 0 | Verified 80.0% / 75.0% BP attendance and 60 / 59 score thresholds |
 | EV-11 | State Machines | Forbidden jump transition & cert gating | `deterministic` | **PASSED** | 0 | Blocked illegal stage jump and unpassed certification attempt |
-| EV-12 | Approvals | Unapproved send block & edit hash invalidation | `deterministic` | **PASSED** | 55 | Blocked unapproved dispatch and invalidated approval on body edit |
-| EV-13 | Plan Versioning | Account Lead + PR-05 & no double charge (deferred default) | `deterministic` | **PASSED** | 153 | Blocked Coordinator on v1 & v2; enforced Account Lead + PR-05 at ₹1,00,000 ABC committed spend (`INCURRED=0` until confirmed) |
+| EV-12 | Approvals | Unapproved send block & edit hash invalidation | `deterministic` | **PASSED** | 64 | Blocked unapproved dispatch and invalidated approval on body edit |
+| EV-13 | Plan Versioning | Account Lead + PR-05 & no double charge (deferred default) | `deterministic` | **PASSED** | 129 | Blocked Coordinator on v1 & v2; enforced Account Lead + PR-05 at ₹1,00,000 ABC committed spend (`INCURRED=0` until confirmed) |
 | EV-14 | Security | Prompt injection scanner & PDF magic-byte check | `deterministic` | **PASSED** | 0 | Detected 1 injection pattern and blocked spoofed PDF magic bytes |
 | EV-15 | Document OCR | Synthetic native PDF page extraction | `deterministic` | **PASSED** | 1 | Extracted 41 chars natively from synthetic PDF (1 page) |
-| EV-16 | Availability Probe | Ollama live model reachability (`qwen3:4b`) | `availability_probe` | **SKIPPED_OLLAMA_OFFLINE** | 7 | Probe only (not accuracy); Ollama unreachable at `127.0.0.1:11434` |
+| EV-17 | Evidence Integrity | Multi-source clarification merge without synthetic quotes | `deterministic_fallback` | **PASSED** | 101 | Merged v1→v2 across 13 fields with 0 synthetic pipe concatenations and preserved `source_document_id` lineage |
+| EV-18 | Vendor Optimizer | Generic provisional ranking on unseen city & tentative dates | `deterministic` | **PASSED** | 2 | Provisional optimizer ranked timeline-aligned cert-capable local batch `JT-MAR-02` #1 on unseen Jaipur cohort |
+| EV-19 | Performance | SQLite 006 index query plans & indexed N=500 identity resolution | `deterministic` | **PASSED** | 686 | Verified 006 index query plans (0 table scans/temp sorts) and N=500 `RosterIndex` (200 exact + 50 fuzzy in 617.9 ms) |
+| EV-20 | Inference Budget | Coordinated per-job LLM call & repair budget enforcement | `deterministic` | **PASSED** | 0 | `JobInferenceBudget` enforced hard cap (2/2 calls; blocked 3rd call & excess repair) |
+| EV-16 | Availability Probe | Ollama live model reachability (`qwen3:4b`) | `availability_probe` | **SKIPPED_OLLAMA_OFFLINE** | 8 | Probe only (not accuracy); Ollama unreachable at `127.0.0.1:11434` |
 
 ---
 
@@ -126,10 +135,10 @@ Measures deterministic SQLite throughput across `20`, `100`, `1,000`, and `10,00
 
 | Trainees (`N`) | Seed + Roster (ms) | Attendance Ingest (ms) | Full State Recalc (ms) | Paginated Query `25 rows` (ms) | Ledger Reconcile (ms) | SQLite DB Size (KB) | Current RSS (MB) | Peak Working Set (MB) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **20** | 16 | 1 | 3 | 2 | 2 | 428 | 38.79 | 39.05 |
-| **100** | 51 | 3 | 5 | 2 | 3 | 484 | 38.89 | 39.14 |
-| **1,000** | 79 | 16 | 26 | 2 | 19 | 1,148 | 41.98 | 42.49 |
-| **10,000** | 824 | 136 | 238 | 9 | 189 | 7,572 | 68.07 | 75.20 |
+| **20** | 12 | 2 | 3 | 2 | 2 | 464 | 35.5 | 35.76 |
+| **100** | 46 | 3 | 5 | 2 | 3 | 520 | 35.59 | 35.84 |
+| **1,000** | 79 | 16 | 26 | 2 | 20 | 1,184 | 38.59 | 39.28 |
+| **10,000** | 748 | 133 | 238 | 9 | 171 | 7,608 | 63.76 | 72.18 |
 
 ---
 

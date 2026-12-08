@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,7 +17,8 @@ import type { DiscoveredModel, HealthResponse, ParameterMeta } from '../types/re
 
 interface SettingsPageProps {
   health: HealthResponse | null;
-  onRefreshGlobal: () => void;
+  onRefreshGlobal: (refreshHealth?: boolean) => void;
+  onDatabaseReset?: () => Promise<void> | void;
   onNotify: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
@@ -51,7 +52,8 @@ const MODEL_KEYS = new Set([
   'drafter_model',
 ]);
 
-export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPageProps) {
+export function SettingsPage({ health, onRefreshGlobal, onDatabaseReset, onNotify }: SettingsPageProps) {
+  const resetInFlightRef = useRef(false);
   const [config, setConfig] = useState<Record<string, unknown>>({});
   const [form, setForm] = useState<Record<string, unknown>>({});
   const [paramMeta, setParamMeta] = useState<Record<string, ParameterMeta>>({});
@@ -76,6 +78,9 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
   const [restartKeys, setRestartKeys] = useState<string[]>([]);
 
   const [busy, setBusy] = useState(false);
+  const [resettingDb, setResettingDb] = useState(false);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const [dbSuccess, setDbSuccess] = useState<string | null>(null);
   const [backupInfo, setBackupInfo] = useState<{ filename: string | null; size_bytes: number; created_at: string } | null>(null);
   const [auditResult, setAuditResult] = useState<{
     ok: boolean;
@@ -278,16 +283,33 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
   };
 
   const handleResetDb = async () => {
+    if (resetInFlightRef.current || busy || resettingDb) return;
+    resetInFlightRef.current = true;
+    setResettingDb(true);
     setBusy(true);
+    setDbError(null);
+    setDbSuccess(null);
     try {
       const res = await relayApi.resetDatabase(resetToken.trim());
       setResetToken('');
       setAuditResult(null);
-      onNotify(res.message || 'Database reset cleanly.');
-      onRefreshGlobal();
+      setBackupInfo(null);
+      const msg = res.message || 'Database reset cleanly.';
+      setDbSuccess(msg);
+      onNotify(msg);
+      if (onDatabaseReset) {
+        await onDatabaseReset();
+      } else {
+        onRefreshGlobal(false);
+      }
+      await loadSettings();
     } catch (e) {
-      onNotify((e as Error).message, 'err');
+      const msg = (e as Error).message || 'Failed to reset database.';
+      setDbError(msg);
+      onNotify(msg, 'err');
     } finally {
+      resetInFlightRef.current = false;
+      setResettingDb(false);
       setBusy(false);
     }
   };
@@ -409,7 +431,7 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
               onClick={() => {
                 void loadSettings();
                 void loadModels();
-                onRefreshGlobal();
+                onRefreshGlobal(true);
               }}
               className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] rounded cursor-pointer"
             >
@@ -1223,21 +1245,34 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
             Automatically writes a timestamped backup before clearing tables and re-running migrations. Original source datasets are untouched. Type{' '}
             <span className="font-mono font-semibold text-[#303030]">RESET_RELAY_DB</span> to confirm.
           </p>
+          {dbError && (
+            <div role="alert" className="p-2.5 bg-[#FEF2F2] border border-[#FECACA] rounded text-[12px] text-[#C62828] flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{dbError}</span>
+            </div>
+          )}
+          {dbSuccess && (
+            <div className="p-2.5 bg-[#F0FDF4] border border-[#BBF7D0] rounded text-[12px] text-[#16843A] flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{dbSuccess}</span>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <input
               type="text"
               value={resetToken}
+              disabled={resettingDb}
               onChange={(e) => setResetToken(e.target.value)}
               placeholder="RESET_RELAY_DB"
               className="relay-input h-9 w-56 font-mono text-[12px]"
             />
             <button
               type="button"
-              disabled={busy || resetToken.trim() !== 'RESET_RELAY_DB'}
+              disabled={busy || resettingDb || resetToken.trim() !== 'RESET_RELAY_DB'}
               onClick={() => void handleResetDb()}
               className="px-3.5 py-2 text-[12px] font-semibold bg-[#C62828] text-white rounded hover:bg-[#A51E1E] disabled:opacity-40 cursor-pointer whitespace-nowrap"
             >
-              Reset Database
+              {resettingDb ? 'Resetting Database...' : 'Reset Database'}
             </button>
           </div>
         </div>

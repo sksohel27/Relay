@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import traceback
 import urllib.parse
@@ -208,6 +209,8 @@ class RelayRouter:
         self.mm = orchestrator.model_manager
         # Bounded background pool (max 2 workers; local Ollama inference stays serial inside ModelManager)
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="relay-job")
+        self._admin_op_lock = threading.Lock()
+        self._admin_op_name: Optional[str] = None
         self._recover_interrupted_jobs()
 
     def _recover_interrupted_jobs(self) -> int:
@@ -855,9 +858,43 @@ class RelayRouter:
 
             if method == "POST" and path == "/api/settings/reset-db":
                 if str(body.get("confirm", "")).strip() != "RESET_RELAY_DB":
-                    return 400, {"ok": False, "error": "Explicit confirmation token 'RESET_RELAY_DB' is required."}, "application/json"
-                bkp = self.db.reset_database()
-                return 200, {"ok": True, "message": "Database reset cleanly and migrations re-applied.", "backup_path": str(bkp) if bkp else None}, "application/json"
+                    return 400, {"ok": False, "error": "Explicit confirmation token 'RESET_RELAY_DB' is required.", "error_category": "INVALID_CONFIRMATION"}, "application/json"
+                if not self._admin_op_lock.acquire(blocking=False):
+                    return 409, {
+                        "ok": False,
+                        "error": f"Another operation ({self._admin_op_name or 'database operation'}) is already in progress. Wait for it to finish.",
+                        "error_category": "CONFLICT",
+                    }, "application/json"
+                self._admin_op_name = "database_reset"
+                try:
+                    with self.db.read() as conn:
+                        active_cnt = int(
+                            conn.execute(
+                                "SELECT COUNT(*) AS c FROM processing_jobs WHERE status IN ('QUEUED', 'IN_PROGRESS')"
+                            ).fetchone()["c"]
+                            or 0
+                        )
+                    if active_cnt > 0 or bool(getattr(self.mm, "_in_flight", None)):
+                        return 409, {
+                            "ok": False,
+                            "error": f"Cannot reset database while {max(active_cnt, 1)} background job(s) are active. Wait for them to finish.",
+                            "error_category": "ACTIVE_JOBS_CONFLICT",
+                        }, "application/json"
+                    bkp = self.db.reset_database()
+                    # Keep configured model & runtime preferences synced cleanly in the fresh app_settings table
+                    self.config.save_persisted_settings(self.db, updated_by="db_reset")
+                    self.config.save_model_verification_state(self.db, updated_by="db_reset")
+                    self.mm._last_health = None
+                    self.mm._active_model = None
+                    self.mm._model_digests.clear()
+                    return 200, {
+                        "ok": True,
+                        "message": "Database reset cleanly and migrations re-applied.",
+                        "backup_path": str(bkp) if bkp else None,
+                    }, "application/json"
+                finally:
+                    self._admin_op_name = None
+                    self._admin_op_lock.release()
 
             if method == "POST" and path == "/api/admin/backup":
                 label = _parse_optional_str(body, "label", "manual", max_len=40) or "manual"
@@ -879,8 +916,24 @@ class RelayRouter:
 
             # --- Sample Pack & Vendors ---
             if method == "POST" and path == "/api/datasets/import-sample":
-                res = self.orch.import_sample_pack()
-                return (200 if res.get("ok") else 400), res, "application/json"
+                if not self._admin_op_lock.acquire(blocking=False):
+                    return 409, {
+                        "ok": False,
+                        "status": "FAILED",
+                        "error": f"Another operation ({self._admin_op_name or 'sample import'}) is already in progress. Please wait.",
+                        "error_category": "CONFLICT",
+                    }, "application/json"
+                self._admin_op_name = "sample_import"
+                try:
+                    res = self.orch.import_sample_pack()
+                    if res.get("ok"):
+                        return 200, res, "application/json"
+                    err_cat = str(res.get("error_category") or "")
+                    code = 409 if err_cat == "CONFLICT" else (500 if err_cat in {"INVALID_PLAN_RESPONSE", "SAMPLE_IMPORT_FAILED"} else 400)
+                    return code, res, "application/json"
+                finally:
+                    self._admin_op_name = None
+                    self._admin_op_lock.release()
 
             if method == "GET" and path == "/api/vendors":
                 with self.db.read() as conn:

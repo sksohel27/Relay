@@ -1324,6 +1324,12 @@ def run_extractor_agent(
         return False, [], ec, em
 
     for ch in chunks:
+        jb = model_manager.active_budget
+        if jb is not None:
+            ok_b, msg_b = jb.can_call()
+            if not ok_b:
+                failed_err_cat, failed_err_msg = "BUDGET_EXHAUSTED", msg_b
+                break
         ok_c, outs_c, ec_c, em_c = _run_ext_chunk(ch)
         if not ok_c:
             failed_err_cat, failed_err_msg = ec_c, em_c
@@ -1338,9 +1344,14 @@ def run_extractor_agent(
     error_category = failed_err_cat
     error_message = failed_err_msg
 
-    if failed_err_cat is None and chunk_outputs:
+    has_partial_budget_events = (failed_err_cat == "BUDGET_EXHAUSTED" and bool(chunk_outputs))
+    if (failed_err_cat is None and chunk_outputs) or has_partial_budget_events:
         merged_events: List[ExtractedEventItem] = []
         merged_warnings: List[str] = []
+        if has_partial_budget_events:
+            merged_warnings.append(
+                f"Job inference budget exhausted after {len(chunk_outputs)} validated chunk(s); preserved partial results for human review."
+            )
         seen_ev: set[Tuple[str, str, str]] = set()
         for co in chunk_outputs:
             for ev in co.events:
@@ -1348,13 +1359,15 @@ def run_extractor_agent(
                 if sig not in seen_ev:
                     seen_ev.add(sig)
                     merged_events.append(ev)
+                if has_partial_budget_events:
+                    ev.review_required = True
             for w in co.warnings:
                 if w not in merged_warnings:
                     merged_warnings.append(w)
         ext_out = ExtractorOutput(events=merged_events, warnings=merged_warnings)
         if cache_hit:
             inference_mode = "cached_ollama"
-    elif allow_fallback and error_category in {"OLLAMA_OFFLINE", "MODEL_NOT_INSTALLED", "MODEL_TIMEOUT", "OUT_OF_MEMORY"}:
+    elif allow_fallback and error_category in {"OLLAMA_OFFLINE", "MODEL_NOT_INSTALLED", "MODEL_TIMEOUT", "OUT_OF_MEMORY", "BUDGET_EXHAUSTED"}:
         ext_out = _generic_deterministic_extract(
             text,
             doc_type=doc_type,

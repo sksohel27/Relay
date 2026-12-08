@@ -11,7 +11,7 @@ Relay is a local-first, resource-efficient agentic workflow system built for the
 
 Designed as a lightweight modular monolith for a consumer **Windows laptop with 8 GB system RAM** (CPU-only, automatic GPU, or low-memory mode — no Kubernetes, Redis, Kafka, vector DB, or cloud inference required):
 
-- **Authoritative Python Backend (`/relay/`)**: SQLite (`WAL`, `foreign_keys=ON`, 40+ normalized tables across additive migrations `001`–`004` including `app_settings` and `requirement_revisions`), 3 strict JSON-schema agents (`ProjectPlannerAgent`, `UpdateExtractorAgent`, `CommunicationDrafterAgent`), deterministic rule engine (`PR-01`..`PR-07`, `TR-01`..`TR-05`, `DR-01`..`DR-02`, `CM-01`..`CM-02`, `PV-01`, `VA-01`), bounded exact vendor optimizer with alternative batch selection, 7-tier generic identity resolver, hybrid PDF + selective local Ollama OCR pipeline, immutable plan versioning, integer-paise financial ledger with append-only adjustments, content-hash approvals, and 18-step idempotent daily runner. Supports **FastAPI + Uvicorn** when installed and gracefully falls back to Python 3.11 stdlib `ThreadingHTTPServer`.
+- **Authoritative Python Backend (`/relay/`)**: SQLite (`WAL`, `foreign_keys=ON`, 40+ normalized tables across additive migrations `001`–`006` including `app_settings`, `requirement_revisions`, and hot-table performance indexes), 3 strict JSON-schema agents (`ProjectPlannerAgent`, `UpdateExtractorAgent`, `CommunicationDrafterAgent`), deterministic rule engine (`PR-01`..`PR-07`, `TR-01`..`TR-05`, `DR-01`..`DR-02`, `CM-01`..`CM-02`, `PV-01`, `VA-01`), bounded exact vendor optimizer with alternative batch selection, 7-tier generic identity resolver, hybrid PDF + selective local Ollama OCR pipeline, immutable plan versioning, integer-paise financial ledger with append-only adjustments, content-hash approvals, and 18-step idempotent daily runner. Supports **FastAPI + Uvicorn** when installed and gracefully falls back to Python 3.11 stdlib `ThreadingHTTPServer`.
 - **Shared Local Ollama Runtime**: Pre-configured for pre-installed **`qwen3:4b`** (primary text model, `THINK_MODE=false`, `TEXT_CONTEXT_LENGTH=2048` in `low_memory` mode) and **`glm-ocr:q8_0`** (selective OCR/vision model with dedicated `OCR_CONTEXT_LENGTH=4096`, `OCR_MAX_OUTPUT_TOKENS=2048`). `FALLBACK_MODEL` is optional and empty by default (no automatic downloads or silent model swaps). Sequential single-model residency (`OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`, `MAX_CONCURRENT_INFERENCE=1`, `CLOUD_ENABLED=false`, loopback-only `http://127.0.0.1:11434`).
 - **Lightweight Express Proxy (`/server.ts`, port `3000`)**: Spawns `python -m relay.api` on `127.0.0.1:8000` (if not already running), transparently proxies `/api/*` with zero duplicated business rules, and serves the Vite dev middleware or built `dist/` bundle.
 - **React + TypeScript + Tailwind v4 Workbench (`/src/`)**: 2COMS corporate theme across 9 operational views (`Overview`, `Brief & Plan`, `Daily Execution`, `Plan Changes`, `Human Review`, `Drafts & Approvals`, `Financial Ledger`, `Trace & Evaluation`, `Settings`) plus an analytical per-trainee detail drawer with `Prev`/`Next` navigation, manual requirement editing & revision history, uncached re-extraction, document reprocessing, live Ollama model discovery/testing, database backup/audit, and append-only ledger adjustments.
@@ -61,8 +61,8 @@ npm start
 ## Verification & Evaluation Commands
 
 ```bash
-# Run the full 50-test unit, integration, security, generalization, audit, final-integration,
-# extraction/UI-correction & Ollama optimization regression, and Scenario B E2E suite
+# Run the full 93-test unit, integration, security, generalization, audit, final-integration,
+# extraction/UI-correction, Ollama optimization & regression-recovery, and Scenario B E2E suite
 python3 relay/run_tests.py
 
 # Run the cross-platform evaluation harness (Windows/macOS/Linux; no Unix resource dependency),
@@ -78,11 +78,11 @@ npm run build
 ### Verified Environment Note (Honesty Disclosure)
 
 In the build container (Linux sandbox, Python 3.11.2, Node 22.23.5, 4 GiB RAM, 2 CPU cores), **Ollama was not installed or running**, **native Windows was not available**, and **no headless browser** was installed, so:
-- All **50/50** unit, integration, mocked-Ollama, security, unseen-dataset (`MF-99`), audit-regression (Fixes 1–9), final integration/validation (`test_final1`–`test_final6`), comprehensive correction & Ollama optimization (`TestComprehensiveCorrectionsAndOptimization`, 13 tests), and full 5-day Scenario B E2E tests **passed** (`9,602 ms`).
-- **15/15** executed deterministic evaluation cases **passed** (`100.0%`), while `EV-16` (strictly an availability probe for `qwen3:4b`, excluded from accuracy) is recorded as **`SKIPPED_OLLAMA_OFFLINE`** (`7 ms`).
+- All **93/93** unit, integration, mocked-Ollama, security, unseen-dataset (`MF-99`), audit-regression (Fixes 1–9), final integration/validation (`test_final1`–`test_final6`), comprehensive correction & Ollama optimization (`TestComprehensiveCorrectionsAndOptimization`, 13 tests), performance/reliability optimization & recovery (`test_opt1`–`test_opt10`), and full 5-day Scenario B E2E tests **passed** (`17,896 ms`).
+- **19/19** executed deterministic evaluation cases **passed** (`100.0%`), while `EV-16` (strictly an availability probe for `qwen3:4b`, excluded from accuracy) is recorded as **`SKIPPED_OLLAMA_OFFLINE`** (`8 ms`).
 - The **8-task uncached live Ollama LLM evaluation** (`qwen3:4b`, optional fallback empty by default, with explicit model unload) and **8-fixture real binary OCR evaluation** (`glm-ocr:q8_0`) are honestly recorded as **`NOT_EXECUTED_OLLAMA_OFFLINE`** (with `1/1` native PDF page verified at `CER=0.0000`, `WER=0.0000`). Both paths were exercised end-to-end with mocked transport in automated tests.
 - Windows compatibility of `relay/evaluation/run_eval.py` was verified on Linux by blocking the Unix `resource` module during import; native Windows execution of `setup.ps1` and `start.ps1` was **not** run in this Linux sandbox and should be confirmed on Windows.
-- Deterministic SQLite bulk scale benchmarks (`20`, `100`, `1,000`, `10,000` trainees) were **measured directly** with distinct current RSS and peak working-set memory (`68.07 MB` current RSS / `75.20 MB` peak working set at `N=10,000`).
+- Deterministic SQLite bulk scale benchmarks (`20`, `100`, `1,000`, `10,000` trainees) were **measured directly** with distinct current RSS and peak working-set memory (`63.76 MB` current RSS / `72.18 MB` peak working set at `N=10,000`).
 - Run `python relay/evaluation/run_eval.py --scale` on your local Ollama-equipped Windows laptop to record live `qwen3:4b` and `glm-ocr:q8_0` metrics into `relay/evaluation/latest_eval.json`.
 
 ---

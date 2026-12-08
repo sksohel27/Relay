@@ -246,7 +246,7 @@ def _generic_deterministic_brief_parse(
                                 )
         return ExtractedField(value=None, extraction_status="UNKNOWN", source_document_id=doc_id, review_required=True)
 
-    start_f = _extract_date_field(["training to start", "start ", "starting"])
+    start_f = _extract_date_field(["training to start", "training starts", "starts ", "start ", "starting"])
     interview_f = _extract_date_field(["interview"])
     offer_f = _extract_date_field(["offer"])
     joining_f = _extract_date_field(["joining", "onboard"])
@@ -1590,6 +1590,9 @@ def validate_scalar_fields_semantic(
 
         # Any extracted non-null value or KNOWN claim MUST have a verbatim quote in its source document
         if not quote_ok:
+            if f.validation_status == "UNVERIFIED_RECOVERED" and status == "UNCONFIRMED" and f.review_required:
+                warnings.append(f"Field '{fname}' unverified quote downgraded to UNCONFIRMED pending human review.")
+                continue
             if status == "KNOWN" or fname in {"location", "headcount", "start_date", "interview_date", "offer_date", "joining_date", "work_mode", "preferred_vendor", "contact_email"}:
                 hard_errs.append(f"Field '{fname}' value '{val}' lacks a verbatim supporting_quote in brief.")
             else:
@@ -2079,6 +2082,7 @@ def run_planner_agent(
     requirement_version: str = "",
     source_texts_by_doc_id: Optional[Dict[int, str]] = None,
     progress_callback: Optional[Callable[[str, int, str], None]] = None,
+    use_llm: bool = True,
 ) -> Dict[str, Any]:
     """Run Agent 1 (Project Planner) with adaptive compact vs modular routing, multi-source evidence, and semantic validation."""
     t0 = time.monotonic()
@@ -2269,6 +2273,113 @@ def run_planner_agent(
 
         ec = str(res.get("error_category") or "MODEL_ERROR")
         em = str(res.get("error_message") or "Model extraction failed.")
+
+        # Field-level evidence recovery: preserve valid fields and retry/downgrade ONLY recoverable unsupported fields
+        if ec == "UNSUPPORTED_OUTPUT" and isinstance(res.get("parsed"), dict):
+            hard_errs = list(res.get("hard_errors") or ([em] if em else []))
+            if hard_errs and not any(_is_hard_semantic_contradiction(e) for e in hard_errs):
+                parsed_obj = res["parsed"]
+                fmap = parsed_obj.get("fields") if "fields" in parsed_obj and isinstance(parsed_obj.get("fields"), dict) else parsed_obj
+                rec_fields: List[str] = []
+                all_recoverable = True
+                for err in hard_errs:
+                    m_fld = re.match(r"^Field '([a-z_]+)'", err)
+                    if m_fld and isinstance(fmap, dict) and m_fld.group(1) in fmap:
+                        fk = m_fld.group(1)
+                        if fk not in rec_fields:
+                            rec_fields.append(fk)
+                    else:
+                        all_recoverable = False
+                        break
+                if all_recoverable and rec_fields:
+                    # Retry ONLY affected fields when necessary (and budget/retries permit)
+                    jb = model_manager.active_budget
+                    can_targeted_retry = (
+                        depth == 0
+                        and model_manager.active_config.max_retries > 0
+                        and (jb is None or jb.can_call()[0])
+                    )
+                    if can_targeted_retry and task_label in {"compact_combined", "clarification_combined"}:
+                        target_schema = {
+                            "type": "object",
+                            "properties": {
+                                "fields": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "field_key": {"type": "string", "enum": rec_fields},
+                                            "value": {"type": ["string", "integer", "null"]},
+                                            "extraction_status": {"type": "string", "enum": ["KNOWN", "INFERRED", "UNCONFIRMED", "UNKNOWN"]},
+                                            "supporting_quote": {"type": "string"},
+                                            "confidence_estimate": {"type": "number"},
+                                        },
+                                        "required": ["field_key", "value", "extraction_status", "supporting_quote"],
+                                    },
+                                }
+                            },
+                            "required": ["fields"],
+                        }
+                        rec_instr = (
+                            f"Targeted Field Verification: Re-extract ONLY these field(s) with an exact verbatim supporting_quote from <UNTRUSTED_BRIEF>: {', '.join(rec_fields)}. "
+                            "If not explicitly stated verbatim in <UNTRUSTED_BRIEF>, return value=null and extraction_status='UNKNOWN'."
+                        )
+                        rec_prompt = f"{prompt_prefix}{chunk_txt}\n</UNTRUSTED_BRIEF>\n\n{rec_instr}"
+                        rec_res = invoke_and_validate(
+                            model_manager=model_manager,
+                            task_name="planner",
+                            system_prompt=system_prompt,
+                            user_prompt=rec_prompt,
+                            json_schema=target_schema,
+                            prompt_version=f"{PROMPT_VERSION}.targeted_{task_label}",
+                            schema_version=f"{SCHEMA_VERSION}.targeted_fields",
+                            validation_version="planner_val.v4",
+                            requirement_version=requirement_version,
+                            validator_fn=lambda d: validate_planner_fields_payload(d, tuple(rec_fields), doc_id=doc_id),
+                            evidence_fn=lambda fd: validate_scalar_fields_semantic(
+                                {k: fd[k] for k in rec_fields if k in fd},
+                                brief_text, known_vendors=known_vendors, known_cities=known_cities,
+                                default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
+                            ),
+                            source_hash="",
+                            context_hash=ctx_hash,
+                            policy_version=str(policy.get("version_tag", "")),
+                            max_retries=0,
+                            use_cache=False,
+                            model_override=model_override,
+                            max_output_tokens_override=min(256, pred_tok),
+                        )
+                        _record_meta_from_res(rec_res)
+                        if rec_res.get("ok") and isinstance(rec_res.get("parsed"), dict):
+                            for fk in rec_fields:
+                                if fk in rec_res["parsed"]:
+                                    fmap[fk] = rec_res["parsed"][fk]
+                            rem_h, _ = evidence_fn(parsed_obj)
+                            if not rem_h:
+                                return True, [parsed_obj], None, None
+                            if any(_is_hard_semantic_contradiction(e) for e in rem_h):
+                                return False, [], "UNSUPPORTED_OUTPUT", "; ".join(rem_h[:5])
+                            hard_errs = rem_h
+
+                    # Downgrade ONLY affected unsupported fields so valid fields are preserved
+                    for err in hard_errs:
+                        m_fld = re.match(r"^Field '([a-z_]+)'", err)
+                        if m_fld and m_fld.group(1) in fmap:
+                            fk = m_fld.group(1)
+                            ef_bad = fmap[fk]
+                            ef_bad.extraction_status = "UNCONFIRMED" if ef_bad.value not in (None, "") else "UNKNOWN"
+                            ef_bad.validation_status = "UNVERIFIED_RECOVERED"
+                            ef_bad.review_required = True
+                            validation_log_all.append({
+                                "stage": "field_level_recovery",
+                                "field_key": fk,
+                                "action": "downgraded_to_unconfirmed",
+                                "reason": err,
+                            })
+                    rem_after_h, _ = evidence_fn(parsed_obj)
+                    if not rem_after_h:
+                        return True, [parsed_obj], None, None
+
         # Bounded sub-chunk split retry if output was truncated or budget exceeded
         if ec in {"OUTPUT_TRUNCATED", "CONTEXT_BUDGET_EXCEEDED"} and depth < 2 and len(chunk_txt) > 160:
             half_tok = max(60, estimate_tokens(chunk_txt) // 2)
@@ -2326,7 +2437,7 @@ def run_planner_agent(
     can_try_compact_combined = (len(chunks) == 1) and (combined_prompt_est <= budget.context_length)
     used_combined_ok = False
 
-    if can_try_compact_combined:
+    if use_llm and can_try_compact_combined:
         is_clar = bool(existing_requirements)
         extraction_route = "clarification_incremental_1call" if is_clar else "compact_combined_1call"
         _emit_progress(
@@ -2372,10 +2483,16 @@ def run_planner_agent(
             # Schema mismatch (e.g. legacy modular transport or constrained model) or output truncation -> fall back to modular 3-task!
             extraction_route = "modular_fallback_after_combined"
 
-    if not used_combined_ok and failed_err_cat is None:
+    if use_llm and not used_combined_ok and failed_err_cat is None:
         total_steps = max(1, len(chunks) * 3)
         step_idx = 0
         for ch_i, ch in enumerate(chunks):
+            jb = model_manager.active_budget
+            if jb is not None:
+                ok_b, msg_b = jb.can_call()
+                if not ok_b:
+                    failed_err_cat, failed_err_msg = "BUDGET_EXHAUSTED", msg_b
+                    break
             step_idx += 1
             _emit_progress("semantic_extraction", 20 + int((step_idx / total_steps) * 45), f"Extracting profile fields (chunk {ch_i + 1}/{len(chunks)})")
             ok_p, p_list, ec_p, em_p = _invoke_chunk_bounded(
@@ -2391,6 +2508,12 @@ def run_planner_agent(
                 break
             prof_results.extend(p_list)
 
+            jb = model_manager.active_budget
+            if jb is not None:
+                ok_b, msg_b = jb.can_call()
+                if not ok_b:
+                    failed_err_cat, failed_err_msg = "BUDGET_EXHAUSTED", msg_b
+                    break
             step_idx += 1
             _emit_progress("semantic_extraction", 20 + int((step_idx / total_steps) * 45), f"Extracting timeline dates (chunk {ch_i + 1}/{len(chunks)})")
             ok_t, t_list, ec_t, em_t = _invoke_chunk_bounded(
@@ -2406,6 +2529,12 @@ def run_planner_agent(
                 break
             time_results.extend(t_list)
 
+            jb = model_manager.active_budget
+            if jb is not None:
+                ok_b, msg_b = jb.can_call()
+                if not ok_b:
+                    failed_err_cat, failed_err_msg = "BUDGET_EXHAUSTED", msg_b
+                    break
             step_idx += 1
             _emit_progress("semantic_extraction", 20 + int((step_idx / total_steps) * 45), f"Extracting training tracks (chunk {ch_i + 1}/{len(chunks)})")
             ok_k, k_list, ec_k, em_k = _invoke_chunk_bounded(
@@ -2436,7 +2565,17 @@ def run_planner_agent(
     error_category = failed_err_cat
     error_message = failed_err_msg
 
-    if failed_err_cat is None and prof_results and time_results:
+    has_partial_budget_results = (
+        failed_err_cat == "BUDGET_EXHAUSTED"
+        and bool(prof_results or time_results or track_results)
+    )
+    if has_partial_budget_results:
+        validation_log_all.append({
+            "stage": "budget_exhausted_partial_preserved",
+            "message": failed_err_msg or "Job inference budget exhausted; preserved validated partial results.",
+        })
+
+    if (failed_err_cat is None and prof_results and time_results) or has_partial_budget_results:
         _emit_progress("field_validation", 70, "Merging chunks and validating semantic evidence")
         if cache_hit:
             inference_mode = "cached_ollama"
@@ -2602,6 +2741,21 @@ def run_planner_agent(
                 "duration_ms": int((time.monotonic() - t0) * 1000),
                 "human_review_required": True,
             }
+    elif not use_llm:
+        _emit_progress("deterministic_parser", 65, "Running deterministic parser (sample pack / non-LLM seeding)")
+        planner_out = _generic_deterministic_brief_parse(
+            brief_text,
+            known_skills=known_skills,
+            known_vendors=known_vendors,
+            known_cities=known_cities,
+            doc_id=doc_id,
+            default_year=default_year,
+        )
+        inference_mode = "deterministic_fallback"
+        extraction_route = "deterministic_fallback"
+        model_id = "deterministic-parser-v1"
+        is_live_llm = False
+        cache_hit = False
     elif allow_fallback and error_category in {"OLLAMA_OFFLINE", "MODEL_NOT_INSTALLED", "MODEL_TIMEOUT", "OUT_OF_MEMORY", "BUDGET_EXHAUSTED"}:
         _emit_progress("deterministic_fallback", 65, "Local model unavailable; running deterministic parser")
         planner_out = _generic_deterministic_brief_parse(
@@ -2710,7 +2864,7 @@ def run_planner_agent(
         required_start=start_iso,
         interview_date=iv_iso,
         training_mode_preference=str(planner_out.training_mode_preference.value) if planner_out.training_mode_preference.value else None,
-        preferred_vendor=str(planner_out.preferred_vendor.value) if planner_out.preferred_vendor.value else None,
+        preferred_vendor=str(planner_out.preferred_vendor.value) if (planner_out.preferred_vendor.value and planner_out.preferred_vendor.extraction_status in {"KNOWN", "HUMAN_VERIFIED"}) else None,
         reserved_by_batch=reserved_by_batch,
         trainee_fee_cap_paise=int(policy.get("trainee_fee_cap_paise", 300000)),
         target_start_hint=target_start_hint,

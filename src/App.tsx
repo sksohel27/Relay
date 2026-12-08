@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, Play, Plus, X } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Sidebar } from './components/Sidebar';
@@ -49,18 +49,21 @@ export default function App() {
   const [newTitle, setNewTitle] = useState('');
   const [newCity, setNewCity] = useState('');
 
+  const importInFlightRef = useRef(false);
+  const createInFlightRef = useRef(false);
+
   const notify = useCallback((msg: string, tone: 'ok' | 'err' = 'ok') => {
     setToast({ msg, tone });
   }, []);
 
   useEffect(() => {
-    if (!toast) return;
+    if (!toast || toast.tone === 'err') return;
     const t = window.setTimeout(() => setToast(null), 6500);
     return () => window.clearTimeout(t);
   }, [toast]);
 
   const refreshGlobal = useCallback(
-    async (refreshHealth = false) => {
+    async (refreshHealth = false): Promise<ProjectListItem[]> => {
       try {
         const [hRes, pRes] = await Promise.all([
           relayApi.getHealth(refreshHealth),
@@ -73,8 +76,13 @@ export default function App() {
           if (prev && list.some((p) => p.id === prev)) return prev;
           return list.length > 0 ? list[0].id : null;
         });
+        if (list.length === 0) {
+          setOverview(null);
+        }
+        return list;
       } catch (e) {
         notify((e as Error).message, 'err');
+        return [];
       }
     },
     [notify],
@@ -102,15 +110,26 @@ export default function App() {
   }, [refreshOverview]);
 
   const handleImportSample = async () => {
+    if (importInFlightRef.current || busy) return;
+    importInFlightRef.current = true;
     setBusy(true);
     try {
-      await relayApi.importSamplePack();
-      notify('Imported Scenario B sample pack (Northstar NL-01 & Lumen Health LH-01).');
-      await refreshGlobal(false);
-      await refreshOverview();
+      const res = await relayApi.importSamplePack();
+      const nsStatus = String((res?.northstar as Record<string, unknown> | undefined)?.plan_status || '');
+      const lhStatus = String((res?.lumen as Record<string, unknown> | undefined)?.plan_status || '');
+      notify(
+        nsStatus && lhStatus
+          ? `Imported Scenario B sample pack (NL-01: ${nsStatus}, LH-01: ${lhStatus}).`
+          : 'Imported Scenario B sample pack (Northstar NL-01 & Lumen Health LH-01).',
+      );
+      const list = await refreshGlobal(false);
+      if (activeProjectId && list.some((p) => p.id === activeProjectId)) {
+        await refreshOverview();
+      }
     } catch (e) {
-      notify((e as Error).message, 'err');
+      notify((e as Error).message || 'Sample pack import failed.', 'err');
     } finally {
+      importInFlightRef.current = false;
       setBusy(false);
     }
   };
@@ -132,7 +151,9 @@ export default function App() {
   };
 
   const handleCreateProject = async () => {
+    if (createInFlightRef.current || busy) return;
     if (!newClient.trim() || !newCode.trim() || !newTitle.trim()) return;
+    createInFlightRef.current = true;
     setBusy(true);
     try {
       const res = await relayApi.createProject({
@@ -153,6 +174,7 @@ export default function App() {
     } catch (e) {
       notify((e as Error).message, 'err');
     } finally {
+      createInFlightRef.current = false;
       setBusy(false);
     }
   };
@@ -164,6 +186,13 @@ export default function App() {
     void refreshGlobal(false);
     void refreshOverview();
   }, [refreshGlobal, refreshOverview]);
+
+  const handleDatabaseReset = useCallback(async () => {
+    setProjects([]);
+    setActiveProjectId(null);
+    setOverview(null);
+    await refreshGlobal(false);
+  }, [refreshGlobal]);
 
   return (
     <ErrorBoundary scope="Relay Application" onReset={() => void refreshGlobal(true)}>
@@ -347,10 +376,10 @@ export default function App() {
               {section === 'settings' && (
                 <SettingsPage
                   health={health}
-                  onRefreshGlobal={() => {
-                    void refreshGlobal(true);
-                    void refreshOverview();
+                  onRefreshGlobal={(refreshHealth = false) => {
+                    void refreshGlobal(refreshHealth);
                   }}
+                  onDatabaseReset={handleDatabaseReset}
                   onNotify={notify}
                 />
               )}

@@ -352,11 +352,14 @@ def _build_deterministic_eval_cases() -> List[Dict[str, Any]]:
             r2 = o.ingest_brief_and_plan(
                 project_id=pid, filename="b2.txt",
                 raw_bytes=b"From: Priya Nair <priya@helios.example.com>\nSubject: Re: Batch\n\nConfirmed 14 trainees on-site in Jaipur starting 2027-05-03. Computer paid by client, certification required. Interview 2027-05-14.",
+                is_clarification_reply=True,
             )
             with o.db.read() as conn:
+                pv1_doc = int(conn.execute("SELECT source_document_id FROM plan_versions WHERE id = ?", (r1["plan_version_id"],)).fetchone()["source_document_id"])
+                pv2_doc = int(conn.execute("SELECT source_document_id FROM plan_versions WHERE id = ?", (r2["plan_version_id"],)).fetchone()["source_document_id"])
                 reqs = conn.execute("SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ?", (pid, r2["plan_version_id"])).fetchall()
             assert all(" | " not in str(r["supporting_quote"] or "") for r in reqs), "Synthetic pipe quote found"
-            assert any(r["field_name"] == "location" and int(r["source_document_id"]) in {r1["source_document_id"], r2["source_document_id"]} for r in reqs)
+            assert any(r["field_key"] == "location" and int(r["source_document_id"]) in {pv1_doc, pv2_doc} for r in reqs)
             return f"Merged v1->v2 across {len(reqs)} fields with 0 synthetic pipe concatenations and preserved source_document_id lineage"
 
     def c18() -> str:
@@ -398,18 +401,22 @@ def _build_deterministic_eval_cases() -> List[Dict[str, Any]]:
             assert any("idx_event_evidence_event_ver" in s for s in ev_plan) and not any("SCAN event_evidence" in s for s in ev_plan)
             assert any("idx_agent_traces_proj_id_desc" in s for s in tr_plan) and not any("TEMP B-TREE" in s.upper() for s in tr_plan)
 
+        _first = ("Arjun", "Bhavna", "Chetan", "Divya", "Ekta", "Farhan", "Gauri", "Harsh", "Ishaan", "Jaya", "Kabir", "Lavanya", "Manav", "Niharika", "Omkar", "Pranav", "Qasim", "Riya", "Sagar", "Tanvi", "Uday", "Varsha", "Waqar", "Xena", "Yash", "Zoya")
+        _last = ("Kapoor", "Mehta", "Rao", "Verma", "Patel", "Nair", "Sinha", "Joshi", "Desai", "Kulkarni", "Menon", "Iyer", "Sethi", "Gupta", "Bhatia", "Chauhan", "Malhotra", "Trivedi", "Saxena", "Banerjee", "Bose", "Reddy", "Pillai", "Rathore", "Chopra")
+        _pairs = [f"{fn} {ln}" for ln in _last for fn in _first]
         roster = [
-            {"id": i, "trainee_code": f"EV{i:04d}", "full_name": f"Dev{i} Kulkarni{i % 29}", "email": f"dev{i}@eval.example.com", "phone": f"97000{i:05d}"}
+            {"id": i, "trainee_code": f"EV{i:04d}", "full_name": _pairs[i - 1], "email": f"dev{i}@eval.example.com", "phone": f"97000{i:05d}"}
             for i in range(1, 501)
         ]
-        idx = RosterIndex.from_roster(roster)
+        idx = RosterIndex(roster)
         t0 = time.perf_counter()
         for i in range(1, 201):
-            r = resolve_trainee_identity(raw_ref=f"Dev{i} Kulkarni{i % 29}", email=f"dev{i}@eval.example.com", roster=roster, roster_index=idx)
-            assert r.status == "RESOLVED" and r.trainee_id == i
+            r = resolve_trainee_identity(name=_pairs[i - 1], email=f"dev{i}@eval.example.com", roster=roster, roster_index=idx)
+            assert r.status == "MATCHED" and r.trainee_id == i
         for i in range(1, 51):
-            r = resolve_trainee_identity(raw_ref=f"Devv{i} Kulkarni{i % 29}", roster=roster, roster_index=idx)
-            assert r.status == "RESOLVED" and r.trainee_id == i
+            p0, p1 = _pairs[i - 1].split()
+            r = resolve_trainee_identity(name=f"{p0}{p0[-1]} {p1}", roster=roster, roster_index=idx)
+            assert r.status == "MATCHED" and r.trainee_id == i
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return f"Verified 006 index query plans (0 table scans/temp sorts) and N=500 RosterIndex (200 exact + 50 fuzzy in {ms}ms)"
 

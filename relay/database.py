@@ -112,6 +112,13 @@ class Database:
         safe_label = "".join(c if c.isalnum() or c in "-_" else "_" for c in label)[:40]
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = self.backups_dir / f"relay_{ts}_{safe_label}.db"
+        self.snapshot_to(dest)
+        return dest
+
+    def snapshot_to(self, dest_path: Path) -> None:
+        """Create an atomic consistent SQLite snapshot at dest_path using the online backup API."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         with self._write_lock:
             src = self._connect()
             dst = sqlite3.connect(str(dest))
@@ -120,7 +127,20 @@ class Database:
             finally:
                 dst.close()
                 src.close()
-        return dest
+
+    def restore_from(self, src_path: Path) -> None:
+        """Atomically restore the database in-place from a SQLite snapshot file."""
+        src_p = Path(src_path)
+        if not src_p.exists():
+            raise FileNotFoundError(f"Snapshot database not found: {src_p}")
+        with self._write_lock:
+            src = sqlite3.connect(str(src_p))
+            dst = self._connect()
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
 
     def migrate(self) -> List[str]:
         """Apply pending additive SQL migrations transactionally, backing up before schema changes."""

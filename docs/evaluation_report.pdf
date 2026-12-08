@@ -1,5 +1,5 @@
 %PDF-1.4
-%ï¿½ï¿½ï¿½ï¿½
+%âãÏÓ
 1 0 obj
 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
 endobj
@@ -13,7 +13,7 @@ endobj
 << /Type /Pages /Kids [6 0 R] /Count 1 >>
 endobj
 5 0 obj
-<< /Length 18441 >>
+<< /Length 20724 >>
 stream
 0.059 0.090 0.165 rg
 0.00 773.89 595.28 68.00 re f
@@ -22,25 +22,25 @@ stream
 1.000 1.000 1.000 rg
 BT /F2 15.00 Tf 1 0 0 1 32.00 807.89 Tm (Relay -- Evaluation & Benchmark Report) Tj ET
 0.796 0.835 0.882 rg
-BT /F1 8.40 Tf 1 0 0 1 32.00 790.89 Tm (Generated from relay/evaluation/latest_eval.json \(2026-12-08T09:32:38Z\) | Strict Measured-Only Policy) Tj ET
+BT /F1 8.40 Tf 1 0 0 1 32.00 790.89 Tm (Generated from relay/evaluation/latest_eval.json \(2026-12-08T18:56:02Z\) | Strict Measured-Only Policy) Tj ET
 0.576 0.773 0.992 rg
-BT /F3 7.80 Tf 1 0 0 1 430.28 807.89 Tm (DOC: EVAL-REPORT v1.2) Tj ET
+BT /F3 7.80 Tf 1 0 0 1 430.28 807.89 Tm (DOC: EVAL-REPORT v1.3) Tj ET
 0.973 0.980 0.988 rg
 0.796 0.835 0.882 RG
 32.00 707.89 127.50 40.00 re B
 0.390 0.450 0.540 rg
 BT /F2 5.80 Tf 1 0 0 1 39.00 736.89 Tm (UNIT / E2E TESTS) Tj ET
 0.059 0.090 0.165 rg
-BT /F2 9.20 Tf 1 0 0 1 39.00 723.89 Tm (50 / 50 PASSED) Tj ET
+BT /F2 9.20 Tf 1 0 0 1 39.00 723.89 Tm (93 / 93 PASSED) Tj ET
 0.278 0.333 0.412 rg
-BT /F3 5.80 Tf 1 0 0 1 39.00 713.89 Tm (0 failed | 9,602 ms) Tj ET
+BT /F3 5.80 Tf 1 0 0 1 39.00 713.89 Tm (0 failed | 17,896 ms) Tj ET
 0.973 0.980 0.988 rg
 0.796 0.835 0.882 RG
 166.50 707.89 127.50 40.00 re B
 0.390 0.450 0.540 rg
 BT /F2 5.80 Tf 1 0 0 1 173.50 736.89 Tm (DETERMINISTIC EVAL) Tj ET
 0.059 0.090 0.165 rg
-BT /F2 9.20 Tf 1 0 0 1 173.50 723.89 Tm (15 / 15 PASSED) Tj ET
+BT /F2 9.20 Tf 1 0 0 1 173.50 723.89 Tm (19 / 19 PASSED) Tj ET
 0.278 0.333 0.412 rg
 BT /F3 5.80 Tf 1 0 0 1 173.50 713.89 Tm (100.0% | EV-16 probe excl.) Tj ET
 0.973 0.980 0.988 rg
@@ -60,7 +60,7 @@ BT /F2 5.80 Tf 1 0 0 1 442.50 736.89 Tm (10K TRAINEE RECALC) Tj ET
 0.059 0.090 0.165 rg
 BT /F2 9.20 Tf 1 0 0 1 442.50 723.89 Tm (238 ms) Tj ET
 0.278 0.333 0.412 rg
-BT /F3 5.80 Tf 1 0 0 1 442.50 713.89 Tm (RSS 68.07 | Peak 75.2 MB) Tj ET
+BT /F3 5.80 Tf 1 0 0 1 442.50 713.89 Tm (RSS 63.76 | Peak 72.18 MB) Tj ET
 0.118 0.227 0.541 rg
 BT /F2 10.00 Tf 1 0 0 1 32.00 689.89 Tm (1. EVALUATION HARNESS RESULTS \(python3 relay/evaluation/run_eval.py --scale\)) Tj ET
 0.796 0.835 0.882 RG
@@ -78,332 +78,384 @@ BT /F2 6.20 Tf 1 0 0 1 462.00 665.39 Tm (ms) Tj ET
 BT /F2 6.20 Tf 1 0 0 1 490.00 665.39 Tm (Measured Outcome) Tj ET
 0.984 0.988 0.996 rg
 0.880 0.910 0.940 RG
-32.00 647.39 531.28 14.50 re B
+32.00 649.09 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 651.89 Tm (EV-01) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 651.89 Tm (Brief Extraction) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 651.89 Tm (Clear brief extraction & allocation \(fallbac) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 651.89 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 652.89 Tm (EV-01) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 652.89 Tm (Brief Extraction) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 652.89 Tm (Clear brief extraction & allocation \(fallbac) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 652.89 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 651.89 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 652.89 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 651.89 Tm (83) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 651.89 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 652.89 Tm (92) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 652.89 Tm (Verified) Tj ET
 1.000 1.000 1.000 rg
 0.880 0.910 0.940 RG
-32.00 632.89 531.28 14.50 re B
+32.00 636.29 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 637.39 Tm (EV-02) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 637.39 Tm (Missing Fields) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 637.39 Tm (Vague brief emits clarifications & blocks ac) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 637.39 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 640.09 Tm (EV-02) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 640.09 Tm (Missing Fields) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 640.09 Tm (Vague brief emits clarifications & blocks ac) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 640.09 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 637.39 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 640.09 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 637.39 Tm (66) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 637.39 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 640.09 Tm (83) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 640.09 Tm (Verified) Tj ET
 0.984 0.988 0.996 rg
 0.880 0.910 0.940 RG
-32.00 618.39 531.28 14.50 re B
+32.00 623.49 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 622.89 Tm (EV-03) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 622.89 Tm (Clarification) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 622.89 Tm (Multi-round clarification merges into v2) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 622.89 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 627.29 Tm (EV-03) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 627.29 Tm (Clarification) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 627.29 Tm (Multi-round clarification merges into v2) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 627.29 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 622.89 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 627.29 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 622.89 Tm (94) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 622.89 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 627.29 Tm (108) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 627.29 Tm (Verified) Tj ET
 1.000 1.000 1.000 rg
 0.880 0.910 0.940 RG
-32.00 603.89 531.28 14.50 re B
+32.00 610.69 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 608.39 Tm (EV-04) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 608.39 Tm (Identity) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 608.39 Tm (Generic fuzzy spelling resolution) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 608.39 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 614.49 Tm (EV-04) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 614.49 Tm (Identity) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 614.49 Tm (Generic fuzzy spelling resolution) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 614.49 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 608.39 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 614.49 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 608.39 Tm (1) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 608.39 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 614.49 Tm (1) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 614.49 Tm (Verified) Tj ET
 0.984 0.988 0.996 rg
 0.880 0.910 0.940 RG
-32.00 589.39 531.28 14.50 re B
+32.00 597.89 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 593.89 Tm (EV-05) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 593.89 Tm (Identity) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 593.89 Tm (Ambiguous close-pair escalates to review) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 593.89 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 601.69 Tm (EV-05) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 601.69 Tm (Identity) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 601.69 Tm (Ambiguous close-pair escalates to review) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 601.69 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 593.89 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 601.69 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 593.89 Tm (0) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 593.89 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 601.69 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 601.69 Tm (Verified) Tj ET
 1.000 1.000 1.000 rg
 0.880 0.910 0.940 RG
-32.00 574.89 531.28 14.50 re B
+32.00 585.09 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 579.39 Tm (EV-06) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 579.39 Tm (Identity) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 579.39 Tm (Exact ID vs email conflict guard) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 579.39 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 588.89 Tm (EV-06) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 588.89 Tm (Identity) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 588.89 Tm (Exact ID vs email conflict guard) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 588.89 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 579.39 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 588.89 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 579.39 Tm (0) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 579.39 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 588.89 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 588.89 Tm (Verified) Tj ET
 0.984 0.988 0.996 rg
 0.880 0.910 0.940 RG
-32.00 560.39 531.28 14.50 re B
+32.00 572.29 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 564.89 Tm (EV-07) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 564.89 Tm (Modality) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 564.89 Tm (WhatsApp consent YES/NO/QUESTION/UNDECIDED s) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 564.89 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 576.09 Tm (EV-07) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 576.09 Tm (Modality) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 576.09 Tm (WhatsApp consent YES/NO/QUESTION/UNDECIDED s) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 576.09 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 564.89 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 576.09 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 564.89 Tm (0) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 564.89 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 576.09 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 576.09 Tm (Verified) Tj ET
 1.000 1.000 1.000 rg
 0.880 0.910 0.940 RG
-32.00 545.89 531.28 14.50 re B
+32.00 559.49 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 550.39 Tm (EV-08) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 550.39 Tm (Vendor Optimizer) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 550.39 Tm (Trainee fee cap rejection \(>INR 3,000\)) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 550.39 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 563.29 Tm (EV-08) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 563.29 Tm (Vendor Optimizer) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 563.29 Tm (Trainee fee cap rejection \(>INR 3,000\)) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 563.29 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 550.39 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 563.29 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 550.39 Tm (0) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 550.39 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 563.29 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 563.29 Tm (Verified) Tj ET
 0.984 0.988 0.996 rg
 0.880 0.910 0.940 RG
-32.00 531.39 531.28 14.50 re B
+32.00 546.69 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 535.89 Tm (EV-09) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 535.89 Tm (Vendor Optimizer) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 535.89 Tm (Overlapping timetable rejection) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 535.89 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 550.49 Tm (EV-09) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 550.49 Tm (Vendor Optimizer) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 550.49 Tm (Overlapping timetable rejection) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 550.49 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 535.89 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 550.49 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 535.89 Tm (0) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 535.89 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 550.49 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 550.49 Tm (Verified) Tj ET
 1.000 1.000 1.000 rg
 0.880 0.910 0.940 RG
-32.00 516.89 531.28 14.50 re B
+32.00 533.89 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 521.39 Tm (EV-10) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 521.39 Tm (Business Rules) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 521.39 Tm (Exact 80% attendance BP & 60/59 score bounda) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 521.39 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 537.69 Tm (EV-10) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 537.69 Tm (Business Rules) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 537.69 Tm (Exact 80% attendance BP & 60/59 score bounda) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 537.69 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 521.39 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 537.69 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 521.39 Tm (0) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 521.39 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 537.69 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 537.69 Tm (Verified) Tj ET
 0.984 0.988 0.996 rg
 0.880 0.910 0.940 RG
-32.00 502.39 531.28 14.50 re B
+32.00 521.09 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 506.89 Tm (EV-11) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 506.89 Tm (State Machines) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 506.89 Tm (Forbidden jump transition & cert gating) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 506.89 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 524.89 Tm (EV-11) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 524.89 Tm (State Machines) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 524.89 Tm (Forbidden jump transition & cert gating) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 524.89 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 506.89 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 524.89 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 506.89 Tm (0) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 506.89 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 524.89 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 524.89 Tm (Verified) Tj ET
 1.000 1.000 1.000 rg
 0.880 0.910 0.940 RG
-32.00 487.89 531.28 14.50 re B
+32.00 508.29 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 492.39 Tm (EV-12) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 492.39 Tm (Approvals) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 492.39 Tm (Unapproved send block & edit hash invalidati) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 492.39 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 512.09 Tm (EV-12) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 512.09 Tm (Approvals) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 512.09 Tm (Unapproved send block & edit hash invalidati) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 512.09 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 492.39 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 512.09 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 492.39 Tm (55) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 492.39 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 512.09 Tm (64) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 512.09 Tm (Verified) Tj ET
 0.984 0.988 0.996 rg
 0.880 0.910 0.940 RG
-32.00 473.39 531.28 14.50 re B
+32.00 495.49 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 477.89 Tm (EV-13) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 477.89 Tm (Plan Versioning) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 477.89 Tm (Account Lead & PR-05 enforcement + no double) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 477.89 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 499.29 Tm (EV-13) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 499.29 Tm (Plan Versioning) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 499.29 Tm (Account Lead & PR-05 enforcement + no double) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 499.29 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 477.89 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 499.29 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 477.89 Tm (153) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 477.89 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 499.29 Tm (129) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 499.29 Tm (Verified) Tj ET
 1.000 1.000 1.000 rg
 0.880 0.910 0.940 RG
-32.00 458.89 531.28 14.50 re B
+32.00 482.69 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 463.39 Tm (EV-14) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 463.39 Tm (Security) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 463.39 Tm (Prompt injection scanner & PDF magic-byte ch) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 463.39 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 486.49 Tm (EV-14) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 486.49 Tm (Security) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 486.49 Tm (Prompt injection scanner & PDF magic-byte ch) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 486.49 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 463.39 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 486.49 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 463.39 Tm (0) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 463.39 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 486.49 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 486.49 Tm (Verified) Tj ET
 0.984 0.988 0.996 rg
 0.880 0.910 0.940 RG
-32.00 444.39 531.28 14.50 re B
+32.00 469.89 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 448.89 Tm (EV-15) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 448.89 Tm (Document OCR) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 448.89 Tm (Synthetic native PDF page extraction) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 448.89 Tm (deterministic) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 473.69 Tm (EV-15) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 473.69 Tm (Document OCR) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 473.69 Tm (Synthetic native PDF page extraction) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 473.69 Tm (deterministic) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 448.89 Tm (PASSED) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 473.69 Tm (PASSED) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 448.89 Tm (1) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 448.89 Tm (Verified) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 473.69 Tm (1) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 473.69 Tm (Verified) Tj ET
 1.000 1.000 1.000 rg
 0.880 0.910 0.940 RG
-32.00 429.89 531.28 14.50 re B
+32.00 457.09 531.28 12.80 re B
 0.059 0.090 0.165 rg
-BT /F3 5.90 Tf 1 0 0 1 35.00 434.39 Tm (EV-16) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 69.00 434.39 Tm (Live Ollama Probe) Tj ET
-BT /F1 5.80 Tf 1 0 0 1 143.00 434.39 Tm (Ollama runtime availability probe \(qwen3:4b\)) Tj ET
-BT /F3 5.50 Tf 1 0 0 1 318.00 434.39 Tm (availability_) Tj ET
+BT /F3 5.70 Tf 1 0 0 1 35.00 460.89 Tm (EV-17) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 460.89 Tm (Evidence Integrity) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 460.89 Tm (Multi-source clarification merge without syn) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 460.89 Tm (deterministic) Tj ET
+0.086 0.502 0.239 rg
+BT /F2 5.40 Tf 1 0 0 1 376.00 460.89 Tm (PASSED) Tj ET
+0.118 0.161 0.231 rg
+BT /F3 5.60 Tf 1 0 0 1 462.00 460.89 Tm (101) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 460.89 Tm (Verified) Tj ET
+0.984 0.988 0.996 rg
+0.880 0.910 0.940 RG
+32.00 444.29 531.28 12.80 re B
+0.059 0.090 0.165 rg
+BT /F3 5.70 Tf 1 0 0 1 35.00 448.09 Tm (EV-18) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 448.09 Tm (Vendor Optimizer) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 448.09 Tm (Generic provisional ranking on unseen city &) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 448.09 Tm (deterministic) Tj ET
+0.086 0.502 0.239 rg
+BT /F2 5.40 Tf 1 0 0 1 376.00 448.09 Tm (PASSED) Tj ET
+0.118 0.161 0.231 rg
+BT /F3 5.60 Tf 1 0 0 1 462.00 448.09 Tm (2) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 448.09 Tm (Verified) Tj ET
+1.000 1.000 1.000 rg
+0.880 0.910 0.940 RG
+32.00 431.49 531.28 12.80 re B
+0.059 0.090 0.165 rg
+BT /F3 5.70 Tf 1 0 0 1 35.00 435.29 Tm (EV-19) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 435.29 Tm (Performance) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 435.29 Tm (SQLite 006 index query plans & indexed N=500) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 435.29 Tm (deterministic) Tj ET
+0.086 0.502 0.239 rg
+BT /F2 5.40 Tf 1 0 0 1 376.00 435.29 Tm (PASSED) Tj ET
+0.118 0.161 0.231 rg
+BT /F3 5.60 Tf 1 0 0 1 462.00 435.29 Tm (686) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 435.29 Tm (Verified) Tj ET
+0.984 0.988 0.996 rg
+0.880 0.910 0.940 RG
+32.00 418.69 531.28 12.80 re B
+0.059 0.090 0.165 rg
+BT /F3 5.70 Tf 1 0 0 1 35.00 422.49 Tm (EV-20) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 422.49 Tm (Inference Budget) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 422.49 Tm (Coordinated per-job LLM call & repair budget) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 422.49 Tm (deterministic) Tj ET
+0.086 0.502 0.239 rg
+BT /F2 5.40 Tf 1 0 0 1 376.00 422.49 Tm (PASSED) Tj ET
+0.118 0.161 0.231 rg
+BT /F3 5.60 Tf 1 0 0 1 462.00 422.49 Tm (0) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 422.49 Tm (Verified) Tj ET
+1.000 1.000 1.000 rg
+0.880 0.910 0.940 RG
+32.00 405.89 531.28 12.80 re B
+0.059 0.090 0.165 rg
+BT /F3 5.70 Tf 1 0 0 1 35.00 409.69 Tm (EV-16) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 69.00 409.69 Tm (Live Ollama Probe) Tj ET
+BT /F1 5.60 Tf 1 0 0 1 143.00 409.69 Tm (Ollama runtime availability probe \(qwen3:4b\)) Tj ET
+BT /F3 5.30 Tf 1 0 0 1 318.00 409.69 Tm (availability_) Tj ET
 0.706 0.325 0.035 rg
-BT /F2 5.60 Tf 1 0 0 1 376.00 434.39 Tm (SKIPPED_OFFLINE) Tj ET
+BT /F2 5.40 Tf 1 0 0 1 376.00 409.69 Tm (SKIPPED_OFFLINE) Tj ET
 0.118 0.161 0.231 rg
-BT /F3 5.80 Tf 1 0 0 1 462.00 434.39 Tm (7) Tj ET
-BT /F1 5.60 Tf 1 0 0 1 490.00 434.39 Tm (Ollama offline) Tj ET
+BT /F3 5.60 Tf 1 0 0 1 462.00 409.69 Tm (8) Tj ET
+BT /F1 5.40 Tf 1 0 0 1 490.00 409.69 Tm (Ollama offline) Tj ET
 0.118 0.227 0.541 rg
-BT /F2 10.00 Tf 1 0 0 1 32.00 409.89 Tm (2. DETERMINISTIC SQLITE BULK SCALE BENCHMARKS \(No LLM Invoked Per Row\)) Tj ET
+BT /F2 10.00 Tf 1 0 0 1 32.00 385.89 Tm (2. DETERMINISTIC SQLITE BULK SCALE BENCHMARKS \(No LLM Invoked Per Row\)) Tj ET
 0.796 0.835 0.882 RG
 0.70 w
-32.00 406.39 m 563.28 406.39 l S
+32.00 382.39 m 563.28 382.39 l S
 0.118 0.227 0.541 rg
-32.00 381.89 531.28 14.00 re f
+32.00 357.89 531.28 14.00 re f
 1.000 1.000 1.000 rg
-BT /F2 5.80 Tf 1 0 0 1 35.00 385.39 Tm (Trainees \(N\)) Tj ET
-BT /F2 5.80 Tf 1 0 0 1 99.00 385.39 Tm (Seed \(ms\)) Tj ET
-BT /F2 5.80 Tf 1 0 0 1 153.00 385.39 Tm (Attend.) Tj ET
-BT /F2 5.80 Tf 1 0 0 1 205.00 385.39 Tm (Recalc) Tj ET
-BT /F2 5.80 Tf 1 0 0 1 257.00 385.39 Tm (Page 25) Tj ET
-BT /F2 5.80 Tf 1 0 0 1 311.00 385.39 Tm (Ledger) Tj ET
-BT /F2 5.80 Tf 1 0 0 1 365.00 385.39 Tm (DB \(KB\)) Tj ET
-BT /F2 5.80 Tf 1 0 0 1 425.00 385.39 Tm (Curr RSS) Tj ET
-BT /F2 5.80 Tf 1 0 0 1 489.00 385.39 Tm (Peak WS \(MB\)) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 35.00 361.39 Tm (Trainees \(N\)) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 99.00 361.39 Tm (Seed \(ms\)) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 153.00 361.39 Tm (Attend.) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 205.00 361.39 Tm (Recalc) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 257.00 361.39 Tm (Page 25) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 311.00 361.39 Tm (Ledger) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 365.00 361.39 Tm (DB \(KB\)) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 425.00 361.39 Tm (Curr RSS) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 489.00 361.39 Tm (Peak WS \(MB\)) Tj ET
 0.973 0.980 0.988 rg
 0.840 0.880 0.920 RG
-32.00 366.39 531.28 15.50 re B
+32.00 342.39 531.28 15.50 re B
 0.059 0.090 0.165 rg
-BT /F3 6.10 Tf 1 0 0 1 35.00 371.19 Tm (20) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 99.00 371.19 Tm (16) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 153.00 371.19 Tm (1) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 205.00 371.19 Tm (3) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 257.00 371.19 Tm (2) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 311.00 371.19 Tm (2) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 365.00 371.19 Tm (428) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 425.00 371.19 Tm (38.79) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 489.00 371.19 Tm (39.05) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 35.00 347.19 Tm (20) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 99.00 347.19 Tm (12) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 153.00 347.19 Tm (2) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 205.00 347.19 Tm (3) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 257.00 347.19 Tm (2) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 311.00 347.19 Tm (2) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 365.00 347.19 Tm (464) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 425.00 347.19 Tm (35.5) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 489.00 347.19 Tm (35.76) Tj ET
 1.000 1.000 1.000 rg
 0.840 0.880 0.920 RG
-32.00 350.89 531.28 15.50 re B
+32.00 326.89 531.28 15.50 re B
 0.059 0.090 0.165 rg
-BT /F3 6.10 Tf 1 0 0 1 35.00 355.69 Tm (100) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 99.00 355.69 Tm (51) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 153.00 355.69 Tm (3) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 205.00 355.69 Tm (5) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 257.00 355.69 Tm (2) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 311.00 355.69 Tm (3) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 365.00 355.69 Tm (484) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 425.00 355.69 Tm (38.89) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 489.00 355.69 Tm (39.14) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 35.00 331.69 Tm (100) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 99.00 331.69 Tm (46) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 153.00 331.69 Tm (3) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 205.00 331.69 Tm (5) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 257.00 331.69 Tm (2) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 311.00 331.69 Tm (3) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 365.00 331.69 Tm (520) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 425.00 331.69 Tm (35.59) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 489.00 331.69 Tm (35.84) Tj ET
 0.973 0.980 0.988 rg
 0.840 0.880 0.920 RG
-32.00 335.39 531.28 15.50 re B
+32.00 311.39 531.28 15.50 re B
 0.059 0.090 0.165 rg
-BT /F3 6.10 Tf 1 0 0 1 35.00 340.19 Tm (1,000) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 99.00 340.19 Tm (79) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 153.00 340.19 Tm (16) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 205.00 340.19 Tm (26) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 257.00 340.19 Tm (2) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 311.00 340.19 Tm (19) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 365.00 340.19 Tm (1,148) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 425.00 340.19 Tm (41.98) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 489.00 340.19 Tm (42.49) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 35.00 316.19 Tm (1,000) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 99.00 316.19 Tm (79) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 153.00 316.19 Tm (16) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 205.00 316.19 Tm (26) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 257.00 316.19 Tm (2) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 311.00 316.19 Tm (20) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 365.00 316.19 Tm (1,184) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 425.00 316.19 Tm (38.59) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 489.00 316.19 Tm (39.28) Tj ET
 1.000 1.000 1.000 rg
 0.840 0.880 0.920 RG
-32.00 319.89 531.28 15.50 re B
+32.00 295.89 531.28 15.50 re B
 0.059 0.090 0.165 rg
-BT /F3 6.10 Tf 1 0 0 1 35.00 324.69 Tm (10,000) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 99.00 324.69 Tm (824) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 153.00 324.69 Tm (136) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 205.00 324.69 Tm (238) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 257.00 324.69 Tm (9) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 311.00 324.69 Tm (189) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 365.00 324.69 Tm (7,572) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 425.00 324.69 Tm (68.07) Tj ET
-BT /F3 6.10 Tf 1 0 0 1 489.00 324.69 Tm (75.2) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 35.00 300.69 Tm (10,000) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 99.00 300.69 Tm (748) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 153.00 300.69 Tm (133) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 205.00 300.69 Tm (238) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 257.00 300.69 Tm (9) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 311.00 300.69 Tm (171) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 365.00 300.69 Tm (7,608) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 425.00 300.69 Tm (63.76) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 489.00 300.69 Tm (72.18) Tj ET
 0.118 0.227 0.541 rg
-BT /F2 10.00 Tf 1 0 0 1 32.00 299.89 Tm (3. BINARY OCR FIXTURES \(8 PNG/PDF\) & LEVENSHTEIN FORMULA UNIT CHECKS) Tj ET
+BT /F2 10.00 Tf 1 0 0 1 32.00 275.89 Tm (3. BINARY OCR FIXTURES \(8 PNG/PDF\) & LEVENSHTEIN FORMULA UNIT CHECKS) Tj ET
 0.796 0.835 0.882 RG
 0.70 w
-32.00 296.39 m 563.28 296.39 l S
+32.00 272.39 m 563.28 272.39 l S
 0.450 0.250 0.030 rg
-BT /F2 5.70 Tf 1 0 0 1 34.00 281.89 Tm (Live glm-ocr:q8_0: NOT_EXECUTED_OLLAMA_OFFLINE | Native PDF verified: 1/1 \(CER 0.0000, WER 0.0000\). Formula checks below are NOT OCR accuracy:) Tj ET
+BT /F2 5.70 Tf 1 0 0 1 34.00 257.89 Tm (Live glm-ocr:q8_0: NOT_EXECUTED_OLLAMA_OFFLINE | Native PDF verified: 1/1 \(CER 0.0000, WER 0.0000\). Formula checks below are NOT OCR accuracy:) Tj ET
 0.973 0.980 0.988 rg
 0.840 0.880 0.920 RG
-32.00 261.39 531.28 13.50 re B
+32.00 237.39 531.28 13.50 re B
 0.059 0.090 0.165 rg
-BT /F3 6.10 Tf 1 0 0 1 36.00 265.69 Tm (exact_match_formula) Tj ET
-BT /F1 5.70 Tf 1 0 0 1 185.00 265.69 Tm (method=levenshtein_formula_unit_check) Tj ET
-BT /F3 6.00 Tf 1 0 0 1 355.00 265.69 Tm (CER=0.0000) Tj ET
-BT /F3 6.00 Tf 1 0 0 1 430.00 265.69 Tm (WER=0.0000) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 36.00 241.69 Tm (exact_match_formula) Tj ET
+BT /F1 5.70 Tf 1 0 0 1 185.00 241.69 Tm (method=levenshtein_formula_unit_check) Tj ET
+BT /F3 6.00 Tf 1 0 0 1 355.00 241.69 Tm (CER=0.0000) Tj ET
+BT /F3 6.00 Tf 1 0 0 1 430.00 241.69 Tm (WER=0.0000) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.80 Tf 1 0 0 1 510.00 265.69 Tm (PASSED) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 510.00 241.69 Tm (PASSED) Tj ET
 0.973 0.980 0.988 rg
 0.840 0.880 0.920 RG
-32.00 246.89 531.28 13.50 re B
+32.00 222.89 531.28 13.50 re B
 0.059 0.090 0.165 rg
-BT /F3 6.10 Tf 1 0 0 1 36.00 251.19 Tm (single_char_sub_0_O) Tj ET
-BT /F1 5.70 Tf 1 0 0 1 185.00 251.19 Tm (method=levenshtein_formula_unit_check) Tj ET
-BT /F3 6.00 Tf 1 0 0 1 355.00 251.19 Tm (CER=0.0455) Tj ET
-BT /F3 6.00 Tf 1 0 0 1 430.00 251.19 Tm (WER=0.2500) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 36.00 227.19 Tm (single_char_sub_0_O) Tj ET
+BT /F1 5.70 Tf 1 0 0 1 185.00 227.19 Tm (method=levenshtein_formula_unit_check) Tj ET
+BT /F3 6.00 Tf 1 0 0 1 355.00 227.19 Tm (CER=0.0455) Tj ET
+BT /F3 6.00 Tf 1 0 0 1 430.00 227.19 Tm (WER=0.2500) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.80 Tf 1 0 0 1 510.00 251.19 Tm (PASSED) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 510.00 227.19 Tm (PASSED) Tj ET
 0.973 0.980 0.988 rg
 0.840 0.880 0.920 RG
-32.00 232.39 531.28 13.50 re B
+32.00 208.39 531.28 13.50 re B
 0.059 0.090 0.165 rg
-BT /F3 6.10 Tf 1 0 0 1 36.00 236.69 Tm (single_char_sub_1_I) Tj ET
-BT /F1 5.70 Tf 1 0 0 1 185.00 236.69 Tm (method=levenshtein_formula_unit_check) Tj ET
-BT /F3 6.00 Tf 1 0 0 1 355.00 236.69 Tm (CER=0.0476) Tj ET
-BT /F3 6.00 Tf 1 0 0 1 430.00 236.69 Tm (WER=0.2500) Tj ET
+BT /F3 6.10 Tf 1 0 0 1 36.00 212.69 Tm (single_char_sub_1_I) Tj ET
+BT /F1 5.70 Tf 1 0 0 1 185.00 212.69 Tm (method=levenshtein_formula_unit_check) Tj ET
+BT /F3 6.00 Tf 1 0 0 1 355.00 212.69 Tm (CER=0.0476) Tj ET
+BT /F3 6.00 Tf 1 0 0 1 430.00 212.69 Tm (WER=0.2500) Tj ET
 0.086 0.502 0.239 rg
-BT /F2 5.80 Tf 1 0 0 1 510.00 236.69 Tm (PASSED) Tj ET
+BT /F2 5.80 Tf 1 0 0 1 510.00 212.69 Tm (PASSED) Tj ET
 0.118 0.227 0.541 rg
-BT /F2 10.00 Tf 1 0 0 1 32.00 212.39 Tm (4. VERIFIED SCENARIO B \(NL-01 / LH-01\) & UNSEEN PROJECT \(MF-99\) CHECKPOINTS) Tj ET
+BT /F2 10.00 Tf 1 0 0 1 32.00 188.39 Tm (4. VERIFIED SCENARIO B \(NL-01 / LH-01\) & UNSEEN PROJECT \(MF-99\) CHECKPOINTS) Tj ET
 0.796 0.835 0.882 RG
 0.70 w
-32.00 208.89 m 563.28 208.89 l S
+32.00 184.89 m 563.28 184.89 l S
 0.118 0.161 0.231 rg
-BT /F1 6.70 Tf 1 0 0 1 36.00 194.39 Tm (* Brief B \(Lumen Health LH-01\): Flagged missing headcount, dates, payers & cert; blocked activation pending client reply.) Tj ET
-BT /F1 6.70 Tf 1 0 0 1 36.00 183.19 Tm (* Brief A \(Northstar NL-01\) Plan v1: 20 trainees, Computer \(CLIENT, cert req, INR 4,000\) + Business \(ABC, INR 2,000\); Logic excluded.) Tj ET
-BT /F1 6.70 Tf 1 0 0 1 36.00 171.99 Tm (* Plan v1 Committed Ledger: INR 1,20,000 exact \(INR 80,000 CLIENT + INR 40,000 ABC; INR 0 cert fee prior to 2026-11-25 exam\).) Tj ET
-BT /F1 6.70 Tf 1 0 0 1 36.00 160.79 Tm (* DQ-06 & Day 4 RESEND: Identical SHA-256 across 4 primary Computer vendor CSVs; RESEND skipped while exact 5 sessions_held preserved.) Tj ET
-BT /F1 6.70 Tf 1 0 0 1 36.00 149.59 Tm (* Day 4 WhatsApp Logic Fee Consents: CONSENT_GIVEN=6, CONSENT_REFUSED=1, UNCONFIRMED_QUESTION=1, UNDECIDED=1.) Tj ET
-BT /F1 6.70 Tf 1 0 0 1 36.00 138.39 Tm (* Mid-Flight Plan v2 \(ABC payer\): ABC spend hits INR 1,00,000 \(> INR 60,000 PR-05\). Coordinator blocked; Account Lead approved; 0 double charges.) Tj ET
-BT /F1 6.70 Tf 1 0 0 1 36.00 127.19 Tm (* Idempotency Snapshot: Re-running all 5 days produced identical SQLite row counts and ledger sums across every table.) Tj ET
-BT /F1 6.70 Tf 1 0 0 1 36.00 115.99 Tm (* Generalisation & Anti-Hardcode: Renamed unseen project MF-99 passed E2E; static audit confirmed 0 sample names/codes in core relay/.) Tj ET
+BT /F1 6.70 Tf 1 0 0 1 36.00 170.39 Tm (* Brief B \(Lumen Health LH-01\): Flagged missing headcount, dates, payers & cert; blocked activation pending client reply.) Tj ET
+BT /F1 6.70 Tf 1 0 0 1 36.00 159.19 Tm (* Brief A \(Northstar NL-01\) Plan v1: 20 trainees, Computer \(CLIENT, cert req, INR 4,000\) + Business \(ABC, INR 2,000\); Logic excluded.) Tj ET
+BT /F1 6.70 Tf 1 0 0 1 36.00 147.99 Tm (* Plan v1 Committed Ledger: INR 1,20,000 exact \(INR 80,000 CLIENT + INR 40,000 ABC; INR 0 cert fee prior to 2026-11-25 exam\).) Tj ET
+BT /F1 6.70 Tf 1 0 0 1 36.00 136.79 Tm (* DQ-06 & Day 4 RESEND: Identical SHA-256 across 4 primary Computer vendor CSVs; RESEND skipped while exact 5 sessions_held preserved.) Tj ET
+BT /F1 6.70 Tf 1 0 0 1 36.00 125.59 Tm (* Day 4 WhatsApp Logic Fee Consents: CONSENT_GIVEN=6, CONSENT_REFUSED=1, UNCONFIRMED_QUESTION=1, UNDECIDED=1.) Tj ET
+BT /F1 6.70 Tf 1 0 0 1 36.00 114.39 Tm (* Mid-Flight Plan v2 \(ABC payer\): ABC spend hits INR 1,00,000 \(> INR 60,000 PR-05\). Coordinator blocked; Account Lead approved; 0 double charges.) Tj ET
+BT /F1 6.70 Tf 1 0 0 1 36.00 103.19 Tm (* Idempotency Snapshot: Re-running all 5 days produced identical SQLite row counts and ledger sums across every table.) Tj ET
+BT /F1 6.70 Tf 1 0 0 1 36.00 91.99 Tm (* Generalisation & Anti-Hardcode: Renamed unseen project MF-99 passed E2E; static audit confirmed 0 sample names/codes in core relay/.) Tj ET
 0.450 0.250 0.030 rg
 BT /F2 6.40 Tf 1 0 0 1 32.00 45.00 Tm (Re-run live local model verification on your Windows laptop:  python relay/evaluation/run_eval.py --scale  \(with Ollama serving 127.0.0.1:11434\).) Tj ET
 0.796 0.835 0.882 RG
@@ -430,11 +482,11 @@ xref
 0000000160 00000 n 
 0000000228 00000 n 
 0000000285 00000 n 
-0000018779 00000 n 
-0000018931 00000 n 
-0000018980 00000 n 
+0000021062 00000 n 
+0000021214 00000 n 
+0000021263 00000 n 
 trailer
 << /Size 9 /Root 7 0 R /Info 8 0 R >>
 startxref
-19088
+21371
 %%EOF

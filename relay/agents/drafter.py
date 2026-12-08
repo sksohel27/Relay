@@ -151,6 +151,7 @@ def run_drafter_agent(
     allow_fallback: bool = True,
     use_cache: bool = True,
     model_override: Optional[str] = None,
+    use_llm: bool = True,
 ) -> Dict[str, Any]:
     """Run Agent 3 (Communication Drafter) grounded strictly in verified backend facts."""
     t0 = time.monotonic()
@@ -195,24 +196,33 @@ def run_drafter_agent(
             hard.append(f"Cited unknown supporting_fact_ids not in verified input: {bad_refs}")
         return hard, soft
 
-    llm_res = invoke_and_validate(
-        model_manager=model_manager,
-        task_name="drafter",
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        json_schema=DRAFTER_JSON_SCHEMA,
-        prompt_version=PROMPT_VERSION,
-        schema_version=SCHEMA_VERSION,
-        validator_fn=lambda d: validate_drafter_payload(d, purpose=purpose, recipient_role=recipient_role),
-        evidence_fn=_evidence_check,
-        source_hash=src_hash,
-        policy_version=policy_version,
-        use_cache=use_cache,
-        model_override=model_override,
-        max_output_tokens_override=drafter_num_predict,
-    )
+    if not use_llm:
+        llm_res = {
+            "ok": False,
+            "error_category": "SKIPPED_NON_LLM_SEEDING",
+            "error_message": "Deterministic template selected for non-LLM sample seeding",
+            "retry_count": 0,
+            "validation_results": [{"stage": "deterministic_template", "reason": "non_llm_seeding"}],
+        }
+    else:
+        llm_res = invoke_and_validate(
+            model_manager=model_manager,
+            task_name="drafter",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=DRAFTER_JSON_SCHEMA,
+            prompt_version=PROMPT_VERSION,
+            schema_version=SCHEMA_VERSION,
+            validator_fn=lambda d: validate_drafter_payload(d, purpose=purpose, recipient_role=recipient_role),
+            evidence_fn=_evidence_check,
+            source_hash=src_hash,
+            policy_version=policy_version,
+            use_cache=use_cache,
+            model_override=model_override,
+            max_output_tokens_override=drafter_num_predict,
+        )
 
-    if llm_res["ok"] and llm_res["parsed"] is not None:
+    if llm_res.get("ok") and llm_res.get("parsed") is not None:
         return {
             "ok": True,
             "agent_name": AGENT_NAME,

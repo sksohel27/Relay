@@ -170,6 +170,7 @@ def invoke_and_validate(
             use_cache=(use_cache and attempt == 0),
             model_override=model_override,
             max_output_tokens_override=max_output_tokens_override,
+            defer_cache_write=True,
         )
         last_resp = resp
         total_ms += int(resp.get("duration_ms") or 0)
@@ -292,6 +293,7 @@ def invoke_and_validate(
                     "parsed": obj,
                     "error_category": "UNSUPPORTED_OUTPUT",
                     "error_message": "; ".join(hard_evidence_errs[:5]) + (f" ({stop_reason})" if stop_reason else ""),
+                    "hard_errors": hard_evidence_errs,
                     "warnings": soft_warnings,
                     "model_id": resp.get("model_id"),
                     "model_digest": resp.get("model_digest", ""),
@@ -303,6 +305,9 @@ def invoke_and_validate(
                 }
         else:
             validation_log.append({"attempt": attempt + 1, "stage": "schema_validation", "passed": True})
+
+        if use_cache and attempt == 0 and not resp.get("cache_hit"):
+            model_manager.commit_validated_cache(resp)
 
         return {
             "ok": True,
