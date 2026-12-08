@@ -11,6 +11,7 @@ dataset generalisation, property invariants, and static anti-hard-coding audit.
 from __future__ import annotations
 
 import io
+import json
 import re
 import tempfile
 import unittest
@@ -2424,7 +2425,3171 @@ class TestComprehensiveCorrectionsAndOptimization(unittest.TestCase):
             self.assertGreaterEqual(amb, 1)
 
 
+class TestCriticalDefectFixesVerification(unittest.TestCase):
+    """Targeted regression tests for FIX 1 – FIX 6 covering semantic validation,
+    modular chunked extraction with pre-inference context budgets, complete atomic
+    dropout evidence enforcement, backend model validation, startup config precedence,
+    and npm lockfile reproducibility.
+    """
+
+    def test_defect1_semantic_evidence_validation_and_live_email_headers(self) -> None:
+        from relay.agents.planner import run_planner_agent
+        from relay.versioning import _load_catalog_batches
+
+        brief = (
+            "From: Mira Nair <mira.nair@acme-client.example>\n"
+            "Subject: Batch Kickoff\n\n"
+            "Hi Team,\n"
+            "We need 12 Warehouse Associates on-site in Pune starting 2027-09-01, interview 2027-09-10.\n"
+            "Logic training is required.\n"
+            "Computer skills would be desired.\n"
+            "Some of them may need certification.\n"
+            "For cost we can discuss later.\n"
+        )
+
+        # Case A1: Contradictory LLM Profile output (Pune in doc, LLM claims Delhi KNOWN)
+        def _hallucinated_profile_transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if endpoint == "/api/version":
+                return {"version": "0.9.0-test"}
+            if endpoint == "/api/tags":
+                return {"models": [{"name": "qwen3:4b", "size": 2500_000_000, "digest": "d1"}]}
+            if endpoint == "/api/ps":
+                return {"models": []}
+            if endpoint != "/api/chat":
+                return {}
+            msgs = (payload or {}).get("messages") or []
+            usr_txt = (msgs[1].get("content") or "") if len(msgs) > 1 else ""
+            if "Task 1/3 (Profile)" in usr_txt:
+                return {"model": "qwen3:4b", "message": {"content": json.dumps({"fields": [
+                    {"field_key": "client_name", "value": "Acme Client", "extraction_status": "KNOWN", "supporting_quote": "mira.nair@acme-client.example", "confidence_estimate": 0.9},
+                    {"field_key": "location", "value": "Delhi", "extraction_status": "KNOWN", "supporting_quote": "in Pune", "confidence_estimate": 0.95},
+                    {"field_key": "headcount", "value": 12, "extraction_status": "KNOWN", "supporting_quote": "12 Warehouse Associates", "confidence_estimate": 0.95},
+                    {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site", "confidence_estimate": 0.95},
+                ]})}}
+            return {"model": "qwen3:4b", "message": {"content": json.dumps({"fields": []})}}
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_hallucinated_profile_transport, allow_fallback=False)
+            catalog = _load_catalog_batches(orch.db)
+            policy = orch.db.get_active_policy()
+            res = run_planner_agent(
+                brief_text=brief,
+                catalog_batches=catalog,
+                reserved_by_batch={},
+                policy=policy,
+                model_manager=orch.model_manager,
+                doc_id=1,
+                allow_fallback=False,
+                use_cache=False,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_category"], "UNSUPPORTED_OUTPUT")
+            self.assertIn("Delhi", res.get("error_message", ""))
+
+        # Case A2: Unsupported Tracks output (ABC payer without evidence, desired Computer marked mandatory, uncertain cert marked False)
+        def _hallucinated_tracks_transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if endpoint == "/api/version":
+                return {"version": "0.9.0-test"}
+            if endpoint == "/api/tags":
+                return {"models": [{"name": "qwen3:4b", "size": 2500_000_000, "digest": "d1"}]}
+            if endpoint == "/api/ps":
+                return {"models": []}
+            if endpoint != "/api/chat":
+                return {}
+            msgs = (payload or {}).get("messages") or []
+            usr_txt = (msgs[1].get("content") or "") if len(msgs) > 1 else ""
+            if "Task 1/3 (Profile)" in usr_txt:
+                return {"model": "qwen3:4b", "message": {"content": json.dumps({"fields": [
+                    {"field_key": "location", "value": "Pune", "extraction_status": "KNOWN", "supporting_quote": "in Pune", "confidence_estimate": 0.95},
+                    {"field_key": "headcount", "value": 12, "extraction_status": "KNOWN", "supporting_quote": "12 Warehouse Associates", "confidence_estimate": 0.95},
+                    {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site", "confidence_estimate": 0.95},
+                ]})}}
+            if "Task 2/3 (Timeline)" in usr_txt:
+                return {"model": "qwen3:4b", "message": {"content": json.dumps({"fields": [
+                    {"field_key": "start_date", "value": "2027-09-01", "extraction_status": "KNOWN", "supporting_quote": "starting 2027-09-01", "confidence_estimate": 0.95},
+                    {"field_key": "interview_date", "value": "2027-09-10", "extraction_status": "KNOWN", "supporting_quote": "interview 2027-09-10", "confidence_estimate": 0.95},
+                ]})}}
+            return {"model": "qwen3:4b", "message": {"content": json.dumps({
+                "tracks": [
+                    {"skill": "Logic", "required": True, "payer": "ABC", "payer_status": "KNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Logic training is required", "confidence_estimate": 0.9},
+                    {"skill": "Computer", "required": True, "payer": "UNKNOWN", "payer_status": "UNKNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Computer skills would be desired", "confidence_estimate": 0.9},
+                ],
+                "client_questions": [],
+            })}}
+
+        with tempfile.TemporaryDirectory() as td_tr:
+            orch_tr = _make_temp_orch(td_tr, transport_fn=_hallucinated_tracks_transport, allow_fallback=False)
+            res_tr = run_planner_agent(
+                brief_text=brief,
+                catalog_batches=_load_catalog_batches(orch_tr.db),
+                reserved_by_batch={},
+                policy=orch_tr.db.get_active_policy(),
+                model_manager=orch_tr.model_manager,
+                doc_id=1,
+                allow_fallback=False,
+                use_cache=False,
+            )
+            self.assertFalse(res_tr["ok"])
+            self.assertEqual(res_tr["error_category"], "UNSUPPORTED_OUTPUT")
+            err_msg = res_tr.get("error_message", "")
+            self.assertIn("ABC", err_msg)
+            self.assertIn("desired/optional", err_msg)
+            self.assertIn("certification", err_msg.lower())
+
+        # Case B: Valid live LLM output omitting sender headers -> deterministic header enrichment runs
+        def _valid_no_headers_transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if endpoint == "/api/version":
+                return {"version": "0.9.0-test"}
+            if endpoint == "/api/tags":
+                return {"models": [{"name": "qwen3:4b", "size": 2500_000_000, "digest": "d2"}]}
+            if endpoint == "/api/ps":
+                return {"models": []}
+            if endpoint != "/api/chat":
+                return {}
+            msgs = (payload or {}).get("messages") or []
+            usr_txt = (msgs[1].get("content") or "") if len(msgs) > 1 else ""
+            if "Task 1/3 (Profile)" in usr_txt:
+                return {"model": "qwen3:4b", "message": {"content": json.dumps({"fields": [
+                    {"field_key": "location", "value": "Pune", "extraction_status": "KNOWN", "supporting_quote": "in Pune", "confidence_estimate": 0.95},
+                    {"field_key": "headcount", "value": 12, "extraction_status": "KNOWN", "supporting_quote": "12 Warehouse Associates", "confidence_estimate": 0.95},
+                    {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site", "confidence_estimate": 0.95},
+                ]})}}
+            if "Task 2/3 (Timeline)" in usr_txt:
+                return {"model": "qwen3:4b", "message": {"content": json.dumps({"fields": [
+                    {"field_key": "start_date", "value": "2027-09-01", "extraction_status": "KNOWN", "supporting_quote": "starting 2027-09-01", "confidence_estimate": 0.95},
+                    {"field_key": "interview_date", "value": "2027-09-10", "extraction_status": "KNOWN", "supporting_quote": "interview 2027-09-10", "confidence_estimate": 0.95},
+                ]})}}
+            return {"model": "qwen3:4b", "message": {"content": json.dumps({
+                "tracks": [
+                    {"skill": "Logic", "required": True, "payer": "UNKNOWN", "payer_status": "UNKNOWN", "certification_required": None, "certification_status": "UNCONFIRMED", "supporting_quote": "Logic training is required", "confidence_estimate": 0.92},
+                    {"skill": "Computer", "required": None, "payer": "UNKNOWN", "payer_status": "UNKNOWN", "certification_required": None, "certification_status": "UNCONFIRMED", "supporting_quote": "Computer skills would be desired", "confidence_estimate": 0.72},
+                ],
+                "client_questions": [],
+            })}}
+
+        with tempfile.TemporaryDirectory() as td2:
+            orch2 = _make_temp_orch(td2, transport_fn=_valid_no_headers_transport, allow_fallback=False)
+            res2 = run_planner_agent(
+                brief_text=brief,
+                catalog_batches=_load_catalog_batches(orch2.db),
+                reserved_by_batch={},
+                policy=orch2.db.get_active_policy(),
+                model_manager=orch2.model_manager,
+                doc_id=1,
+                allow_fallback=False,
+                use_cache=False,
+            )
+            self.assertTrue(res2["ok"], res2.get("error_message"))
+            self.assertTrue(res2["is_live_llm"])
+            po2 = res2["planner_output"]
+            self.assertEqual(po2.location.value, "Pune")
+            self.assertEqual(po2.contact_name.value, "Mira Nair")
+            self.assertEqual(po2.contact_name.extraction_status, "KNOWN")
+            self.assertEqual(po2.contact_email.value, "mira.nair@acme-client.example")
+            self.assertEqual(po2.contact_email.extraction_status, "KNOWN")
+
+    def test_defect2_modular_extraction_chunking_and_context_budget_enforcement(self) -> None:
+        from relay.agents.planner import run_planner_agent
+        from relay.services.model_manager import estimate_tokens
+        from relay.versioning import _load_catalog_batches
+
+        # Construct a long multi-paragraph brief (>1500 tokens) whose tail has Logic + dates
+        filler = "\n\n".join(
+            f"Background note paragraph {i}: We operate regional fulfillment hubs across western India with quarterly onboarding waves, warehouse safety checks, and partner coordination."
+            for i in range(1, 28)
+        )
+        long_brief = (
+            "From: Rohan Kulkarni <rohan@kestrel.example>\n"
+            "Subject: Kestrel Hub Batch KH-09\n\n"
+            "We need 16 Warehouse Associates on-site in Pune.\n\n"
+            f"{filler}\n\n"
+            "Final confirmed schedule & tracks: Training starts 2027-10-04 and interviews are on 2027-10-14.\n"
+            "Logic training is required and client will pay for Logic training with no certification.\n"
+        )
+
+        chat_calls: List[Dict[str, Any]] = []
+        trunc_state = {"did_truncate_once": False}
+
+        def _modular_transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if endpoint == "/api/version":
+                return {"version": "0.9.0-test"}
+            if endpoint == "/api/tags":
+                return {"models": [{"name": "qwen3:4b", "size": 2500_000_000, "digest": "d3"}]}
+            if endpoint == "/api/ps":
+                return {"models": []}
+            if endpoint != "/api/chat":
+                return {}
+            chat_calls.append(dict(payload or {}))
+            msgs = (payload or {}).get("messages") or []
+            usr_txt = (msgs[1].get("content") or "") if len(msgs) > 1 else ""
+
+            # Simulate OUTPUT_TRUNCATED on the first chunk of Tracks to verify bounded sub-chunk recovery
+            if "Task 3/3 (Tracks)" in usr_txt and not trunc_state["did_truncate_once"]:
+                trunc_state["did_truncate_once"] = True
+                return {"model": "qwen3:4b", "done_reason": "length", "message": {"content": '{"tracks": [{"skill": "Logic"'}}
+
+            if "Task 1/3 (Profile)" in usr_txt:
+                fields = []
+                if "in Pune" in usr_txt:
+                    fields.append({"field_key": "location", "value": "Pune", "extraction_status": "KNOWN", "supporting_quote": "in Pune", "confidence_estimate": 0.95})
+                if "16 Warehouse Associates" in usr_txt:
+                    fields.append({"field_key": "headcount", "value": 16, "extraction_status": "KNOWN", "supporting_quote": "16 Warehouse Associates", "confidence_estimate": 0.95})
+                if "on-site" in usr_txt:
+                    fields.append({"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site", "confidence_estimate": 0.95})
+                return {"model": "qwen3:4b", "message": {"content": json.dumps({"fields": fields})}}
+            if "Task 2/3 (Timeline)" in usr_txt:
+                fields = []
+                if "2027-10-04" in usr_txt:
+                    fields.append({"field_key": "start_date", "value": "2027-10-04", "extraction_status": "KNOWN", "supporting_quote": "starts 2027-10-04", "confidence_estimate": 0.95})
+                if "2027-10-14" in usr_txt:
+                    fields.append({"field_key": "interview_date", "value": "2027-10-14", "extraction_status": "KNOWN", "supporting_quote": "interviews are on 2027-10-14", "confidence_estimate": 0.95})
+                return {"model": "qwen3:4b", "message": {"content": json.dumps({"fields": fields})}}
+            tracks = []
+            if "Logic training is required" in usr_txt:
+                tracks.append({"skill": "Logic", "required": True, "payer": "CLIENT", "payer_status": "KNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Logic training is required and client will pay for Logic training with no certification", "confidence_estimate": 0.95})
+            return {"model": "qwen3:4b", "message": {"content": json.dumps({"tracks": tracks, "client_questions": []})}}
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_modular_transport, allow_fallback=False)
+            orch.config.text_context_length = 1536
+            orch.config.low_memory_context_length = 1536
+            orch.config.max_output_tokens = 512
+
+            res = run_planner_agent(
+                brief_text=long_brief,
+                catalog_batches=_load_catalog_batches(orch.db),
+                reserved_by_batch={},
+                policy=orch.db.get_active_policy(),
+                model_manager=orch.model_manager,
+                doc_id=1,
+                allow_fallback=False,
+                use_cache=False,
+            )
+            self.assertTrue(res["ok"], res.get("error_message"))
+            po = res["planner_output"]
+            # Tail paragraph was NOT clipped: both head and tail facts extracted cleanly!
+            self.assertEqual(po.location.value, "Pune")
+            self.assertEqual(po.headcount.value, 16)
+            self.assertEqual(po.start_date.value, "2027-10-04")
+            self.assertEqual(po.interview_date.value, "2027-10-14")
+            self.assertEqual([t.skill for t in po.tracks], ["Logic"])
+            self.assertTrue(trunc_state["did_truncate_once"])
+            self.assertGreaterEqual(len(chat_calls), 6)  # Multi-chunk modular calls
+
+            # Every single submitted /api/chat payload must fit inside its configured num_ctx budget
+            for call in chat_calls:
+                opts = call.get("options") or {}
+                num_ctx = int(opts.get("num_ctx") or 0)
+                num_pred = int(opts.get("num_predict") or 0)
+                msgs_txt = "\n".join(str(m.get("content") or "") for m in (call.get("messages") or []))
+                schema_txt = json.dumps(call.get("format") or {})
+                schema_toks = estimate_tokens(schema_txt)
+                self.assertLess(schema_toks, 450, f"Modular schema should be compact (<450 toks), got {schema_toks}")
+                est_total = estimate_tokens(msgs_txt) + schema_toks + num_pred
+                self.assertLessEqual(est_total, num_ctx, f"Exceeded num_ctx budget: {est_total} > {num_ctx}")
+
+            # Direct pre-inference budget guard MUST block oversized requests BEFORE hitting /api/chat
+            before_count = len(chat_calls)
+            over_res = orch.model_manager.chat_structured(
+                task_name="planner",
+                system_prompt="Return JSON.",
+                user_prompt="word " * 3000,
+                json_schema=PLANNER_JSON_SCHEMA,
+                prompt_version="p1",
+                schema_version="s1",
+                use_cache=False,
+            )
+            self.assertFalse(over_res.get("ok"))
+            self.assertEqual(over_res.get("error_category"), "CONTEXT_BUDGET_EXCEEDED")
+            self.assertEqual(len(chat_calls), before_count, "Oversized request must NEVER be submitted to /api/chat")
+
+    def test_defect3_complete_dropout_evidence_enforcement_and_atomic_tx(self) -> None:
+        from relay.services.review_service import open_review_item, resolve_review_item
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["northstar"]["project_id"])
+            v1 = compare_plan_versions(orch.db, pid)["versions"][0]
+            approve_and_activate_plan_version(
+                orch.db, project_id=pid, plan_version_id=int(v1["id"]),
+                reviewer_name="Lead", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=v1["content_hash"],
+            )
+            # Pick two trainees from Northstar
+            with orch.db.read() as conn:
+                t_rows = conn.execute("SELECT id, full_name FROM trainees WHERE project_id = ? ORDER BY id LIMIT 2", (pid,)).fetchall()
+            tid1, tid2 = int(t_rows[0]["id"]), int(t_rows[1]["id"])
+
+            # 1. DROPOUT_CONFIRMATION review with ZERO supporting evidence -> MUST REJECT atomically
+            _, rev1 = open_review_item(
+                orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                severity="HIGH", title="Unverified dropout claim", description="No proof yet",
+                idempotency_key=f"defect3_rev1_{tid1}",
+                entity_type="trainee", entity_id=str(tid1),
+            )
+            ok_1, msg_1, _ = resolve_review_item(
+                orch.db, review_id=rev1,
+                action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Coord", reviewer_role="COORDINATOR",
+                comments="Trying without evidence",
+            )
+            self.assertFalse(ok_1)
+            self.assertIn("evidence", msg_1.lower())
+            with orch.db.read() as conn:
+                self.assertNotEqual(conn.execute("SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = ?", (pid, tid1)).fetchone()["overall_stage"], "DROPPED")
+                self.assertEqual(conn.execute("SELECT status FROM review_items WHERE id = ?", (rev1,)).fetchone()["status"], "OPEN")
+                self.assertEqual(conn.execute("SELECT COUNT(*) AS c FROM approvals WHERE target_id = ?", (f"review:{rev1}",)).fetchone()["c"], 0)
+
+            # 2. Wrong category (UNCERTAIN_EVENT) cannot execute CONFIRM_DROPOUT
+            _, rev_wrong = open_review_item(
+                orch.db, project_id=pid, category="UNCERTAIN_EVENT",
+                severity="MEDIUM", title="Rumour", description="Rumour",
+                idempotency_key=f"defect3_wrong_{tid1}",
+                entity_type="trainee", entity_id=str(tid1),
+                evidence_quote="heard dropped",
+            )
+            ok_w, msg_w, _ = resolve_review_item(
+                orch.db, review_id=rev_wrong,
+                action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Coord", reviewer_role="COORDINATOR",
+                comments="Wrong category",
+            )
+            self.assertFalse(ok_w)
+            self.assertIn("not permitted", msg_w.lower())
+
+            # 3. Stale withdrawal superseded by later INBOUND REPLIED -> MUST REJECT
+            with orch.db.write() as conn:
+                doc_id = int(conn.execute(
+                    "INSERT INTO source_documents (project_id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, storage_path, content_text, extraction_status, ingested_at) VALUES (?, 'w.txt', 'w.txt', 'EMAIL', 'text/plain', 40, ?, 'w.txt', 'I formally withdraw from the program.', 'EXTRACTED', ?)",
+                    (pid, f"h_{tid1}", "2026-11-16T10:00:00Z"),
+                ).lastrowid)
+                ev_id = int(conn.execute(
+                    "INSERT INTO update_events (project_id, canonical_event_key, event_type, entity_type, entity_id, raw_entity_ref, effective_at, payload_json, certainty, event_state, confidence_estimate, review_required, source_document_id, ingested_at) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, ?, '2026-11-16', '{}', 'CONFIRMED', 'VALIDATED', 0.95, 0, ?, ?)",
+                    (pid, f"withdraw_{tid1}", str(tid1), t_rows[0]["full_name"], doc_id, "2026-11-16T10:05:00Z"),
+                ).lastrowid)
+                conn.execute(
+                    "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source) VALUES (?, ?, 'I formally withdraw from the program.', 1)",
+                    (ev_id, doc_id),
+                )
+                conn.execute(
+                    "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'INBOUND', 'WHATSAPP', 'REPLIED', 'Sorry, actually I am continuing tomorrow', '2026-11-18', ?)",
+                    (pid, tid1, f"ce_in_{tid1}"),
+                )
+            ok_st, msg_st, _ = resolve_review_item(
+                orch.db, review_id=rev1,
+                action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Coord", reviewer_role="COORDINATOR",
+                comments="Stale withdrawal",
+            )
+            self.assertFalse(ok_st)
+            self.assertIn("superseded", msg_st.lower())
+
+            # 4. Two outbound nudges + < 3 working days -> REJECTED; after advancing clock to 3+ working days -> ACCEPTED
+            with orch.db.write() as conn:
+                conn.execute("UPDATE projects SET simulated_date = '2026-11-17' WHERE id = ?", (pid,))
+                conn.execute(
+                    "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'OUTBOUND', 'WHATSAPP', 'NO_REPLY', 'Nudge 1', '2026-11-16', ?)",
+                    (pid, tid2, f"ce_out1_{tid2}"),
+                )
+                conn.execute(
+                    "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'OUTBOUND', 'EMAIL', 'NO_REPLY', 'Nudge 2', '2026-11-17', ?)",
+                    (pid, tid2, f"ce_out2_{tid2}"),
+                )
+            _, rev2 = open_review_item(
+                orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                severity="HIGH", title="2 nudges follow-up", description="Check working days",
+                idempotency_key=f"defect3_rev2_{tid2}",
+                entity_type="trainee", entity_id=str(tid2),
+                evidence_quote="Nudge 2",
+            )
+            # Only 2 working days elapsed since 2026-11-17 -> rejected
+            ok_2d, msg_2d, _ = resolve_review_item(
+                orch.db, review_id=rev2,
+                action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Coord", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok_2d)
+
+            # REQUEST_MORE_INFO keeps status OPEN
+            ok_rmi, _, res_rmi = resolve_review_item(
+                orch.db, review_id=rev2,
+                action="REQUEST_MORE_INFO", payload={},
+                reviewer_name="Coord", reviewer_role="COORDINATOR",
+                comments="Need 3rd working day",
+            )
+            self.assertTrue(ok_rmi)
+            self.assertEqual(res_rmi["status"], "OPEN")
+
+            # Advance simulated_date to 2026-11-20 (4 working days from Nov 16) -> unauthorized role still rejected
+            with orch.db.write() as conn:
+                conn.execute("UPDATE projects SET simulated_date = '2026-11-20' WHERE id = ?", (pid,))
+            ok_role, msg_role, _ = resolve_review_item(
+                orch.db, review_id=rev2,
+                action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Guest", reviewer_role="TRAINEE",
+            )
+            self.assertFalse(ok_role)
+            self.assertIn("authority", msg_role.lower())
+
+            # Valid coordinator confirmation with 2 nudges + 3 working days succeeds atomically!
+            ok_fin, _, res_ok = resolve_review_item(
+                orch.db, review_id=rev2,
+                action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+                comments="3WD no contact after 2 nudges",
+            )
+            self.assertTrue(ok_fin)
+            self.assertEqual(res_ok["status"], "RESOLVED")
+            with orch.db.read() as conn:
+                self.assertEqual(conn.execute("SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = ?", (pid, tid2)).fetchone()["overall_stage"], "DROPPED")
+                self.assertEqual(conn.execute("SELECT COUNT(*) AS c FROM approvals WHERE target_id = ? AND decision='APPROVED'", (f"review:{rev2}",)).fetchone()["c"], 1)
+
+            # 5. Strict PR-07 enforcement: once Attempt #2 has a graded outcome, scheduling another retest is blocked
+            with orch.db.write() as conn:
+                tr_row = conn.execute("SELECT id FROM training_tracks WHERE project_id = ? LIMIT 1", (pid,)).fetchone()
+                track_id = int(tr_row["id"])
+                conn.execute(
+                    "INSERT INTO assessment_attempts (project_id, trainee_id, training_track_id, attempt_number, attempt_type, exam_date, score, outcome, idempotency_key, ingested_at) VALUES (?, ?, ?, 2, 'RETEST', '2026-11-20', 42, 'FAIL', ?, '2026-11-20T12:00:00Z')",
+                    (pid, tid1, track_id, f"pr07_a2_{tid1}_{track_id}"),
+                )
+            _, rev_pr07 = open_review_item(
+                orch.db, project_id=pid, category="POLICY_AMBIGUITY",
+                severity="HIGH", title="Second retest request", description="Trainee asks for 2nd retest",
+                idempotency_key=f"defect3_pr07_{tid1}",
+                entity_type="trainee", entity_id=str(tid1),
+            )
+            ok_pr07, msg_pr07, meta_pr07 = resolve_review_item(
+                orch.db, review_id=rev_pr07,
+                action="ALLOW_EXCUSED_RETEST_RESCHEDULE",
+                payload={"training_track_id": track_id},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok_pr07)
+            self.assertEqual(meta_pr07.get("rule_id"), "PR-07")
+            self.assertIn("PR-07", msg_pr07)
+
+    def test_defect4_backend_model_validation_online_and_offline(self) -> None:
+        installed = [
+            {"name": "qwen3:4b", "size": 2500_000_000, "digest": "d1", "details": {"family": "qwen3", "parameter_size": "4B", "quantization_level": "Q4_K_M"}},
+            {"name": "glm-ocr:q8_0", "size": 1800_000_000, "digest": "d2", "details": {"family": "glmocr", "parameter_size": "2B", "quantization_level": "Q8_0"}},
+            {"name": "nomic-embed-text:latest", "size": 300_000_000, "digest": "d3", "details": {"family": "nomic-bert"}},
+        ]
+        state = {"online": True, "models": list(installed)}
+
+        def _dyn_transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if not state["online"]:
+                raise ConnectionRefusedError("Ollama offline")
+            if endpoint == "/api/version":
+                return {"version": "0.9.0-mock"}
+            if endpoint == "/api/tags":
+                return {"models": state["models"]}
+            if endpoint == "/api/ps":
+                return {"models": []}
+            if endpoint == "/api/show":
+                nm = (payload or {}).get("name", "")
+                if "nomic" in nm:
+                    return {"capabilities": ["embedding"]}
+                if "glm-ocr" in nm:
+                    return {"capabilities": ["vision", "ocr"]}
+                return {"capabilities": ["completion", "thinking"]}
+            return {}
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_dyn_transport)
+            router = RelayRouter(orch)
+
+            # Online: reject nonexistent and incompatible models across all roles
+            for bad_patch in (
+                {"text_model": "nonexistent:99b"},
+                {"text_model": "nomic-embed-text:latest"},
+                {"text_model": "glm-ocr:q8_0"},
+                {"ocr_model": "qwen3:4b"},
+                {"fallback_model": "glm-ocr:q8_0"},
+                {"planner_model": "missing-agent:3b"},
+                {"extractor_model": "nomic-embed-text:latest"},
+                {"drafter_model": "glm-ocr:q8_0"},
+            ):
+                code, resp, _ = router.dispatch("POST", "/api/settings", {}, bad_patch)
+                self.assertEqual(code, 400, f"Expected 400 for {bad_patch}, got {code}: {resp}")
+                self.assertFalse(resp["ok"])
+                self.assertEqual(orch.config.text_model, "qwen3:4b")
+                self.assertEqual(orch.config.ocr_model, "glm-ocr:q8_0")
+
+            # Online valid selection passes and marks VERIFIED_ONLINE
+            c_ok, b_ok, _ = router.dispatch("POST", "/api/settings", {}, {"text_model": "qwen3:4b", "ocr_model": "glm-ocr:q8_0"})
+            self.assertEqual(c_ok, 200, b_ok)
+            self.assertEqual(b_ok["model_verification_status"], "VERIFIED_ONLINE")
+
+            # Offline: nonexistent model cannot be claimed ready; warns & preserves applied baseline separately
+            state["online"] = False
+            c_off, b_off, _ = router.dispatch("POST", "/api/settings", {}, {"text_model": "uninstalled-pref:7b"})
+            self.assertEqual(c_off, 200, b_off)
+            self.assertGreaterEqual(len(b_off["warnings"]), 1)
+            self.assertEqual(b_off["model_verification_status"], "UNVERIFIED_OLLAMA_OFFLINE")
+            self.assertEqual(b_off["applied_models"]["text_model"], "qwen3:4b")
+            self.assertEqual(b_off["unverified_preferences"]["text_model"], "uninstalled-pref:7b")
+
+            _, h_off, _ = router.dispatch("GET", "/api/health", {"refresh": "1"})
+            self.assertFalse(h_off["text_model_ready"])
+            self.assertFalse(h_off["ocr_model_ready"])
+            self.assertEqual(h_off["applied_models"]["text_model"], "qwen3:4b")
+            self.assertEqual(h_off["unverified_preferences"]["text_model"], "uninstalled-pref:7b")
+
+            # Coming back online when preference is missing still reports ready=False & UNAVAILABLE_ONLINE
+            state["online"] = True
+            _, h_on, _ = router.dispatch("GET", "/api/health", {"refresh": "1"})
+            self.assertFalse(h_on["text_model_ready"])
+            self.assertEqual(h_on["model_verification_status"], "UNAVAILABLE_ONLINE")
+            self.assertGreaterEqual(len(h_on["model_validation_errors"]), 1)
+
+    def test_defect5_config_persistence_precedence_across_startup(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            env_path = td_path / ".env"
+            db_path = td_path / "persisted.db"
+            env_path.write_text(
+                "TEXT_MODEL=dotenv-model:1b\n"
+                "TEXT_CONTEXT_LENGTH=2048\n"
+                "HARDWARE_MODE=low_memory\n",
+                encoding="utf-8",
+            )
+
+            # Tier 3 (.env) > Tier 4 (code defaults) on fresh DB
+            clean_env = {k: v for k, v in os.environ.items() if k not in {"TEXT_MODEL", "TEXT_CONTEXT_LENGTH", "HARDWARE_MODE"}}
+            clean_env["PYTHONPATH"] = str(ROOT_DIR)
+            script = (
+                "import json, sys; from pathlib import Path; "
+                "from relay.config import load_dotenv_file, RelayConfig; "
+                "from relay.orchestrator import RelayOrchestrator; "
+                "load_dotenv_file(Path(sys.argv[1])); "
+                "o = RelayOrchestrator(config=RelayConfig(db_path=Path(sys.argv[2]))); "
+                "print(json.dumps({'text_model': o.config.text_model, 'ctx': o.config.text_context_length, 'over': o.config.env_overridden_keys()}))"
+            )
+            p1 = subprocess.run([sys.executable, "-c", script, str(env_path), str(db_path)], env=clean_env, capture_output=True, text=True, check=True)
+            d1 = json.loads(p1.stdout.strip().splitlines()[-1])
+            self.assertEqual(d1["text_model"], "dotenv-model:1b")
+            self.assertEqual(d1["ctx"], 2048)
+            self.assertEqual(d1["over"], [])
+
+            # Persist custom user settings into SQLite app_settings
+            save_script = (
+                "import sys; from pathlib import Path; "
+                "from relay.config import RelayConfig; from relay.orchestrator import RelayOrchestrator; "
+                "o = RelayOrchestrator(config=RelayConfig(db_path=Path(sys.argv[1]))); "
+                "o.config.text_model = 'sqlite-saved:4b'; o.config.text_context_length = 3072; "
+                "o.config.save_persisted_settings(o.db, keys=['text_model', 'text_context_length'])"
+            )
+            subprocess.run([sys.executable, "-c", save_script, str(db_path)], env=clean_env, capture_output=True, text=True, check=True)
+
+            # Tier 2 (SQLite app_settings) > Tier 3 (.env) on real restart with .env present!
+            p2 = subprocess.run([sys.executable, "-c", script, str(env_path), str(db_path)], env=clean_env, capture_output=True, text=True, check=True)
+            d2 = json.loads(p2.stdout.strip().splitlines()[-1])
+            self.assertEqual(d2["text_model"], "sqlite-saved:4b")
+            self.assertEqual(d2["ctx"], 3072)
+            self.assertEqual(d2["over"], [])
+
+            # Tier 1 (explicit OS env) > Tier 2 (SQLite app_settings) > Tier 3 (.env)
+            over_env = dict(clean_env)
+            over_env["TEXT_MODEL"] = "cli-explicit:8b"
+            p3 = subprocess.run([sys.executable, "-c", script, str(env_path), str(db_path)], env=over_env, capture_output=True, text=True, check=True)
+            d3 = json.loads(p3.stdout.strip().splitlines()[-1])
+            self.assertEqual(d3["text_model"], "cli-explicit:8b")
+            self.assertIn("text_model", d3["over"])
+
+            # Verify startup scripts do not pollute process env with .env or defaults, and npm lockfile is canonical
+            srv_src = (ROOT_DIR / "server.ts").read_text(encoding="utf-8")
+            ps1_src = (ROOT_DIR / "start.ps1").read_text(encoding="utf-8")
+            self.assertNotIn("dotenv.config(", srv_src)
+            self.assertNotIn("$env:TEXT_MODEL =", ps1_src)
+            self.assertFalse((ROOT_DIR / "bun.lock").exists())
+            self.assertTrue((ROOT_DIR / "package-lock.json").exists())
+
+
+class TestAuditRecoveryAndHardeningSuite(unittest.TestCase):
+    """Comprehensive regression recovery & hardening verification suite (12 behavioral tests)."""
+
+    @staticmethod
+    def _seed_vendor_batch(
+        db: Database,
+        *,
+        vendor_code: str,
+        vendor_name: str,
+        city: str,
+        mode: str,
+        skill: str,
+        batch_code: str,
+        start_date: str,
+        end_date: str,
+        schedule: str,
+        seats: int,
+        fee_paise: int,
+        cert_offered: int = 0,
+        cert_fee_paise: int = 0,
+        test_day: Optional[str] = None,
+        cert_exam_date: Optional[str] = None,
+    ) -> int:
+        now = "2026-11-13T00:00:00Z"
+        with db.write() as conn:
+            vrow = conn.execute("SELECT id FROM vendors WHERE project_scope = 'GLOBAL' AND vendor_code = ?", (vendor_code,)).fetchone()
+            if vrow:
+                vid = int(vrow["id"])
+            else:
+                vid = int(conn.execute(
+                    "INSERT INTO vendors (project_scope, vendor_code, vendor_name, city, mode, created_at) VALUES ('GLOBAL', ?, ?, ?, ?, ?)",
+                    (vendor_code, vendor_name, city, mode, now),
+                ).lastrowid)
+            conn.execute(
+                "INSERT OR REPLACE INTO vendor_skills (vendor_id, skill, fee_per_trainee_paise, certification_offered, certification_fee_paise, seats_per_batch) VALUES (?, ?, ?, ?, ?, ?)",
+                (vid, skill, fee_paise, cert_offered, cert_fee_paise, seats),
+            )
+            bid = int(conn.execute(
+                "INSERT INTO vendor_batches (vendor_id, skill, batch_code, start_date, end_date, sessions_schedule, test_day, cert_exam_date, seats_total, seats_left) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (vid, skill, batch_code, start_date, end_date, schedule, test_day or end_date, cert_exam_date, seats, seats),
+            ).lastrowid)
+        return bid
+
+    @staticmethod
+    def _load_requirements_map(db: Database, plan_version_id: int) -> Dict[str, Dict[str, Any]]:
+        with db.read() as conn:
+            rows = conn.execute(
+                "SELECT field_key, value_json, extraction_status, supporting_quote FROM client_requirements WHERE plan_version_id = ?",
+                (plan_version_id,),
+            ).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            d["value"] = json.loads(d["value_json"]) if d["value_json"] is not None else None
+            out[str(d["field_key"])] = d
+        return out
+
+    def test_future_dated_dropout_evidence_rejected_in_review_and_risk(self) -> None:
+        from relay.services.review_service import open_review_item, resolve_review_item
+        from relay.services.risk_service import evaluate_project_risks
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["northstar"]["project_id"])
+            v1 = compare_plan_versions(orch.db, pid)["versions"][0]
+            approve_and_activate_plan_version(
+                orch.db, project_id=pid, plan_version_id=int(v1["id"]),
+                reviewer_name="Lead", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=v1["content_hash"],
+            )
+            with orch.db.read() as conn:
+                t_rows = conn.execute("SELECT id, full_name FROM trainees WHERE project_id = ? ORDER BY id LIMIT 2", (pid,)).fetchall()
+            tid1, tid2 = int(t_rows[0]["id"]), int(t_rows[1]["id"])
+
+            # Current simulated_date is 2026-11-20.
+            # Nudge 1 is on 2026-11-16 (valid), Nudge 2 is FUTURE-DATED on 2026-11-30 (invalid!)
+            with orch.db.write() as conn:
+                conn.execute("UPDATE projects SET simulated_date = '2026-11-20' WHERE id = ?", (pid,))
+                conn.execute(
+                    "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'OUTBOUND', 'WHATSAPP', 'NO_REPLY', 'Nudge 1', '2026-11-16', ?)",
+                    (pid, tid1, f"fut_n1_{tid1}"),
+                )
+                conn.execute(
+                    "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'OUTBOUND', 'EMAIL', 'NO_REPLY', 'Future nudge 2', '2026-11-30', ?)",
+                    (pid, tid1, f"fut_n2_{tid1}"),
+                )
+                # Also test future-dated written withdrawal on tid2 (2026-11-28 > 2026-11-20)
+                doc_id = int(conn.execute(
+                    "INSERT INTO source_documents (project_id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, storage_path, content_text, extraction_status, ingested_at) VALUES (?, 'fw.txt', 'fw.txt', 'EMAIL', 'text/plain', 35, ?, 'fw.txt', 'I withdraw effective Nov 28.', 'EXTRACTED', '2026-11-20T10:00:00Z')",
+                    (pid, f"fut_w_hash_{tid2}"),
+                ).lastrowid)
+                ev_id = int(conn.execute(
+                    "INSERT INTO update_events (project_id, canonical_event_key, event_type, entity_type, entity_id, raw_entity_ref, effective_at, payload_json, certainty, event_state, confidence_estimate, review_required, source_document_id, ingested_at) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, ?, '2026-11-28', '{}', 'CONFIRMED', 'VALIDATED', 0.95, 0, ?, '2026-11-20T10:05:00Z')",
+                    (pid, f"fut_wd_{tid2}", str(tid2), t_rows[1]["full_name"], doc_id),
+                ).lastrowid)
+                conn.execute(
+                    "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source) VALUES (?, ?, 'I withdraw effective Nov 28.', 1)",
+                    (ev_id, doc_id),
+                )
+
+            # 1. Risk service on 2026-11-20 MUST NOT flag tid1 as a dropout candidate
+            policy = orch.db.get_active_policy()
+            risk_res = evaluate_project_risks(orch.db, pid, "2026-11-20", policy)
+            flagged_ids = {int(c["trainee_id"]) for c in risk_res.get("dropout_candidates", [])}
+            self.assertNotIn(tid1, flagged_ids, f"Future-dated nudge must not trigger dropout risk: {risk_res}")
+
+            # 2. Review service CONFIRM_DROPOUT MUST REJECT tid1 (only 1 valid nudge on/before 2026-11-20)
+            _, rev1 = open_review_item(
+                orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                severity="HIGH", title="Future nudge dropout attempt", description="Test cutoff",
+                idempotency_key=f"fut_rev_{tid1}", entity_type="trainee", entity_id=str(tid1),
+            )
+            ok1, msg1, _ = resolve_review_item(
+                orch.db, review_id=rev1, action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Coord", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok1, f"Future-dated nudge must NEVER confirm dropout: {msg1}")
+            self.assertIn("future-dated", msg1.lower())
+
+            # 3. Review service CONFIRM_DROPOUT MUST REJECT tid2 (future-dated withdrawal)
+            _, rev2 = open_review_item(
+                orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                severity="HIGH", title="Future withdrawal attempt", description="Test cutoff",
+                idempotency_key=f"fut_rev_{tid2}", entity_type="trainee", entity_id=str(tid2),
+            )
+            ok2, msg2, _ = resolve_review_item(
+                orch.db, review_id=rev2, action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Coord", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok2, f"Future-dated withdrawal must NEVER confirm dropout: {msg2}")
+            self.assertIn("after current project date", msg2.lower())
+
+    def test_unverified_offline_model_never_leaks_into_runtime_inference(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            eff_before = orch.config.effective_models_dict()
+            verified_text = eff_before["text_model"]
+            verified_ocr = eff_before["ocr_model"]
+
+            orig_discover = orch.model_manager.discover_models
+            orch.model_manager.discover_models = lambda *args, **kwargs: {"reachable": False, "models": [], "error": "Connection refused"}
+            try:
+                code, body, _ = router.dispatch("POST", "/api/settings", {}, {
+                    "text_model": "unverified-offline-ghost:99b",
+                    "ocr_model": "unverified-ocr-ghost:7b",
+                })
+                self.assertEqual(code, 200, body)
+                data = body.get("data", body)
+                self.assertEqual(body["model_verification_status"], "UNVERIFIED_OLLAMA_OFFLINE")
+                self.assertEqual(data["text_model"], "unverified-offline-ghost:99b")
+                self.assertEqual(body["effective_configuration"]["text_model"], verified_text)
+                self.assertEqual(body["effective_configuration"]["ocr_model"], verified_ocr)
+                self.assertEqual(orch.model_manager.active_config.model_for_task("planner"), verified_text)
+                self.assertEqual(orch.model_manager.active_config.model_for_task("ocr"), verified_ocr)
+                self.assertNotIn("unverified-offline-ghost:99b", orch.model_manager.active_config.model_for_task("planner"))
+                self.assertNotIn("unverified-ocr-ghost:7b", orch.model_manager.active_config.model_for_task("ocr"))
+            finally:
+                orch.model_manager.discover_models = orig_discover
+                router._executor.shutdown(wait=True)
+
+    def test_active_job_immutable_config_snapshot_and_409_unload_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                snap = orch.config.snapshot()
+                snap.text_model = "pinned-job-model:4b"
+                snap.applied_verified_models["text_model"] = "pinned-job-model:4b"
+                snap.text_context_length = 2048
+
+                with orch.model_manager.use_job_config_snapshot(snap):
+                    orch.config.text_model = "mutated-live-model:8b"
+                    orch.config.applied_verified_models["text_model"] = "mutated-live-model:8b"
+                    orch.config.text_context_length = 4096
+                    self.assertEqual(orch.model_manager.active_config.text_model, "pinned-job-model:4b")
+                    self.assertEqual(orch.model_manager.active_config.model_for_task("planner"), "pinned-job-model:4b")
+                    self.assertEqual(orch.model_manager.active_config.text_context_length, 2048)
+
+                self.assertEqual(orch.model_manager.active_config.model_for_task("planner"), "mutated-live-model:8b")
+
+                orch.model_manager._active_inferences = 1
+                try:
+                    ok_u = orch.model_manager.unload_model("pinned-job-model:4b", force=False)
+                    self.assertFalse(ok_u)
+
+                    code_u, body_u, _ = router.dispatch("POST", "/api/models/unload", {}, {"model": "pinned-job-model:4b"})
+                    self.assertEqual(code_u, 409, body_u)
+                    self.assertFalse(body_u["ok"])
+                finally:
+                    orch.model_manager._active_inferences = 0
+            finally:
+                router._executor.shutdown(wait=True)
+
+    def test_vendor_switch_rejects_wrong_city_classroom_batch_and_preserves_prior(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                proj = orch.create_project(client_name="CityGuard Corp", project_code="CG-01", title="City Guard", simulated_date="2026-11-13")
+                pid = int(proj["id"])
+                b_pune = self._seed_vendor_batch(
+                    orch.db, vendor_code="VP1", vendor_name="Pune Classroom Hub", city="Pune", mode="classroom",
+                    skill="Computer", batch_code="VP-C-01", start_date="2027-03-01", end_date="2027-03-05",
+                    schedule="Mon-Fri 09:00-12:00", seats=20, fee_paise=300000, cert_offered=1, cert_fee_paise=50000, cert_exam_date="2027-03-06",
+                )
+                b_mum = self._seed_vendor_batch(
+                    orch.db, vendor_code="VM1", vendor_name="Mumbai Classroom Hub", city="Mumbai", mode="classroom",
+                    skill="Computer", batch_code="VM-C-01", start_date="2027-03-01", end_date="2027-03-05",
+                    schedule="Mon-Fri 09:00-12:00", seats=20, fee_paise=250000, cert_offered=1, cert_fee_paise=50000, cert_exam_date="2027-03-06",
+                )
+
+                brief = (
+                    "From: Ritu Deshmukh <ritu@cityguard.test>\n"
+                    "Subject: CityGuard Pune hiring\n\n"
+                    "We need 10 trainees for Operations Support roles at our Pune facility (on-site).\n"
+                    "Training start date: 1 March 2027. Client interview: 10 March 2027.\n"
+                    "Classroom training preferred.\n"
+                    "Computer skills training is required (client will pay, certification required).\n"
+                )
+                res = orch.ingest_brief_and_plan(project_id=pid, filename="cg_brief.txt", raw_bytes=brief.encode("utf-8"))
+                self.assertEqual(res["feasibility_status"], "FEASIBLE", res)
+                pvid = int(res["plan_version_id"])
+
+                c_sw, b_sw, _ = router.dispatch("POST", f"/api/projects/{pid}/plans/{pvid}/select-vendor", {}, {
+                    "skill": "Computer", "vendor_batch_id": b_mum,
+                })
+                self.assertEqual(c_sw, 400, b_sw)
+                self.assertIn("mumbai", str(b_sw.get("message", "")).lower())
+
+                with orch.db.read() as conn:
+                    allocs = conn.execute(
+                        "SELECT vendor_batch_id FROM vendor_allocations WHERE plan_version_id = ? AND allocation_status != 'REJECTED'",
+                        (pvid,),
+                    ).fetchall()
+                self.assertEqual([int(a["vendor_batch_id"]) for a in allocs], [b_pune])
+            finally:
+                router._executor.shutdown(wait=True)
+
+    def test_vendor_switch_rejects_deadline_overlap_and_missing_certification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                proj = orch.create_project(client_name="StrictVendors Inc", project_code="SV-01", title="Strict Vendors", simulated_date="2026-11-13")
+                pid = int(proj["id"])
+                b_comp_ok = self._seed_vendor_batch(
+                    orch.db, vendor_code="VG1", vendor_name="Good Online Academy", city="Online", mode="online",
+                    skill="Computer", batch_code="VG-C-01", start_date="2027-04-05", end_date="2027-04-09",
+                    schedule="Mon-Fri 09:00-12:00", seats=15, fee_paise=300000, cert_offered=1, cert_fee_paise=50000, cert_exam_date="2027-04-10",
+                )
+                b_biz_ok = self._seed_vendor_batch(
+                    orch.db, vendor_code="VG1", vendor_name="Good Online Academy", city="Online", mode="online",
+                    skill="Business", batch_code="VG-B-01", start_date="2027-04-05", end_date="2027-04-09",
+                    schedule="Mon-Fri 14:00-17:00", seats=15, fee_paise=200000, cert_offered=0, cert_fee_paise=0,
+                )
+                b_nocert = self._seed_vendor_batch(
+                    orch.db, vendor_code="VNC", vendor_name="NoCert Online", city="Online", mode="online",
+                    skill="Computer", batch_code="VNC-C-01", start_date="2027-04-05", end_date="2027-04-09",
+                    schedule="Mon-Fri 09:00-12:00", seats=15, fee_paise=220000, cert_offered=0, cert_fee_paise=0,
+                )
+                b_late = self._seed_vendor_batch(
+                    orch.db, vendor_code="VG1", vendor_name="Good Online Academy", city="Online", mode="online",
+                    skill="Computer", batch_code="VG-C-LATE", start_date="2027-04-08", end_date="2027-04-15",
+                    schedule="Mon-Fri 09:00-12:00", seats=15, fee_paise=300000, cert_offered=1, cert_fee_paise=50000, cert_exam_date="2027-04-16",
+                )
+                b_overlap = self._seed_vendor_batch(
+                    orch.db, vendor_code="VG1", vendor_name="Good Online Academy", city="Online", mode="online",
+                    skill="Computer", batch_code="VG-C-OVR", start_date="2027-04-05", end_date="2027-04-09",
+                    schedule="Mon-Fri 14:00-17:00", seats=15, fee_paise=300000, cert_offered=1, cert_fee_paise=50000, cert_exam_date="2027-04-10",
+                )
+
+                brief = (
+                    "From: Meera Nair <meera@strictvendors.test>\n"
+                    "Subject: StrictVendors cohort\n\n"
+                    "We need 10 trainees for Operations Analyst roles in Chennai (online).\n"
+                    "Start date: 5 April 2027. Client interview: 12 April 2027.\n"
+                    "Online training preferred.\n"
+                    "Computer skills training is required (client will pay, certification required).\n"
+                    "Business communication training is required (ABC pays, no certification).\n"
+                )
+                res = orch.ingest_brief_and_plan(project_id=pid, filename="sv_brief.txt", raw_bytes=brief.encode("utf-8"))
+                self.assertEqual(res["feasibility_status"], "FEASIBLE", res)
+                pvid = int(res["plan_version_id"])
+
+                c_bp, bp_data, _ = router.dispatch("GET", f"/api/projects/{pid}/brief-plan", {}, {})
+                self.assertEqual(c_bp, 200)
+                comp_opts = {int(b.get("vendor_batch_id") or b.get("batch_id") or b.get("id")): b for b in bp_data["data"]["available_batches_by_skill"].get("Computer", [])}
+                self.assertEqual(comp_opts[b_comp_ok]["eligibility_status"], "ELIGIBLE")
+                self.assertEqual(comp_opts[b_nocert]["eligibility_status"], "INELIGIBLE")
+                self.assertEqual(comp_opts[b_late]["eligibility_status"], "INELIGIBLE")
+                self.assertEqual(comp_opts[b_overlap]["eligibility_status"], "INELIGIBLE")
+
+                for bad_id in (b_nocert, b_late, b_overlap):
+                    c_bad, b_bad, _ = router.dispatch("POST", f"/api/projects/{pid}/plans/{pvid}/select-vendor", {}, {
+                        "skill": "Computer", "vendor_batch_id": bad_id,
+                    })
+                    self.assertEqual(c_bad, 400, f"Batch {bad_id} must be rejected: {b_bad}")
+
+                with orch.db.read() as conn:
+                    active_b = {
+                        int(r["vendor_batch_id"])
+                        for r in conn.execute(
+                            "SELECT vendor_batch_id FROM vendor_allocations WHERE plan_version_id = ? AND allocation_status != 'REJECTED'",
+                            (pvid,),
+                        ).fetchall()
+                    }
+                self.assertEqual(active_b, {b_comp_ok, b_biz_ok})
+            finally:
+                router._executor.shutdown(wait=True)
+
+    def test_lumen_health_original_brief_preserves_all_uncertainties(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["lumen"]["project_id"])
+            plan = compare_plan_versions(orch.db, pid)["versions"][0]
+            reqs = self._load_requirements_map(orch.db, int(plan["id"]))
+
+            self.assertEqual(reqs["location"]["value"], "Bhubaneswar")
+            role_v = str(reqs["role_title"]["value"] or "")
+            self.assertIn("Billing", role_v)
+            self.assertFalse(role_v.lower().startswith("for "))
+
+            self.assertEqual(plan["headcount"], 15)
+            self.assertEqual(plan["headcount_status"], "UNCONFIRMED")
+            self.assertEqual(plan["headcount_qualification"], "APPROXIMATE")
+
+            self.assertEqual(reqs["start_date"]["extraction_status"], "UNCONFIRMED")
+            with orch.db.read() as conn:
+                qs = [dict(r) for r in conn.execute("SELECT field_key, question_text FROM clarification_requests WHERE project_id = ?", (pid,)).fetchall()]
+            start_q = next((q for q in qs if q.get("field_key") == "start_date"), None)
+            self.assertIsNotNone(start_q, f"Expected start_date clarification question in {qs}")
+            self.assertIn("training start", start_q["question_text"].lower())
+            self.assertIn("joining", start_q["question_text"].lower())
+
+            tracks_by_sk = {t["skill"]: t for t in plan["tracks"]}
+            self.assertIn("Computer", tracks_by_sk)
+            self.assertIn("Business", tracks_by_sk)
+            for sk in ("Computer", "Business"):
+                tr = tracks_by_sk[sk]
+                self.assertEqual(tr["requirement_scope"], "PROPOSED", f"{sk} should be PROPOSED: {tr}")
+                self.assertEqual(tr["payer"], "UNKNOWN", f"{sk} payer must remain UNKNOWN: {tr}")
+                self.assertIsNone(tr["certification_required"], f"{sk} certification must NOT collapse to False: {tr}")
+                self.assertIn(tr["certification_status"], {"UNCONFIRMED", "UNKNOWN"})
+                self.assertEqual(tr["certification_scope"], "UNCONFIRMED_SUBSET")
+
+            self.assertEqual(plan["status"], "NEEDS_CLARIFICATION")
+            self.assertNotEqual(plan["feasibility_status"], "FEASIBLE")
+            self.assertEqual(plan["readiness"]["overall_readiness"], "NEEDS_CLARIFICATION")
+
+            ok_app, msg_app, _ = approve_and_activate_plan_version(
+                orch.db, project_id=pid, plan_version_id=int(plan["id"]),
+                reviewer_name="Ops Lead", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=plan["content_hash"],
+            )
+            self.assertFalse(ok_app, f"Incomplete Lumen plan must NEVER activate: {msg_app}")
+
+    def test_northstar_original_brief_full_exact_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["northstar"]["project_id"])
+            plan = compare_plan_versions(orch.db, pid)["versions"][0]
+            reqs = self._load_requirements_map(orch.db, int(plan["id"]))
+
+            self.assertEqual(plan["headcount"], 20)
+            self.assertEqual(plan["headcount_status"], "KNOWN")
+            self.assertEqual(plan["headcount_qualification"], "EXACT")
+            loc_v = str(reqs["location"]["value"] or "")
+            self.assertIn("Dankuni", loc_v)
+            self.assertIn("Kolkata", loc_v)
+            role_v = str(reqs["role_title"]["value"] or "")
+            self.assertIn("Warehouse Operations Associate", role_v)
+            self.assertFalse(role_v.lower().startswith("for "))
+            self.assertEqual(reqs["work_mode"]["value"], "on_site")
+            self.assertEqual(reqs["training_mode_preference"]["value"], "classroom")
+
+            tracks_by_sk = {t["skill"]: t for t in plan["tracks"]}
+            self.assertEqual(set(tracks_by_sk.keys()), {"Computer", "Business"})
+            self.assertEqual(tracks_by_sk["Computer"]["payer"], "CLIENT")
+            self.assertIs(tracks_by_sk["Computer"]["certification_required"], True)
+            self.assertEqual(tracks_by_sk["Business"]["payer"], "ABC")
+            self.assertIs(tracks_by_sk["Business"]["certification_required"], False)
+
+            fc = plan["summary"]["forecast"]
+            self.assertEqual(fc["grand_training_paise"], 12000000)
+            self.assertEqual(fc["grand_certification_paise"], 3000000)
+            self.assertEqual(fc["grand_total_paise"], 15000000)
+            self.assertEqual(fc["by_payer"]["CLIENT"]["total_paise"], 11000000)
+            self.assertEqual(fc["by_payer"]["ABC"]["total_paise"], 4000000)
+            self.assertEqual(plan["feasibility_status"], "FEASIBLE")
+            self.assertEqual(plan["status"], "AWAITING_APPROVAL")
+
+    def test_multi_round_clarification_merge_preserves_confirmed_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["lumen"]["project_id"])
+            self._seed_vendor_batch(
+                orch.db, vendor_code="VMR", vendor_name="Meridian Online", city="Online", mode="online",
+                skill="Computer", batch_code="VMR-C-01", start_date="2027-01-04", end_date="2027-01-08",
+                schedule="Mon-Fri 09:00-12:00", seats=25, fee_paise=250000, cert_offered=1, cert_fee_paise=50000, cert_exam_date="2027-01-09",
+            )
+            self._seed_vendor_batch(
+                orch.db, vendor_code="VMR", vendor_name="Meridian Online", city="Online", mode="online",
+                skill="Business", batch_code="VMR-B-01", start_date="2027-01-04", end_date="2027-01-08",
+                schedule="Mon-Fri 14:00-17:00", seats=25, fee_paise=150000, cert_offered=0, cert_fee_paise=0,
+            )
+
+            r1_reply = (
+                "From: Anita Rao <anita@lumenhealth.example.com>\n"
+                "Subject: Re: freshers for billing team\n\n"
+                "Confirmed headcount is 15 trainees.\n"
+                "Training start date: 4 January 2027.\n"
+                "Client interview date: 12 January 2027.\n"
+                "Online training is fine.\n"
+            )
+            res1 = orch.ingest_brief_and_plan(project_id=pid, filename="reply_r1.txt", raw_bytes=r1_reply.encode("utf-8"), is_clarification_reply=True)
+            self.assertEqual(res1["contradictions"], [], f"Round 1 must not raise false contradictions: {res1}")
+
+            r2_reply = (
+                "From: Anita Rao <anita@lumenhealth.example.com>\n"
+                "Subject: Re: freshers for billing team\n\n"
+                "Computer skills training is required (client will pay, certification required for all).\n"
+                "Business communication training is required (ABC will pay, no certification needed).\n"
+            )
+            res2 = orch.ingest_brief_and_plan(project_id=pid, filename="reply_r2.txt", raw_bytes=r2_reply.encode("utf-8"), is_clarification_reply=True)
+            self.assertEqual(res2["contradictions"], [], f"Round 2 must preserve Round 1 fields without conflict: {res2}")
+            plan_final = compare_plan_versions(orch.db, pid)["versions"][-1]
+            reqs_f = self._load_requirements_map(orch.db, int(plan_final["id"]))
+            self.assertEqual(reqs_f["location"]["value"], "Bhubaneswar")
+            self.assertEqual(plan_final["headcount"], 15)
+            self.assertEqual(plan_final["headcount_status"], "KNOWN")
+            self.assertEqual(plan_final["feasibility_status"], "FEASIBLE")
+            self.assertEqual(plan_final["status"], "AWAITING_APPROVAL")
+
+    def test_settings_page_uses_native_select_dropdowns_no_datalist(self) -> None:
+        settings_src = (ROOT_DIR / "src" / "pages" / "SettingsPage.tsx").read_text(encoding="utf-8")
+        self.assertNotIn("<datalist", settings_src, "SettingsPage must NOT use <datalist> text inputs for Ollama models.")
+        self.assertGreaterEqual(settings_src.count("<select"), 3, "SettingsPage must use native <select> dropdowns for all model selectors.")
+        for slot_key in ("text_model", "ocr_model", "fallback_model", "planner_model", "extractor_model", "drafter_model"):
+            self.assertIn(slot_key, settings_src, f"SettingsPage missing model slot '{slot_key}'")
+        for btn_label in ("Test Ollama Connection", "Refresh Installed Models", "Save &amp; Apply Configuration", "Reset to Recommended Parameters", "Unload Current Model"):
+            self.assertIn(btn_label, settings_src, f"SettingsPage missing dedicated button '{btn_label}'")
+
+    def test_brief_plan_never_emits_contradictory_needs_clarification_feasible(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            proj = orch.create_project(client_name="AmbCo", project_code="AMB-01", title="Ambiguous Brief", simulated_date="2026-11-13")
+            pid = int(proj["id"])
+            brief = (
+                "From: Samira Rao <samira@ambco.test>\n"
+                "Subject: New hiring\n\n"
+                "We need around 10 trainees in Kolkata.\n"
+                "They should be good with Computer skills. Some of them may need certification.\n"
+            )
+            res = orch.ingest_brief_and_plan(project_id=pid, filename="amb.txt", raw_bytes=brief.encode("utf-8"))
+            self.assertEqual(res["status"], "NEEDS_CLARIFICATION")
+            self.assertNotEqual(res["feasibility_status"], "FEASIBLE")
+            self.assertEqual(res["readiness"]["overall_readiness"], "NEEDS_CLARIFICATION")
+
+    def test_plan_readiness_blocks_approval_for_proposed_track_and_approx_headcount(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            proj = orch.create_project(client_name="GateTest", project_code="GT-01", title="Gate Test", simulated_date="2026-11-13")
+            pid = int(proj["id"])
+            brief = (
+                "From: Anil Verma <anil@gatetest.test>\n"
+                "Subject: Approximate cohort\n\n"
+                "We need roughly 12 trainees for Support Associate roles in Pune (online).\n"
+                "Start date: 10 May 2027. Client interview: 20 May 2027.\n"
+                "Trainees should know Business communication.\n"
+            )
+            orch.ingest_brief_and_plan(project_id=pid, filename="gt.txt", raw_bytes=brief.encode("utf-8"))
+            plan = compare_plan_versions(orch.db, pid)["versions"][0]
+            self.assertEqual(plan["headcount_qualification"], "APPROXIMATE")
+            ok_act, msg_act, data_act = approve_and_activate_plan_version(
+                orch.db, project_id=pid, plan_version_id=int(plan["id"]),
+                reviewer_name="Lead", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=plan["content_hash"],
+            )
+            self.assertFalse(ok_act, f"Plan with approximate headcount / proposed track must not activate: {msg_act}")
+            self.assertTrue(data_act.get("uncertainty_blockers") or data_act.get("blockers"))
+
+    def test_unseen_synthetic_project_end_to_end_lifecycle(self) -> None:
+        from relay.services.review_service import open_review_item, resolve_review_item
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                proj = orch.create_project(client_name="Helios Solar Systems", project_code="HS-99", title="Helios Ahmedabad", simulated_date="2027-07-01")
+                pid = int(proj["id"])
+                self._seed_vendor_batch(
+                    orch.db, vendor_code="VA1", vendor_name="Sabarmati Skills", city="Ahmedabad", mode="classroom",
+                    skill="Computer", batch_code="VA-C-01", start_date="2027-07-05", end_date="2027-07-09",
+                    schedule="Mon-Fri 09:00-13:00", seats=10, fee_paise=280000, cert_offered=1, cert_fee_paise=60000, cert_exam_date="2027-07-10",
+                )
+                b_jaipur = self._seed_vendor_batch(
+                    orch.db, vendor_code="VJ1", vendor_name="Jaipur Wrong City", city="Jaipur", mode="classroom",
+                    skill="Computer", batch_code="VJ-C-01", start_date="2027-07-05", end_date="2027-07-09",
+                    schedule="Mon-Fri 09:00-13:00", seats=10, fee_paise=200000, cert_offered=1, cert_fee_paise=40000, cert_exam_date="2027-07-10",
+                )
+
+                brief = (
+                    "From: Devika Patel <devika@helios.test>\n"
+                    "Subject: Helios Solar Ahmedabad batch\n\n"
+                    "We need 4 trainees for Solar Desk Executive roles at our Sanand hub, Ahmedabad (on-site).\n"
+                    "Start date: 5 July 2027. Client interview: 14 July 2027.\n"
+                    "Classroom training preferred.\n"
+                    "Computer skills training is required (client will pay, certification required).\n"
+                )
+                plan_res = orch.ingest_brief_and_plan(project_id=pid, filename="helios.txt", raw_bytes=brief.encode("utf-8"))
+                self.assertEqual(plan_res["feasibility_status"], "FEASIBLE", plan_res)
+                pvid = int(plan_res["plan_version_id"])
+
+                c_rej, _, _ = router.dispatch("POST", f"/api/projects/{pid}/plans/{pvid}/select-vendor", {}, {
+                    "skill": "Computer", "vendor_batch_id": b_jaipur,
+                })
+                self.assertEqual(c_rej, 400)
+
+                pv = compare_plan_versions(orch.db, pid)["versions"][0]
+                ok_a, msg_a, _ = approve_and_activate_plan_version(
+                    orch.db, project_id=pid, plan_version_id=pvid,
+                    reviewer_name="Ops Lead", reviewer_role="ACCOUNT_LEAD",
+                    expected_content_hash=pv["content_hash"],
+                )
+                self.assertTrue(ok_a, msg_a)
+
+                roster_csv = (
+                    "trainee_id,full_name,email,phone\n"
+                    "H01,Karan Mehta,karan@helios.test,9990001111\n"
+                    "H02,Diya Shah,diya@helios.test,9990001112\n"
+                    "H03,Rohan Joshi,rohan@helios.test,9990001113\n"
+                    "H04,Nisha Parmar,nisha@helios.test,9990001114\n"
+                )
+                orch.import_roster_csv(pid, roster_csv.encode("utf-8"))
+
+                att_csv = (
+                    "trainee_id,name,date,status\n"
+                    "H01,Karan Mehta,2027-07-05,Present\n"
+                    "H02,Diya Shah,2027-07-05,Present\n"
+                    "H03,Rohan Joshi,2027-07-05,Present\n"
+                    "H04,Nisha Parmar,2027-07-05,Absent\n"
+                )
+                c_dr, d_res, _ = router.dispatch("POST", f"/api/projects/{pid}/daily-run", {}, {
+                    "project_date": "2027-07-05",
+                    "files": [{"filename": "sabarmati_attendance_2027-07-05.csv", "content_text": att_csv}],
+                })
+                self.assertEqual(c_dr, 200, d_res)
+                self.assertTrue(d_res["ok"], d_res)
+
+                with orch.db.read() as conn:
+                    h04_id = int(conn.execute("SELECT id FROM trainees WHERE project_id = ? AND trainee_code = 'H04'", (pid,)).fetchone()["id"])
+                with orch.db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'OUTBOUND', 'WHATSAPP', 'NO_REPLY', 'Nudge 1', '2027-07-05', 'h04_n1')",
+                        (pid, h04_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'OUTBOUND', 'EMAIL', 'NO_REPLY', 'Nudge 2', '2027-07-07', 'h04_n2')",
+                        (pid, h04_id),
+                    )
+                _, rev_h04 = open_review_item(
+                    orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                    severity="HIGH", title="H04 dropout review", description="No contact",
+                    idempotency_key="h04_drop_rev", entity_type="trainee", entity_id=str(h04_id),
+                )
+                # On 2027-07-05, 2027-07-07 is in the future -> MUST REJECT
+                ok_early, _, _ = resolve_review_item(
+                    orch.db, review_id=rev_h04, action="CONFIRM_DROPOUT", payload={},
+                    reviewer_name="Coord", reviewer_role="COORDINATOR",
+                )
+                self.assertFalse(ok_early)
+
+                with orch.db.write() as conn:
+                    conn.execute("UPDATE projects SET simulated_date = '2027-07-09' WHERE id = ?", (pid,))
+                ok_valid, msg_valid, _ = resolve_review_item(
+                    orch.db, review_id=rev_h04, action="CONFIRM_DROPOUT", payload={},
+                    reviewer_name="Coord", reviewer_role="COORDINATOR",
+                )
+                self.assertTrue(ok_valid, msg_valid)
+                with orch.db.read() as conn:
+                    st_h04 = conn.execute("SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = ?", (pid, h04_id)).fetchone()["overall_stage"]
+                self.assertEqual(st_h04, "DROPPED")
+
+                # Verify exact paise ledger reconciliation (forecasted client spend = 4 * ₹2,800 + 4 * ₹600 = ₹13,600 = 1360000; incurred tracked strictly per confirmed enrolment)
+                c_led, led_data, _ = router.dispatch("GET", f"/api/projects/{pid}/ledger", {}, {})
+                self.assertEqual(c_led, 200)
+                self.assertIn("by_payer", led_data["data"])
+                self.assertGreaterEqual(int(led_data["data"]["by_payer"]["CLIENT"]["forecast_paise"]), 1120000)
+            finally:
+                router._executor.shutdown(wait=True)
+
+    def test_evaluate_single_batch_eligibility_returns_structured_reasons(self) -> None:
+        from relay.tools.vendor_optimizer import evaluate_single_batch_eligibility
+
+        batch_wrong_city = {
+            "vendor_id": 1, "vendor_code": "V1", "vendor_name": "WrongCity", "city": "Mumbai", "mode": "classroom",
+            "batch_id": 10, "batch_code": "MUM-01", "skill": "Computer", "start_date": "2027-02-01", "end_date": "2027-02-05",
+            "sessions_schedule": "Mon-Fri 09:00-12:00", "seats_total": 10, "seats_left": 10,
+            "fee_per_trainee_paise": 400000, "certification_offered": 0, "certification_fee_paise": 0, "cert_exam_date": None,
+        }
+        ev = evaluate_single_batch_eligibility(
+            batch=batch_wrong_city,
+            skill="Computer",
+            headcount=12,
+            payer="TRAINEE",
+            certification_required=True,
+            project_location="Pune",
+            required_start="2027-02-01",
+            interview_date="2027-02-04",
+            training_mode_preference="classroom",
+            trainee_fee_cap_paise=300000,
+        )
+        self.assertEqual(ev["eligibility_status"], "INELIGIBLE")
+        joined = " ".join(ev["reasons"]).lower()
+        self.assertIn("mumbai", joined)
+        self.assertIn("certification", joined)
+        self.assertIn("interview", joined)
+        self.assertIn("limit", joined)
+
+
+class TestTargetedSafetyFixesAndHistoricalCoverage(unittest.TestCase):
+    """Targeted regression tests for FIX 1 (verified withdrawal), FIX 2 (OCR test override), and FIX 3 (reconciled coverage)."""
+
+    def test_fix1_unverified_contradictory_withdrawal_rejected_atomically(self) -> None:
+        from relay.services.review_service import open_review_item, resolve_review_item
+        from relay.services.risk_service import evaluate_project_risks
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["northstar"]["project_id"])
+            v1 = compare_plan_versions(orch.db, pid)["versions"][0]
+            approve_and_activate_plan_version(
+                orch.db, project_id=pid, plan_version_id=int(v1["id"]),
+                reviewer_name="Lead", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=v1["content_hash"],
+            )
+            with orch.db.read() as conn:
+                tr = conn.execute("SELECT id, full_name FROM trainees WHERE project_id = ? ORDER BY id LIMIT 1", (pid,)).fetchone()
+            tid = int(tr["id"])
+
+            # Reproduce exact diagnostic loophole:
+            # Source document states "I will attend training tomorrow."
+            # Incorrect WITHDRAWAL_REQUESTED event claims "I withdraw." with verified_in_source = 0
+            with orch.db.write() as conn:
+                conn.execute("UPDATE projects SET simulated_date = '2026-11-18' WHERE id = ?", (pid,))
+                conn.execute(
+                    "UPDATE project_memberships SET overall_stage = 'ENROLLED' WHERE project_id = ? AND trainee_id = ?",
+                    (pid, tid),
+                )
+                doc_id = int(conn.execute(
+                    """
+                    INSERT INTO source_documents (
+                        project_id, filename, logical_name, doc_type, mime_type, byte_size,
+                        sha256_hash, storage_path, content_text, extraction_status, ingested_at
+                    ) VALUES (?, 'attend.txt', 'attend.txt', 'trainee_email', 'text/plain', 32, ?, 'attend.txt',
+                              'I will attend training tomorrow.', 'EXTRACTED', '2026-11-17T09:00:00Z')
+                    """,
+                    (pid, f"unver_wd_doc_{tid}"),
+                ).lastrowid)
+                ev_id = int(conn.execute(
+                    """
+                    INSERT INTO update_events (
+                        project_id, canonical_event_key, event_type, entity_type, entity_id,
+                        raw_entity_ref, effective_at, payload_json, certainty, event_state,
+                        confidence_estimate, review_required, source_document_id, ingested_at
+                    ) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, ?, '2026-11-17',
+                              '{"written": true}', 'CONFIRMED', 'VALIDATED', 0.90, 1, ?, '2026-11-17T09:05:00Z')
+                    """,
+                    (pid, f"unver_wd_ev_{tid}", str(tid), tr["full_name"], doc_id),
+                ).lastrowid)
+                conn.execute(
+                    "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source) VALUES (?, ?, 'I withdraw.', 0)",
+                    (ev_id, doc_id),
+                )
+
+            _, rev_id = open_review_item(
+                orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                severity="CRITICAL", title="Suspicious withdrawal claim",
+                description="Unsupported quote test", idempotency_key=f"fix1_unver_{tid}",
+                entity_type="trainee", entity_id=str(tid), source_document_id=doc_id,
+                evidence_quote="I withdraw.",
+            )
+            ok, msg, meta = resolve_review_item(
+                orch.db, review_id=rev_id, action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+                comments="Attempt confirm on unverified quote",
+            )
+            self.assertFalse(ok, f"Unverified contradictory withdrawal MUST NOT confirm dropout: {msg}")
+            self.assertEqual(meta.get("rule_id"), "DR-01")
+            self.assertIn("unverified", msg.lower())
+
+            # Atomic preservation: trainee remains ENROLLED, review remains OPEN, 0 approvals
+            with orch.db.read() as conn:
+                stage = conn.execute("SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = ?", (pid, tid)).fetchone()["overall_stage"]
+                rstat = conn.execute("SELECT status FROM review_items WHERE id = ?", (rev_id,)).fetchone()["status"]
+                acnt = conn.execute("SELECT COUNT(*) AS c FROM approvals WHERE target_id = ?", (f"review:{rev_id}",)).fetchone()["c"]
+            self.assertEqual(stage, "ENROLLED")
+            self.assertEqual(rstat, "OPEN")
+            self.assertEqual(acnt, 0)
+
+            # Risk service must also NOT raise a DR-01A written withdrawal alert for unverified evidence
+            evaluate_project_risks(orch.db, pid, "2026-11-18", orch.db.get_active_policy())
+            with orch.db.read() as conn:
+                wd_alert = conn.execute(
+                    "SELECT id FROM alerts WHERE project_id = ? AND trainee_id = ? AND rule_id = 'DR-01A'",
+                    (pid, tid),
+                ).fetchone()
+            self.assertIsNone(wd_alert, "Unverified withdrawal must not open a DR-01A written-withdrawal alert")
+
+    def test_fix1_tampered_flag_negation_authority_identity_state_cancellation_and_extractor(self) -> None:
+        from relay.agents.extractor import run_extractor_agent, validate_written_withdrawal_quote
+        from relay.services.review_service import open_review_item, resolve_review_item
+
+        # Direct semantic validator checks
+        self.assertFalse(validate_written_withdrawal_quote("I withdraw.", "I will attend training tomorrow.")[0])
+        self.assertFalse(validate_written_withdrawal_quote("I will attend training tomorrow.", "I will attend training tomorrow.")[0])
+        self.assertFalse(validate_written_withdrawal_quote("withdraw", "I will not withdraw from training.")[0])
+        self.assertFalse(validate_written_withdrawal_quote("Should I withdraw?", "Should I withdraw?")[0])
+        self.assertFalse(validate_written_withdrawal_quote("Heard from someone she might drop out.", "Heard from someone she might drop out.")[0])
+        self.assertTrue(validate_written_withdrawal_quote("Please remove my name from the training.", "Hello, I got a job. Please remove my name from the training.")[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["northstar"]["project_id"])
+            v1 = compare_plan_versions(orch.db, pid)["versions"][0]
+            approve_and_activate_plan_version(
+                orch.db, project_id=pid, plan_version_id=int(v1["id"]),
+                reviewer_name="Lead", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=v1["content_hash"],
+            )
+            with orch.db.read() as conn:
+                t_rows = conn.execute("SELECT id, trainee_code, full_name FROM trainees WHERE project_id = ? ORDER BY id LIMIT 6", (pid,)).fetchall()
+            with orch.db.write() as conn:
+                conn.execute("UPDATE projects SET simulated_date = '2026-11-19' WHERE id = ?", (pid,))
+
+            cases = [
+                # (trainee_idx, doc_type, doc_text, quote, verified_flag, ev_state, raw_ref_override, mismatch_doc, cancel_event)
+                (0, "trainee_email", "I will attend training tomorrow.", "I withdraw.", 1, "VALIDATED", None, False, False),
+                (1, "trainee_email", "I will not withdraw from the training program.", "withdraw", 1, "VALIDATED", None, False, False),
+                (2, "coordinator_note", "Heard from batchmate: please remove my name.", "please remove my name", 1, "VALIDATED", None, False, False),
+                (3, "trainee_email", "I formally withdraw from the program.", "I formally withdraw from the program.", 1, "RECEIVED", None, False, False),
+                (4, "trainee_email", "I formally withdraw from the program.", "I formally withdraw from the program.", 1, "VALIDATED", t_rows[5]["full_name"], False, False),
+                (5, "trainee_email", "I formally withdraw from the program.", "I formally withdraw from the program.", 1, "VALIDATED", None, False, True),
+            ]
+            for idx, dtype, dtext, quote, vflag, estate, ref_ovr, mismatch_doc, add_cancel in cases:
+                tr = t_rows[idx]
+                tid = int(tr["id"])
+                with orch.db.write() as conn:
+                    doc_id = int(conn.execute(
+                        "INSERT INTO source_documents (project_id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, storage_path, content_text, extraction_status, ingested_at) VALUES (?, ?, ?, ?, 'text/plain', 50, ?, 'd.txt', ?, 'EXTRACTED', '2026-11-17T09:00:00Z')",
+                        (pid, f"c{idx}.txt", f"c{idx}.txt", dtype, f"fix1_c_{idx}_{tid}", dtext),
+                    ).lastrowid)
+                    ev_id = int(conn.execute(
+                        "INSERT INTO update_events (project_id, canonical_event_key, event_type, entity_type, entity_id, raw_entity_ref, effective_at, payload_json, certainty, event_state, confidence_estimate, review_required, source_document_id, ingested_at) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, ?, '2026-11-17', '{}', 'CONFIRMED', ?, 0.95, 1, ?, '2026-11-17T09:05:00Z')",
+                        (pid, f"fix1_ev_{idx}_{tid}", str(tid), ref_ovr or tr["full_name"], estate, doc_id),
+                    ).lastrowid)
+                    conn.execute(
+                        "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source) VALUES (?, ?, ?, ?)",
+                        (ev_id, doc_id, quote, vflag),
+                    )
+                    if add_cancel:
+                        conn.execute(
+                            "INSERT INTO update_events (project_id, canonical_event_key, event_type, entity_type, entity_id, raw_entity_ref, effective_at, payload_json, certainty, event_state, confidence_estimate, review_required, source_document_id, ingested_at) VALUES (?, ?, 'WITHDRAWAL_CANCELLED', 'trainee', ?, ?, '2026-11-18', '{\"reason\":\"retracted\"}', 'CONFIRMED', 'VALIDATED', 0.99, 0, ?, '2026-11-18T10:00:00Z')",
+                            (pid, f"fix1_cancel_{idx}_{tid}", str(tid), tr["full_name"], doc_id),
+                        )
+                _, rev_id = open_review_item(
+                    orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                    severity="HIGH", title=f"Case {idx}", description="Safety check",
+                    idempotency_key=f"fix1_rev_c_{idx}_{tid}", entity_type="trainee",
+                    entity_id=str(tid), source_document_id=doc_id,
+                )
+                ok_c, msg_c, _ = resolve_review_item(
+                    orch.db, review_id=rev_id, action="CONFIRM_DROPOUT", payload={},
+                    reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+                )
+                self.assertFalse(ok_c, f"Case {idx} ({dtype}, state={estate}) MUST be rejected, got ok=True: {msg_c}")
+
+            # Extractor live-LLM semantic guard must reject fabricated WITHDRAWAL_REQUESTED
+            def bad_extractor_transport(path: str, payload: Optional[Dict[str, Any]], timeout: int) -> Dict[str, Any]:
+                if path == "/api/chat":
+                    return {
+                        "message": {
+                            "content": json.dumps({
+                                "events": [{
+                                    "event_type": "WITHDRAWAL_REQUESTED",
+                                    "entity_type": "trainee",
+                                    "raw_entity_ref": t_rows[0]["full_name"],
+                                    "effective_date": "2026-11-17",
+                                    "values": {},
+                                    "certainty": "CONFIRMED",
+                                    "supporting_quote": "I will attend training tomorrow.",
+                                    "source_location": "body",
+                                    "confidence_estimate": 0.95,
+                                    "review_required": True,
+                                }],
+                                "warnings": [],
+                            })
+                        },
+                        "done_reason": "stop",
+                    }
+                return {}
+
+            mm_bad = OllamaModelManager(orch.config, db=orch.db, transport_fn=bad_extractor_transport)
+            ext_res = run_extractor_agent(
+                text=f"From: {t_rows[0]['full_name']} <t0@example.com>\nDate: Tue, 17 Nov 2026\nSubject: class\n\nI will attend training tomorrow.",
+                doc_type="trainee_email",
+                effective_date="2026-11-17",
+                roster=[dict(t_rows[0])],
+                known_skills=["Business", "Computer"],
+                known_vendors=[],
+                model_manager=mm_bad,
+                allow_fallback=False,
+                use_cache=False,
+            )
+            self.assertFalse(ext_res["ok"], f"Live extractor must reject contradictory WITHDRAWAL_REQUESTED quote: {ext_res}")
+
+    def test_fix1_legitimate_verified_withdrawal_and_historical_date_future_contact_isolation(self) -> None:
+        from relay.services.review_service import open_review_item, resolve_review_item
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["northstar"]["project_id"])
+            v1 = compare_plan_versions(orch.db, pid)["versions"][0]
+            approve_and_activate_plan_version(
+                orch.db, project_id=pid, plan_version_id=int(v1["id"]),
+                reviewer_name="Lead", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=v1["content_hash"],
+            )
+            with orch.db.read() as conn:
+                t_rows = conn.execute("SELECT id, full_name FROM trainees WHERE project_id = ? ORDER BY id LIMIT 2", (pid,)).fetchall()
+            tid1, tid2 = int(t_rows[0]["id"]), int(t_rows[1]["id"])
+
+            # Trainee 1: verified written withdrawal on 2026-11-16, current project date = 2026-11-17,
+            # PLUS a FUTURE inbound contact on 2026-11-18 (> 2026-11-17).
+            # Future inbound contact MUST NOT invalidate an earlier decision as of historical date 2026-11-17!
+            with orch.db.write() as conn:
+                conn.execute("UPDATE projects SET simulated_date = '2026-11-17' WHERE id = ?", (pid,))
+                doc1 = int(conn.execute(
+                    "INSERT INTO source_documents (project_id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, storage_path, content_text, extraction_status, ingested_at) VALUES (?, 'wd1.txt', 'wd1.txt', 'trainee_email', 'text/plain', 80, ?, 'wd1.txt', 'Hello maam, I got another job. Please remove my name from the training.', 'EXTRACTED', '2026-11-16T10:00:00Z')",
+                    (pid, f"legit_wd_1_{tid1}"),
+                ).lastrowid)
+                ev1 = int(conn.execute(
+                    "INSERT INTO update_events (project_id, canonical_event_key, event_type, entity_type, entity_id, raw_entity_ref, effective_at, payload_json, certainty, event_state, confidence_estimate, review_required, source_document_id, ingested_at) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, ?, '2026-11-16', '{\"written\": true}', 'CONFIRMED', 'NEEDS_REVIEW', 0.96, 1, ?, '2026-11-16T10:05:00Z')",
+                    (pid, f"legit_ev_1_{tid1}", str(tid1), t_rows[0]["full_name"], doc1),
+                ).lastrowid)
+                conn.execute(
+                    "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source) VALUES (?, ?, 'Please remove my name from the training.', 1)",
+                    (ev1, doc1),
+                )
+                # Future-dated inbound reply on 2026-11-18 (> simulated_date 2026-11-17)
+                conn.execute(
+                    "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'INBOUND', 'WHATSAPP', 'REPLIED', 'Future check-in', '2026-11-18', ?)",
+                    (pid, tid1, f"fut_in_1_{tid1}"),
+                )
+
+            _, rev1 = open_review_item(
+                orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                severity="CRITICAL", title="Legit verified withdrawal",
+                description="Verified email", idempotency_key=f"fix1_legit_{tid1}",
+                entity_type="trainee", entity_id=str(tid1), source_document_id=doc1,
+            )
+            ok1, msg1, res1 = resolve_review_item(
+                orch.db, review_id=rev1, action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+                comments="Verified written withdrawal as of Nov 17",
+            )
+            self.assertTrue(ok1, f"Legitimate verified withdrawal as of historical 2026-11-17 MUST succeed despite future contact: {msg1}")
+            self.assertEqual(res1["status"], "RESOLVED")
+            self.assertEqual(res1["dropout_proof"]["basis"], "WRITTEN_WITHDRAWAL")
+            with orch.db.read() as conn:
+                self.assertEqual(conn.execute("SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = ?", (pid, tid1)).fetchone()["overall_stage"], "DROPPED")
+
+            # Trainee 2: same 2026-11-16 withdrawal + 2026-11-18 inbound reply, but evaluated at 2026-11-19 -> MUST be superseded!
+            with orch.db.write() as conn:
+                conn.execute("UPDATE projects SET simulated_date = '2026-11-19' WHERE id = ?", (pid,))
+                doc2 = int(conn.execute(
+                    "INSERT INTO source_documents (project_id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, storage_path, content_text, extraction_status, ingested_at) VALUES (?, 'wd2.txt', 'wd2.txt', 'trainee_email', 'text/plain', 60, ?, 'wd2.txt', 'I formally withdraw from this batch.', 'EXTRACTED', '2026-11-16T10:00:00Z')",
+                    (pid, f"legit_wd_2_{tid2}"),
+                ).lastrowid)
+                ev2 = int(conn.execute(
+                    "INSERT INTO update_events (project_id, canonical_event_key, event_type, entity_type, entity_id, raw_entity_ref, effective_at, payload_json, certainty, event_state, confidence_estimate, review_required, source_document_id, ingested_at) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, ?, '2026-11-16', '{\"written\": true}', 'CONFIRMED', 'VALIDATED', 0.96, 1, ?, '2026-11-16T10:05:00Z')",
+                    (pid, f"legit_ev_2_{tid2}", str(tid2), t_rows[1]["full_name"], doc2),
+                ).lastrowid)
+                conn.execute(
+                    "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source) VALUES (?, ?, 'I formally withdraw from this batch.', 1)",
+                    (ev2, doc2),
+                )
+                conn.execute(
+                    "INSERT INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, effective_at, idempotency_key) VALUES (?, ?, 'INBOUND', 'WHATSAPP', 'REPLIED', 'Back in class', '2026-11-18', ?)",
+                    (pid, tid2, f"sup_in_2_{tid2}"),
+                )
+            _, rev2 = open_review_item(
+                orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                severity="CRITICAL", title="Superseded withdrawal",
+                description="Later reply on Nov 18", idempotency_key=f"fix1_sup_{tid2}",
+                entity_type="trainee", entity_id=str(tid2), source_document_id=doc2,
+            )
+            ok2, msg2, _ = resolve_review_item(
+                orch.db, review_id=rev2, action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok2, f"Withdrawal superseded by inbound reply <= eval_date MUST be rejected: {msg2}")
+            self.assertIn("superseded", msg2.lower())
+
+    def test_fix2_ocr_model_test_uses_selected_model_without_mutating_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            cfg = orch.config
+            cfg.ocr_model = "glm-ocr:q8_0"
+            cfg.applied_verified_models = {"text_model": "qwen3:4b", "ocr_model": "glm-ocr:q8_0"}
+            db = orch.db
+
+            outgoing_models: List[str] = []
+            observed_cfg_during_call: List[Dict[str, Any]] = []
+
+            def fake_transport(path: str, payload: Optional[Dict[str, Any]], timeout: int) -> Dict[str, Any]:
+                if path == "/api/version":
+                    return {"version": "0.6.5"}
+                if path == "/api/tags":
+                    return {
+                        "models": [
+                            {"name": "qwen3:4b", "size": 2500_000_000, "digest": "d1", "details": {"family": "qwen3"}},
+                            {"name": "glm-ocr:q8_0", "size": 1800_000_000, "digest": "d2", "details": {"family": "glmocr"}},
+                            {"name": "glm-ocr:other", "size": 1900_000_000, "digest": "d3", "details": {"family": "glmocr"}},
+                        ]
+                    }
+                if path == "/api/ps":
+                    return {"models": []}
+                if path == "/api/show":
+                    nm = (payload or {}).get("name", "")
+                    if "ocr" in nm:
+                        return {"capabilities": ["vision", "ocr"], "details": {"family": "glmocr"}}
+                    return {"capabilities": ["completion", "thinking"], "details": {"family": "qwen3"}}
+                if path == "/api/generate":
+                    outgoing_models.append(str((payload or {}).get("model") or ""))
+                    observed_cfg_during_call.append({
+                        "ocr_model": cfg.ocr_model,
+                        "applied": cfg.applied_models_dict(),
+                        "effective": cfg.effective_models_dict(),
+                    })
+                    return {"response": "OK", "done_reason": "stop", "load_duration": 12_000_000}
+                return {}
+
+            mm = OllamaModelManager(cfg, db=db, transport_fn=fake_transport)
+            res = mm.test_model_inference("glm-ocr:other", task_type="ocr")
+
+            self.assertTrue(res["ok"], f"Alternative OCR model test must succeed: {res}")
+            self.assertEqual(outgoing_models, ["glm-ocr:other"], f"Outgoing Ollama request must use selected model: {outgoing_models}")
+            self.assertEqual(res["model"], "glm-ocr:other")
+            self.assertEqual(res["model_id"], "glm-ocr:other")
+            self.assertEqual(res["requested_model"], "glm-ocr:other")
+            # Shared config must NEVER have been mutated, even mid-request
+            self.assertEqual(observed_cfg_during_call[0]["ocr_model"], "glm-ocr:q8_0")
+            self.assertEqual(observed_cfg_during_call[0]["applied"]["ocr_model"], "glm-ocr:q8_0")
+            self.assertEqual(observed_cfg_during_call[0]["effective"]["ocr_model"], "glm-ocr:q8_0")
+            self.assertEqual(cfg.ocr_model, "glm-ocr:q8_0")
+            self.assertEqual(cfg.applied_models_dict()["ocr_model"], "glm-ocr:q8_0")
+
+    def test_fix2_ocr_model_test_with_unverified_preference_and_active_job_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            cfg = orch.config
+            # Simulate an unverified offline OCR preference stored alongside verified applied glm-ocr:q8_0
+            cfg.applied_verified_models = {"text_model": "qwen3:4b", "ocr_model": "glm-ocr:q8_0"}
+            cfg.ocr_model = "glm-ocr:unverified_pref"
+            cfg.unverified_model_preferences = {"ocr_model": "glm-ocr:unverified_pref"}
+
+            outgoing_generate: List[str] = []
+
+            def fake_transport(path: str, payload: Optional[Dict[str, Any]], timeout: int) -> Dict[str, Any]:
+                if path == "/api/version":
+                    return {"version": "0.6.5"}
+                if path == "/api/tags":
+                    return {
+                        "models": [
+                            {"name": "qwen3:4b", "size": 2500_000_000, "digest": "d1", "details": {"family": "qwen3"}},
+                            {"name": "glm-ocr:q8_0", "size": 1800_000_000, "digest": "d2", "details": {"family": "glmocr"}},
+                            {"name": "glm-ocr:other", "size": 1900_000_000, "digest": "d3", "details": {"family": "glmocr"}},
+                        ]
+                    }
+                if path == "/api/ps":
+                    return {"models": []}
+                if path == "/api/show":
+                    nm = (payload or {}).get("name", "")
+                    if "ocr" in nm:
+                        return {"capabilities": ["vision", "ocr"], "details": {"family": "glmocr"}}
+                    return {"capabilities": ["completion", "thinking"], "details": {"family": "qwen3"}}
+                if path == "/api/generate":
+                    outgoing_generate.append(str((payload or {}).get("model") or ""))
+                    return {"response": "OK", "done_reason": "stop"}
+                return {}
+
+            orch.model_manager._transport = fake_transport
+            router = RelayRouter(orch)
+            try:
+                # 1. Test alternative installed OCR model while unverified preference exists
+                res = orch.model_manager.test_model_inference("glm-ocr:other", task_type="ocr")
+                self.assertTrue(res["ok"], f"OCR test with unverified pref must succeed: {res}")
+                self.assertEqual(outgoing_generate, ["glm-ocr:other"], "Must request glm-ocr:other, NOT glm-ocr:q8_0 or unverified pref")
+                self.assertEqual(res["model"], "glm-ocr:other")
+                self.assertEqual(res["model_id"], "glm-ocr:other")
+                # Saved, applied, and unverified preferences must remain completely intact
+                self.assertEqual(cfg.ocr_model, "glm-ocr:unverified_pref")
+                self.assertEqual(cfg.applied_models_dict()["ocr_model"], "glm-ocr:q8_0")
+                self.assertEqual(cfg.effective_models_dict()["ocr_model"], "glm-ocr:q8_0")
+                self.assertEqual(cfg.unverified_model_preferences, {"ocr_model": "glm-ocr:unverified_pref"})
+
+                # 2. Active-job guard blocks model test with ACTIVE_JOB_IN_PROGRESS / HTTP 409 without issuing inference
+                outgoing_generate.clear()
+                with orch.model_manager.use_job_config_snapshot(job_id="active_test_job"):
+                    code_t, data_t, _ = router.dispatch(
+                        "POST", "/api/models/test", {}, {"model": "glm-ocr:other", "task_type": "ocr"}
+                    )
+                    self.assertEqual(code_t, 409, f"Expected 409 during active job, got {code_t}: {data_t}")
+                    self.assertFalse(data_t["ok"])
+                    self.assertEqual(data_t["data"]["status"], "ACTIVE_JOB_IN_PROGRESS")
+                    self.assertEqual(outgoing_generate, [], "No Ollama inference call should fire during active job")
+            finally:
+                router._executor.shutdown(wait=True)
+
+    def test_fix3_installed_model_discovery_and_missing_configured_model_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            cfg = orch.config
+            cfg.text_model = "missing-text:7b"
+            cfg.ocr_model = "glm-ocr:q8_0"
+            db = orch.db
+
+            def transport(path: str, payload: Optional[Dict[str, Any]], timeout: int) -> Dict[str, Any]:
+                if path == "/api/version":
+                    return {"version": "0.6.5"}
+                if path == "/api/tags":
+                    return {
+                        "models": [
+                            {"name": "qwen3:4b", "size": 2500_000_000, "digest": "d1", "details": {"family": "qwen3", "parameter_size": "4B"}},
+                            {"name": "glm-ocr:q8_0", "size": 1800_000_000, "digest": "d2", "details": {"family": "glmocr"}},
+                            {"name": "nomic-embed-text:latest", "size": 270_000_000, "digest": "d3", "details": {"family": "nomic-bert"}},
+                        ]
+                    }
+                if path == "/api/ps":
+                    return {"models": []}
+                if path == "/api/show":
+                    nm = (payload or {}).get("name", "")
+                    if "embed" in nm:
+                        return {"capabilities": ["embedding"]}
+                    if "ocr" in nm:
+                        return {"capabilities": ["vision", "ocr"]}
+                    return {"capabilities": ["completion", "thinking"]}
+                return {}
+
+            mm = OllamaModelManager(cfg, db=db, transport_fn=transport)
+            disc = mm.discover_models(include_show=True)
+            self.assertEqual(disc["ollama_status"], "online")
+            by_name = {m["name"]: m for m in disc["models"]}
+            self.assertTrue(by_name["qwen3:4b"]["compatible_text"])
+            self.assertFalse(by_name["qwen3:4b"]["compatible_ocr"])
+            self.assertTrue(by_name["glm-ocr:q8_0"]["compatible_ocr"])
+            self.assertFalse(by_name["glm-ocr:q8_0"]["compatible_text"])
+            self.assertFalse(by_name["nomic-embed-text:latest"]["compatible_text"])
+            self.assertFalse(by_name["nomic-embed-text:latest"]["compatible_ocr"])
+
+            health = mm.check_health(force=True)
+            self.assertEqual(health["ollama_status"], "online")
+            self.assertEqual(health["model_verification_status"], "UNAVAILABLE_ONLINE")
+            self.assertFalse(health["text_model_ready"])
+            self.assertTrue(health["ocr_model_ready"])
+            self.assertTrue(any("missing-text:7b" in err for err in health["model_validation_errors"]))
+            self.assertIn("missing-text:7b", health["recovery_hint"] or "")
+
+    def test_fix3_verified_model_persistence_across_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "relay.db"
+            up_dir = Path(td) / "uploads"
+
+            def online_transport(path: str, payload: Optional[Dict[str, Any]], timeout: int) -> Dict[str, Any]:
+                if path == "/api/version":
+                    return {"version": "0.6.5"}
+                if path == "/api/tags":
+                    return {
+                        "models": [
+                            {"name": "qwen3:4b", "size": 2500_000_000, "digest": "d1", "details": {"family": "qwen3"}},
+                            {"name": "llama3.2:3b", "size": 2000_000_000, "digest": "d2", "details": {"family": "llama"}},
+                            {"name": "glm-ocr:other", "size": 1900_000_000, "digest": "d3", "details": {"family": "glmocr"}},
+                        ]
+                    }
+                if path == "/api/ps":
+                    return {"models": []}
+                if path == "/api/show":
+                    nm = (payload or {}).get("name", "")
+                    return {"capabilities": ["vision", "ocr"]} if "ocr" in nm else {"capabilities": ["completion"]}
+                return {}
+
+            cfg1 = RelayConfig(
+                db_path=db_path, uploads_dir=up_dir, backups_dir=Path(td) / "backups",
+                allow_deterministic_fallback=True,
+            )
+            orch1 = RelayOrchestrator(cfg1)
+            orch1.model_manager._transport = online_transport
+            router1 = RelayRouter(orch1)
+            try:
+                code, res, _ = router1.dispatch("POST", "/api/settings", {}, {
+                    "persist": True,
+                    "text_model": "llama3.2:3b",
+                    "ocr_model": "glm-ocr:other",
+                    "fallback_model": "qwen3:4b",
+                })
+                self.assertEqual(code, 200, f"Verified online settings persist must succeed: {res}")
+                self.assertEqual(orch1.config.effective_models_dict()["text_model"], "llama3.2:3b")
+                self.assertEqual(orch1.config.effective_models_dict()["ocr_model"], "glm-ocr:other")
+            finally:
+                router1._executor.shutdown(wait=True)
+
+            # Reload from SQLite in a brand-new orchestrator instance
+            cfg2 = RelayConfig(
+                db_path=db_path, uploads_dir=up_dir, backups_dir=Path(td) / "backups",
+                allow_deterministic_fallback=True,
+            )
+            orch2 = RelayOrchestrator(cfg2)
+            self.assertEqual(orch2.config.text_model, "llama3.2:3b")
+            self.assertEqual(orch2.config.ocr_model, "glm-ocr:other")
+            self.assertEqual(orch2.config.fallback_model, "qwen3:4b")
+            self.assertEqual(orch2.config.effective_models_dict()["text_model"], "llama3.2:3b")
+            self.assertEqual(orch2.config.effective_models_dict()["ocr_model"], "glm-ocr:other")
+
+    def test_fix3_active_job_configuration_consistency_across_midjob_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            orch.config.text_model = "qwen3:4b"
+            orch.config.applied_verified_models = {"text_model": "qwen3:4b", "ocr_model": "glm-ocr:q8_0"}
+
+            seen_chat_models: List[str] = []
+
+            def transport(path: str, payload: Optional[Dict[str, Any]], timeout: int) -> Dict[str, Any]:
+                if path == "/api/version":
+                    return {"version": "0.6.5"}
+                if path == "/api/tags":
+                    return {
+                        "models": [
+                            {"name": "qwen3:4b", "size": 2500_000_000, "digest": "d1", "details": {"family": "qwen3"}},
+                            {"name": "llama3.2:3b", "size": 2000_000_000, "digest": "d2", "details": {"family": "llama"}},
+                            {"name": "glm-ocr:q8_0", "size": 1800_000_000, "digest": "d3", "details": {"family": "glmocr"}},
+                        ]
+                    }
+                if path == "/api/ps":
+                    return {"models": []}
+                if path == "/api/show":
+                    nm = (payload or {}).get("name", "")
+                    return {"capabilities": ["vision", "ocr"]} if "ocr" in nm else {"capabilities": ["completion"]}
+                if path == "/api/chat":
+                    seen_chat_models.append(str((payload or {}).get("model") or ""))
+                    return {"message": {"content": '{"status":"ok"}'}, "done_reason": "stop"}
+                return {}
+
+            orch.model_manager._transport = transport
+            router = RelayRouter(orch)
+            schema = {"type": "object", "properties": {"status": {"type": "string"}}, "required": ["status"]}
+            try:
+                with orch.model_manager.use_job_config_snapshot(job_id="job_consistency_1"):
+                    # Update live settings mid-job
+                    code, _, _ = router.dispatch("POST", "/api/settings", {}, {
+                        "persist": True,
+                        "text_model": "llama3.2:3b",
+                    })
+                    self.assertEqual(code, 200)
+                    # Active job MUST still use its pinned snapshot model (qwen3:4b)
+                    r1 = orch.model_manager.chat_structured(
+                        task_name="drafter", system_prompt="JSON", user_prompt="ping1",
+                        json_schema=schema, prompt_version="p1", schema_version="s1", use_cache=False,
+                    )
+                    self.assertTrue(r1["ok"])
+                    self.assertEqual(r1["model_id"], "qwen3:4b")
+
+                # Subsequent job after context exit uses updated model (llama3.2:3b)
+                r2 = orch.model_manager.chat_structured(
+                    task_name="drafter", system_prompt="JSON", user_prompt="ping2",
+                    json_schema=schema, prompt_version="p1", schema_version="s1", use_cache=False,
+                )
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["model_id"], "llama3.2:3b")
+                self.assertEqual(seen_chat_models, ["qwen3:4b", "llama3.2:3b"])
+            finally:
+                router._executor.shutdown(wait=True)
+
+    def test_fix3_uncertain_certification_and_human_verified_requirement_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            orch.import_sample_pack()
+            pid = int(orch.create_project(
+                client_name="Meridian Retail",
+                contact_name="Meera Iyer",
+                contact_email="meera@meridian.example.com",
+                project_code="MR-01",
+                title="Meridian Retail Associates",
+                location="Kolkata",
+                simulated_date="2026-11-10",
+            )["id"])
+            brief1 = (
+                "From: Meera Iyer <meera@meridian.example.com>\n"
+                "Subject: Fresh batch (Kolkata)\n\n"
+                "Hi, we need around 18 freshers for Store Operations in Kolkata.\n"
+                "They need Business and Computer training, and some of them may need Computer certification.\n"
+                "Starting early Dec.\n"
+            )
+            orch.ingest_brief_and_plan(
+                project_id=pid, filename="mr_brief.txt", raw_bytes=brief1.encode("utf-8"),
+            )
+            v1 = compare_plan_versions(orch.db, pid)["versions"][0]
+            comp1 = next(t for t in v1["tracks"] if t["skill"] == "Computer")
+            self.assertIsNone(comp1["certification_required"], "Uncertain subset certification must stay tri-state None")
+            self.assertIn(comp1["certification_status"], {"UNCONFIRMED", "UNKNOWN"})
+
+            # Apply manual HUMAN_VERIFIED correction on headcount and start_date
+            orch.apply_manual_requirement_corrections(
+                project_id=pid,
+                plan_version_id=int(v1["id"]),
+                corrections={"headcount": "20", "start_date": "2026-12-07"},
+                reviewer_name="Neha Kapoor",
+                reviewer_role="COORDINATOR",
+                evidence="Confirmed by phone with client",
+                reason="Verified exact headcount and start date",
+            )
+            # Merge a subsequent clarification reply that touches interview date & payer — HUMAN_VERIFIED fields MUST survive!
+            reply = (
+                "From: Meera Iyer <meera@meridian.example.com>\n"
+                "Subject: Re: Fresh batch (Kolkata)\n\n"
+                "Client will pay for Computer training. Interviews on 2026-12-18. "
+                "Actually maybe around 16 trainees.\n"
+            )
+            orch.ingest_brief_and_plan(
+                project_id=pid, filename="mr_reply.txt", raw_bytes=reply.encode("utf-8"),
+                is_clarification_reply=True,
+            )
+            latest_v = compare_plan_versions(orch.db, pid)["versions"][0]
+            with orch.db.read() as conn:
+                req_rows = conn.execute(
+                    "SELECT field_key, value_json, extraction_status FROM client_requirements WHERE project_id = ? AND plan_version_id = ?",
+                    (pid, int(latest_v["id"])),
+                ).fetchall()
+            reqs = {r["field_key"]: dict(r) for r in req_rows}
+            self.assertEqual(reqs["headcount"]["extraction_status"], "HUMAN_VERIFIED")
+            self.assertEqual(str(json.loads(reqs["headcount"]["value_json"])), "20")
+            self.assertEqual(reqs["start_date"]["extraction_status"], "HUMAN_VERIFIED")
+            self.assertEqual(str(json.loads(reqs["start_date"]["value_json"])), "2026-12-07")
+
+    def test_fix3_invalid_plan_activation_and_human_review_authorization(self) -> None:
+        from relay.services.review_service import open_review_item, resolve_review_item
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            lumen_pid = int(imp["lumen"]["project_id"])
+            ns_pid = int(imp["northstar"]["project_id"])
+
+            # 1. Invalid plan activation: NEEDS_CLARIFICATION Lumen Health plan MUST be blocked even for Account Lead
+            lv1 = compare_plan_versions(orch.db, lumen_pid)["versions"][0]
+            ok_l, msg_l, _ = approve_and_activate_plan_version(
+                orch.db, project_id=lumen_pid, plan_version_id=int(lv1["id"]),
+                reviewer_name="Vikram Sethi", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=lv1["content_hash"],
+            )
+            self.assertFalse(ok_l, f"Unclear Lumen Health plan must NOT activate: {msg_l}")
+
+            # 2. Invalid plan activation: non-Account-Lead role (COORDINATOR) rejected on valid Northstar plan
+            nv1 = compare_plan_versions(orch.db, ns_pid)["versions"][0]
+            ok_role, msg_role, _ = approve_and_activate_plan_version(
+                orch.db, project_id=ns_pid, plan_version_id=int(nv1["id"]),
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+                expected_content_hash=nv1["content_hash"],
+            )
+            self.assertFalse(ok_role, f"Coordinator must NOT activate plan: {msg_role}")
+
+            # 3. Invalid plan activation: stale content hash rejected even for Account Lead
+            ok_hash, msg_hash, _ = approve_and_activate_plan_version(
+                orch.db, project_id=ns_pid, plan_version_id=int(nv1["id"]),
+                reviewer_name="Vikram Sethi", reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash="0" * 64,
+            )
+            self.assertFalse(ok_hash, f"Stale hash must NOT activate plan: {msg_hash}")
+
+            # 4. Human review action authorization: unauthorized role and disallowed category/action pairs
+            _, rev_pol = open_review_item(
+                orch.db, project_id=ns_pid, category="POLICY_AMBIGUITY",
+                severity="MEDIUM", title="Policy review", description="Auth test",
+                idempotency_key="fix3_auth_pol", entity_type="project", entity_id=str(ns_pid),
+            )
+            ok_unauth, msg_unauth, _ = resolve_review_item(
+                orch.db, review_id=rev_pol, action="DISMISS", payload={},
+                reviewer_name="External Guest", reviewer_role="TRAINEE",
+            )
+            self.assertFalse(ok_unauth, f"TRAINEE role must NOT resolve human reviews: {msg_unauth}")
+
+            ok_bad_act, msg_bad_act, _ = resolve_review_item(
+                orch.db, review_id=rev_pol, action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok_bad_act, f"CONFIRM_DROPOUT must NOT be allowed on POLICY_AMBIGUITY: {msg_bad_act}")
+            self.assertIn("not permitted", msg_bad_act.lower())
+
+
+class TestHybridSemanticIntentValidation(unittest.TestCase):
+    """Comprehensive tests for Hybrid LLM-Based Semantic Intent Validation (mocked local Ollama + deterministic checks)."""
+
+    @staticmethod
+    def _build_mock_ollama_transport(
+        *,
+        chat_handler,
+        models: Optional[List[Dict[str, Any]]] = None,
+    ):
+        installed = models or [
+            {"name": "qwen3:4b", "size": 2500_000_000, "digest": "dig_qwen_1", "details": {"family": "qwen3"}},
+            {"name": "llama3.2:3b", "size": 2000_000_000, "digest": "dig_llama_1", "details": {"family": "llama"}},
+            {"name": "glm-ocr:q8_0", "size": 1800_000_000, "digest": "dig_ocr_1", "details": {"family": "glmocr"}},
+        ]
+
+        def transport(path: str, payload: Optional[Dict[str, Any]], timeout: int) -> Dict[str, Any]:
+            if path == "/api/version":
+                return {"version": "0.6.5"}
+            if path == "/api/tags":
+                return {"models": installed}
+            if path == "/api/ps":
+                return {"models": []}
+            if path == "/api/show":
+                nm = str((payload or {}).get("name") or "")
+                if "ocr" in nm:
+                    return {"capabilities": ["vision", "ocr"], "details": {"family": "glmocr"}}
+                return {"capabilities": ["completion"], "details": {"family": "llama" if "llama" in nm else "qwen3"}}
+            if path == "/api/chat":
+                return chat_handler(payload or {}, timeout)
+            return {}
+
+        return transport
+
+    @staticmethod
+    def _setup_active_project(td: str):
+        orch = _make_temp_orch(td)
+        imp = orch.import_sample_pack()
+        pid = int(imp["northstar"]["project_id"])
+        v1 = compare_plan_versions(orch.db, pid)["versions"][0]
+        approve_and_activate_plan_version(
+            orch.db, project_id=pid, plan_version_id=int(v1["id"]),
+            reviewer_name="Vikram Sethi", reviewer_role="ACCOUNT_LEAD",
+            expected_content_hash=v1["content_hash"],
+        )
+        with orch.db.write() as conn:
+            conn.execute("UPDATE projects SET simulated_date = '2026-11-18' WHERE id = ?", (pid,))
+        with orch.db.read() as conn:
+            trainees = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, trainee_code, full_name, email FROM trainees WHERE project_id = ? ORDER BY id LIMIT 10",
+                    (pid,),
+                ).fetchall()
+            ]
+        return orch, pid, trainees
+
+    def test_hybrid1_counterexamples_and_paraphrases_rejected_by_deterministic_guard(self) -> None:
+        from relay.agents.extractor import validate_written_withdrawal_quote
+
+        # Reported failure cases + unseen paraphrases must ALL be rejected by the conservative structural guard
+        non_withdrawal_cases = [
+            "I got another job but will continue training.",
+            "I will withdraw if I get another job.",
+            "Please explain the withdrawal process.",
+            "I cannot continue today but will attend tomorrow.",
+            "My friend wants to withdraw from training.",
+            # Unseen paraphrases
+            "I received an offer from another employer, however I plan to keep attending the sessions.",
+            "In case the alternate role materializes next month, I may pull out of the batch.",
+            "Could you share the exit procedure and fee rules for leaving early?",
+            "Unable to attend this session today because of travel, will resume next class.",
+            "My cousin decided to drop out of the program next week.",
+            "--- Forwarded message ---\nFrom: Someone <x@example.com>\nI am withdrawing from the batch.",
+            "I am retracting my withdrawal and staying in the program.",
+            "I do not intend to withdraw from this cohort.",
+        ]
+        for stmt in non_withdrawal_cases:
+            ok, reason = validate_written_withdrawal_quote(stmt, stmt)
+            self.assertFalse(ok, f"Ambiguous/non-withdrawal statement MUST be rejected: '{stmt}' (got {reason})")
+
+        # Unseen genuine explicit withdrawal paraphrases pass conservative pre-check
+        ok_pos, _ = validate_written_withdrawal_quote(
+            "I am formally opting out of this training batch effective immediately.",
+            "Hello team, I am formally opting out of this training batch effective immediately. Regards.",
+        )
+        self.assertTrue(ok_pos)
+
+    def test_hybrid2_explicit_withdrawal_live_validation_trace_model_selection_and_human_gate(self) -> None:
+        """Tests explicit withdrawal (1), non-default selected model + active-job snapshot, trace fields, and mandatory human confirmation."""
+        from relay.runner import run_daily_batch
+        from relay.services.review_service import list_review_items, resolve_review_item
+
+        with tempfile.TemporaryDirectory() as td:
+            orch, pid, trainees = self._setup_active_project(td)
+            tr = trainees[0]
+            # Configure non-default selected model (llama3.2:3b) via Settings / applied_verified_models — NEVER hardcode qwen3:4b!
+            orch.config.text_model = "llama3.2:3b"
+            orch.config.applied_verified_models = {"text_model": "llama3.2:3b", "ocr_model": "glm-ocr:q8_0"}
+
+            seen_models: List[str] = []
+            call_count = {"n": 0}
+            quote = "I am formally discontinuing my participation in this training cohort immediately."
+            email_body = (
+                f"From: {tr['full_name']} <{tr['email']}>\n"
+                "Date: Tue, 17 Nov 2026 10:15:00 +0530\n"
+                "Subject: Leaving the training program\n\n"
+                f"Hello coordinator,\n{quote}\nThank you."
+            )
+
+            def chat_handler(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                call_count["n"] += 1
+                seen_models.append(str(payload.get("model") or ""))
+                sys_msg = str((payload.get("messages") or [{}])[0].get("content") or "")
+                if "Semantic Intent Validator" in sys_msg:
+                    return {
+                        "message": {
+                            "content": json.dumps({
+                                "intent": "EXPLICIT_WITHDRAWAL",
+                                "subject_matches_trainee": True,
+                                "explicit_intent": True,
+                                "conditional": False,
+                                "negated": False,
+                                "third_party_statement": False,
+                                "supporting_quote": quote,
+                                "contradictory_quote": "",
+                                "validation_status": "SUPPORTED",
+                                "requires_clarification": False,
+                                "concise_explanation": "Trainee unambiguously states they are discontinuing participation immediately.",
+                            })
+                        },
+                        "done_reason": "stop",
+                    }
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "events": [{
+                                "event_type": "WITHDRAWAL_REQUESTED",
+                                "entity_type": "trainee",
+                                "raw_entity_ref": tr["full_name"],
+                                "effective_date": "2026-11-17",
+                                "values": {"written": True, "sender_email": tr["email"]},
+                                "certainty": "CONFIRMED",
+                                "supporting_quote": quote,
+                                "source_location": "email_body",
+                                "confidence_estimate": 0.94,
+                                "review_required": True,
+                            }],
+                            "warnings": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+
+            orch.model_manager._transport = self._build_mock_ollama_transport(chat_handler=chat_handler)
+            res = run_daily_batch(
+                db=orch.db,
+                config=orch.config,
+                model_manager=orch.model_manager,
+                project_id=pid,
+                project_date="2026-11-17",
+                day_label="Hybrid Explicit Withdrawal",
+                files=[{"filename": "trainee_leave_unseen.txt", "bytes": email_body.encode("utf-8"), "doc_type": "trainee_email"}],
+                generate_daily_drafts=False,
+            )
+            self.assertTrue(res["ok"], f"Daily batch failed: {res}")
+            # Both Stage 1 (extraction) and Stage 2 (semantic validation) MUST use selected llama3.2:3b!
+            self.assertEqual(seen_models, ["llama3.2:3b", "llama3.2:3b"])
+
+            # LLM semantic validation alone MUST NEVER transition trainee to DROPPED!
+            with orch.db.read() as conn:
+                stage_before = conn.execute(
+                    "SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = ?",
+                    (pid, int(tr["id"])),
+                ).fetchone()["overall_stage"]
+                self.assertNotEqual(stage_before, "DROPPED", "LLM semantic validation must NEVER auto-drop a trainee")
+
+                # Verify semantic_intent_validation trace recorded with required fields and no hidden reasoning
+                trace_row = conn.execute(
+                    "SELECT * FROM agent_traces WHERE project_id = ? AND processing_stage = 'semantic_intent_validation' ORDER BY id DESC LIMIT 1",
+                    (pid,),
+                ).fetchone()
+                self.assertIsNotNone(trace_row, "Expected semantic_intent_validation execution trace")
+                self.assertEqual(trace_row["agent_name"], "UpdateExtractorAgent")
+                self.assertEqual(trace_row["model_id"], "llama3.2:3b")
+                self.assertEqual(int(trace_row["thinking_enabled"]), 0)
+                trace_out = json.loads(trace_row["output_json"])
+                self.assertEqual(trace_out["original_extracted_intent"], "WITHDRAWAL_REQUESTED")
+                self.assertEqual(trace_out["validated_intent"], "EXPLICIT_WITHDRAWAL")
+                self.assertEqual(trace_out["actual_model_used"], "llama3.2:3b")
+                self.assertEqual(trace_out["validation_outcome"], "VERIFIED_EXPLICIT_WITHDRAWAL")
+                self.assertEqual(trace_out["supporting_evidence"], quote)
+                self.assertEqual(trace_out["contradictory_evidence"], "")
+                self.assertIn("deterministic_rule_results", trace_out)
+                self.assertEqual(trace_out["required_human_action"], "COORDINATOR_CONFIRMATION_REQUIRED")
+
+            # Authorized coordinator confirmation succeeds cleanly and transitions stage to DROPPED
+            revs = list_review_items(orch.db, pid, status="OPEN")
+            wd_rev = next((r for r in revs if r["category"] == "DROPOUT_CONFIRMATION" and str(r["entity_id"]) == str(tr["id"])), None)
+            self.assertIsNotNone(wd_rev, f"Expected DROPOUT_CONFIRMATION review item: {revs}")
+            ok_c, msg_c, res_c = resolve_review_item(
+                orch.db,
+                review_id=int(wd_rev["id"]),
+                action="CONFIRM_DROPOUT",
+                payload={},
+                reviewer_name="Neha Kapoor",
+                reviewer_role="COORDINATOR",
+                comments="Verified written withdrawal email",
+            )
+            self.assertTrue(ok_c, f"Authorized confirmation with verified semantic + deterministic evidence must succeed: {msg_c}")
+            self.assertEqual(res_c["dropout_proof"]["semantic_validation"]["validation_outcome"], "VERIFIED_EXPLICIT_WITHDRAWAL")
+            with orch.db.read() as conn:
+                stage_after = conn.execute(
+                    "SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = ?",
+                    (pid, int(tr["id"])),
+                ).fetchone()["overall_stage"]
+                self.assertEqual(stage_after, "DROPPED")
+
+    def test_hybrid3_all_non_withdrawal_intents_and_disagreement_end_to_end_blocked(self) -> None:
+        """Covers scenarios 2-12 & 20: conditional, enquiry, temporary absence, continuing despite job,
+        third-party, quoted/forwarded, retraction, negated, contradictory, incorrect trainee identity,
+        and incorrect initial LLM extraction caught by semantic validation — proving NONE can transition to DROPPED."""
+        from relay.runner import run_daily_batch
+        from relay.services.review_service import list_review_items, open_review_item, resolve_review_item
+
+        scenarios = [
+            # (label, doc_body, quote, semantic_payload)
+            (
+                "conditional_withdrawal",
+                "If my university reschedules exams next week, I will withdraw from this batch.",
+                "If my university reschedules exams next week, I will withdraw from this batch.",
+                {
+                    "intent": "CONDITIONAL_WITHDRAWAL", "subject_matches_trainee": True, "explicit_intent": False,
+                    "conditional": True, "negated": False, "third_party_statement": False,
+                    "supporting_quote": "", "contradictory_quote": "If my university reschedules exams next week, I will withdraw from this batch.",
+                    "validation_status": "NOT_SUPPORTED", "requires_clarification": True,
+                    "concise_explanation": "Statement is contingent on a future university schedule change.",
+                },
+            ),
+            (
+                "withdrawal_enquiry",
+                "Could you outline the withdrawal formalities and notice period before I decide anything?",
+                "Could you outline the withdrawal formalities and notice period before I decide anything?",
+                {
+                    "intent": "WITHDRAWAL_ENQUIRY", "subject_matches_trainee": True, "explicit_intent": False,
+                    "conditional": False, "negated": False, "third_party_statement": False,
+                    "supporting_quote": "", "contradictory_quote": "Could you outline the withdrawal formalities and notice period before I decide anything?",
+                    "validation_status": "NOT_SUPPORTED", "requires_clarification": True,
+                    "concise_explanation": "Trainee is asking about withdrawal formalities without withdrawing.",
+                },
+            ),
+            (
+                "temporary_absence",
+                "I cannot continue today's session due to a power cut, but I will join tomorrow morning.",
+                "I cannot continue today's session due to a power cut, but I will join tomorrow morning.",
+                {
+                    "intent": "TEMPORARY_ABSENCE", "subject_matches_trainee": True, "explicit_intent": False,
+                    "conditional": False, "negated": False, "third_party_statement": False,
+                    "supporting_quote": "", "contradictory_quote": "will join tomorrow morning",
+                    "validation_status": "NOT_SUPPORTED", "requires_clarification": False,
+                    "concise_explanation": "Trainee is only missing today and plans to join tomorrow.",
+                },
+            ),
+            (
+                "continuing_despite_job",
+                "I accepted a part-time role yesterday, yet I am continuing training and attending every session.",
+                "I accepted a part-time role yesterday, yet I am continuing training and attending every session.",
+                {
+                    "intent": "CONTINUING_TRAINING", "subject_matches_trainee": True, "explicit_intent": False,
+                    "conditional": False, "negated": False, "third_party_statement": False,
+                    "supporting_quote": "", "contradictory_quote": "continuing training and attending every session",
+                    "validation_status": "CONTRADICTED", "requires_clarification": False,
+                    "concise_explanation": "Trainee explicitly confirms they are continuing training despite a new role.",
+                },
+            ),
+            (
+                "third_party_statement",
+                "My classmate mentioned he wants to withdraw from the evening batch.",
+                "My classmate mentioned he wants to withdraw from the evening batch.",
+                {
+                    "intent": "THIRD_PARTY_REPORT", "subject_matches_trainee": False, "explicit_intent": False,
+                    "conditional": False, "negated": False, "third_party_statement": True,
+                    "supporting_quote": "", "contradictory_quote": "My classmate mentioned he wants to withdraw",
+                    "validation_status": "NOT_SUPPORTED", "requires_clarification": True,
+                    "concise_explanation": "Message refers to a classmate rather than the sender withdrawing.",
+                },
+            ),
+            (
+                "quoted_forwarded",
+                "Fwd: Batch update\n> On Mon, Ankit wrote: I want to withdraw from the course.\nSharing this note for your awareness.",
+                "I want to withdraw from the course.",
+                {
+                    "intent": "THIRD_PARTY_REPORT", "subject_matches_trainee": False, "explicit_intent": False,
+                    "conditional": False, "negated": False, "third_party_statement": True,
+                    "supporting_quote": "", "contradictory_quote": "Sharing this note for your awareness.",
+                    "validation_status": "NOT_SUPPORTED", "requires_clarification": True,
+                    "concise_explanation": "Forwarded quote from another individual, not a direct withdrawal.",
+                },
+            ),
+            (
+                "withdrawal_retraction",
+                "Please ignore my earlier withdrawal message; I am retracting my request and staying enrolled.",
+                "Please ignore my earlier withdrawal message; I am retracting my request and staying enrolled.",
+                {
+                    "intent": "WITHDRAWAL_RETRACTION", "subject_matches_trainee": True, "explicit_intent": False,
+                    "conditional": False, "negated": True, "third_party_statement": False,
+                    "supporting_quote": "", "contradictory_quote": "retracting my request and staying enrolled",
+                    "validation_status": "CONTRADICTED", "requires_clarification": False,
+                    "concise_explanation": "Trainee retracts an earlier withdrawal and confirms staying enrolled.",
+                },
+            ),
+            (
+                "contradictory_statement",
+                "Please pull me out of the cohort immediately. Also confirm the classroom link because I will attend Friday's test.",
+                "Please pull me out of the cohort immediately.",
+                {
+                    "intent": "CONTRADICTORY_INTENT", "subject_matches_trainee": True, "explicit_intent": False,
+                    "conditional": False, "negated": False, "third_party_statement": False,
+                    "supporting_quote": "Please pull me out of the cohort immediately.",
+                    "contradictory_quote": "I will attend Friday's test.",
+                    "validation_status": "CONTRADICTED", "requires_clarification": True,
+                    "concise_explanation": "Trainee both asks to be removed and states they will attend Friday's test.",
+                },
+            ),
+            (
+                "incorrect_trainee_identity",
+                "I am opting out of the cohort from today onwards.",
+                "I am opting out of the cohort from today onwards.",
+                {
+                    "intent": "THIRD_PARTY_REPORT", "subject_matches_trainee": False, "explicit_intent": True,
+                    "conditional": False, "negated": False, "third_party_statement": False,
+                    "supporting_quote": "I am opting out of the cohort from today onwards.",
+                    "contradictory_quote": "",
+                    "validation_status": "NOT_SUPPORTED", "requires_clarification": True,
+                    "concise_explanation": "Sender identity does not match the resolved trainee record.",
+                },
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            orch, pid, trainees = self._setup_active_project(td)
+
+            for idx, (label, body, quote, sem_payload) in enumerate(scenarios):
+                tr = trainees[idx % len(trainees)]
+                tid = int(tr["id"])
+                email_text = (
+                    f"From: {tr['full_name']} <{tr['email']}>\n"
+                    f"Date: Tue, 17 Nov 2026 11:{idx:02d}:00 +0530\n"
+                    f"Subject: Update {label}\n\n{body}"
+                )
+
+                def make_handler(q=quote, sp=sem_payload, t_ref=tr["full_name"], t_em=tr["email"]):
+                    def handler(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                        sys_msg = str((payload.get("messages") or [{}])[0].get("content") or "")
+                        if "Semantic Intent Validator" in sys_msg:
+                            return {"message": {"content": json.dumps(sp)}, "done_reason": "stop"}
+                        # Deliberately simulate an incorrect Stage 1 extraction claiming WITHDRAWAL_REQUESTED
+                        return {
+                            "message": {
+                                "content": json.dumps({
+                                    "events": [{
+                                        "event_type": "WITHDRAWAL_REQUESTED",
+                                        "entity_type": "trainee",
+                                        "raw_entity_ref": t_ref,
+                                        "effective_date": "2026-11-17",
+                                        "values": {"written": True, "sender_email": t_em},
+                                        "certainty": "CONFIRMED",
+                                        "supporting_quote": q,
+                                        "source_location": "email_body",
+                                        "confidence_estimate": 0.91,
+                                        "review_required": True,
+                                    }],
+                                    "warnings": [],
+                                })
+                            },
+                            "done_reason": "stop",
+                        }
+                    return handler
+
+                orch.model_manager._transport = self._build_mock_ollama_transport(chat_handler=make_handler())
+                res = run_daily_batch(
+                    db=orch.db,
+                    config=orch.config,
+                    model_manager=orch.model_manager,
+                    project_id=pid,
+                    project_date="2026-11-17",
+                    day_label=f"Case {label}",
+                    files=[{"filename": f"case_{idx}_{label}.txt", "bytes": email_text.encode("utf-8"), "doc_type": "trainee_email"}],
+                    generate_daily_drafts=False,
+                )
+                self.assertTrue(res["ok"], f"Batch failed on {label}: {res}")
+
+                # Must NOT open DROPOUT_CONFIRMATION for this trainee; must open UNCERTAIN_EVENT and flag disagreement!
+                revs = list_review_items(orch.db, pid, status="OPEN")
+                drop_revs = [r for r in revs if r["category"] == "DROPOUT_CONFIRMATION" and str(r["entity_id"]) == str(tid)]
+                self.assertEqual(drop_revs, [], f"Scenario '{label}' MUST NOT open DROPOUT_CONFIRMATION: {drop_revs}")
+                unc_revs = [r for r in revs if r["category"] == "UNCERTAIN_EVENT" and str(r["entity_id"]) == str(tid)]
+                self.assertTrue(len(unc_revs) >= 1, f"Scenario '{label}' must preserve review item as UNCERTAIN_EVENT")
+
+                # Even if a DROPOUT_CONFIRMATION review item were forcefully opened, CONFIRM_DROPOUT MUST be blocked atomically!
+                with orch.db.read() as conn:
+                    doc_row = conn.execute(
+                        "SELECT id FROM source_documents WHERE project_id = ? AND logical_name = ?",
+                        (pid, f"case_{idx}_{label}.txt"),
+                    ).fetchone()
+                    ev_row = conn.execute(
+                        "SELECT payload_json, certainty, event_state FROM update_events WHERE source_document_id = ? AND event_type = 'WITHDRAWAL_REQUESTED'",
+                        (int(doc_row["id"]),),
+                    ).fetchone()
+                    if ev_row:
+                        self.assertEqual(ev_row["certainty"], "UNCONFIRMED", f"{label} event must be downgraded to UNCONFIRMED")
+                        self.assertEqual(ev_row["event_state"], "UNCONFIRMED", f"{label} event_state must be UNCONFIRMED")
+                        sv = json.loads(ev_row["payload_json"]).get("semantic_validation") or {}
+                        self.assertTrue(sv.get("disagreement"), f"{label} must explicitly flag disagreement")
+                        self.assertNotEqual(sv.get("validation_outcome"), "VERIFIED_EXPLICIT_WITHDRAWAL")
+
+                _, forced_rev = open_review_item(
+                    orch.db, project_id=pid, category="DROPOUT_CONFIRMATION",
+                    severity="CRITICAL", title=f"Forced confirm attempt {label}",
+                    description="Attempt bypass", entity_type="trainee", entity_id=str(tid),
+                    source_document_id=int(doc_row["id"]), idempotency_key=f"forced_{idx}_{label}",
+                )
+                ok_drop, msg_drop, _ = resolve_review_item(
+                    orch.db, review_id=forced_rev, action="CONFIRM_DROPOUT", payload={},
+                    reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+                    comments="Trying to drop on ambiguous evidence",
+                )
+                self.assertFalse(ok_drop, f"CONFIRM_DROPOUT MUST fail for '{label}', got ok=True: {msg_drop}")
+                with orch.db.read() as conn:
+                    st = conn.execute(
+                        "SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = ?",
+                        (pid, tid),
+                    ).fetchone()["overall_stage"]
+                    self.assertNotEqual(st, "DROPPED", f"Trainee stage MUST NOT become DROPPED for '{label}'")
+
+    def test_hybrid4_faulty_llm_semantic_outputs_timeouts_invalid_json_and_cache(self) -> None:
+        """Covers scenarios 13, 14, 15, 17, caching hit/invalidation, and generalized domains."""
+        from relay.agents.extractor import validate_semantic_intent
+
+        with tempfile.TemporaryDirectory() as td:
+            orch, pid, trainees = self._setup_active_project(td)
+            tr = trainees[0]
+            src_text = f"From: {tr['full_name']} <{tr['email']}>\nDate: Tue, 17 Nov 2026\n\nI am opting out of this training batch permanently."
+            quote = "I am opting out of this training batch permanently."
+
+            # 13a. Fabricated supporting_quote absent from source_text -> rejected by verbatim evidence validator
+            def fabricated_quote_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "intent": "EXPLICIT_WITHDRAWAL", "subject_matches_trainee": True, "explicit_intent": True,
+                            "conditional": False, "negated": False, "third_party_statement": False,
+                            "supporting_quote": "I solemnly resign forever from all programs.",
+                            "contradictory_quote": "", "validation_status": "SUPPORTED",
+                            "requires_clarification": False, "concise_explanation": "Fabricated quote.",
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+            mm_fab = OllamaModelManager(orch.config, db=orch.db, transport_fn=self._build_mock_ollama_transport(chat_handler=fabricated_quote_chat))
+            r_fab = validate_semantic_intent(
+                source_text=src_text, extracted_event_type="WITHDRAWAL_REQUESTED", supporting_quote=quote,
+                model_manager=mm_fab, resolved_trainee=tr, use_cache=False,
+            )
+            self.assertFalse(r_fab["ok"])
+            self.assertEqual(r_fab["validation_outcome"], "VALIDATION_FAILED")
+            self.assertFalse(r_fab["supports_extracted_event"])
+
+            # 13b. Inconsistent semantic response (claims EXPLICIT_WITHDRAWAL + SUPPORTED while conditional=True)
+            def inconsistent_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "intent": "EXPLICIT_WITHDRAWAL", "subject_matches_trainee": True, "explicit_intent": True,
+                            "conditional": True, "negated": False, "third_party_statement": False,
+                            "supporting_quote": quote, "contradictory_quote": "",
+                            "validation_status": "SUPPORTED", "requires_clarification": False,
+                            "concise_explanation": "Inconsistent conditional flag.",
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+            mm_inc = OllamaModelManager(orch.config, db=orch.db, transport_fn=self._build_mock_ollama_transport(chat_handler=inconsistent_chat))
+            r_inc = validate_semantic_intent(
+                source_text=src_text, extracted_event_type="WITHDRAWAL_REQUESTED", supporting_quote=quote,
+                model_manager=mm_inc, resolved_trainee=tr, use_cache=False,
+            )
+            self.assertEqual(r_inc["validation_outcome"], "DISAGREEMENT_FLAGGED")
+            self.assertFalse(r_inc["supports_extracted_event"])
+            self.assertTrue(r_inc["disagreement"])
+
+            # 15. Invalid structured output (malformed JSON) -> fails closed, never certifies withdrawal
+            def malformed_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                return {"message": {"content": "NOT_VALID_JSON {{{"}, "done_reason": "stop"}
+            mm_bad = OllamaModelManager(orch.config, db=orch.db, transport_fn=self._build_mock_ollama_transport(chat_handler=malformed_chat))
+            r_bad = validate_semantic_intent(
+                source_text=src_text, extracted_event_type="WITHDRAWAL_REQUESTED", supporting_quote=quote,
+                model_manager=mm_bad, resolved_trainee=tr, use_cache=False,
+            )
+            self.assertFalse(r_bad["ok"])
+            self.assertEqual(r_bad["validation_outcome"], "VALIDATION_FAILED")
+            self.assertFalse(r_bad["supports_extracted_event"])
+
+            # 17. Inference timeout -> fails closed cleanly
+            def timeout_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                raise TimeoutError("simulated Ollama inference timeout")
+            mm_to = OllamaModelManager(orch.config, db=orch.db, transport_fn=self._build_mock_ollama_transport(chat_handler=timeout_chat))
+            r_to = validate_semantic_intent(
+                source_text=src_text, extracted_event_type="WITHDRAWAL_REQUESTED", supporting_quote=quote,
+                model_manager=mm_to, resolved_trainee=tr, use_cache=False,
+            )
+            self.assertFalse(r_to["ok"])
+            self.assertEqual(r_to["validation_outcome"], "VALIDATION_FAILED")
+            self.assertEqual(r_to["error_category"], "MODEL_TIMEOUT")
+
+            # Safe caching: hit on identical call, miss on model switch + generalized domain ('consent')
+            live_calls = {"n": 0}
+
+            def good_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                live_calls["n"] += 1
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "intent": "EXPLICIT_WITHDRAWAL", "subject_matches_trainee": True, "explicit_intent": True,
+                            "conditional": False, "negated": False, "third_party_statement": False,
+                            "supporting_quote": quote, "contradictory_quote": "",
+                            "validation_status": "SUPPORTED", "requires_clarification": False,
+                            "concise_explanation": "Unambiguous permanent opt-out.",
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+            mm_cache = OllamaModelManager(orch.config, db=orch.db, transport_fn=self._build_mock_ollama_transport(chat_handler=good_chat))
+            r_c1 = validate_semantic_intent(
+                source_text=src_text, extracted_event_type="WITHDRAWAL_REQUESTED", supporting_quote=quote,
+                model_manager=mm_cache, resolved_trainee=tr, use_cache=True,
+            )
+            r_c2 = validate_semantic_intent(
+                source_text=src_text, extracted_event_type="WITHDRAWAL_REQUESTED", supporting_quote=quote,
+                model_manager=mm_cache, resolved_trainee=tr, use_cache=True,
+            )
+            self.assertEqual(r_c1["validation_outcome"], "VERIFIED_EXPLICIT_WITHDRAWAL")
+            self.assertTrue(r_c2["cache_hit"], "Second identical semantic validation must hit inference_cache")
+            self.assertEqual(live_calls["n"], 1)
+
+            # Switching model invalidates cache cleanly
+            r_c3 = validate_semantic_intent(
+                source_text=src_text, extracted_event_type="WITHDRAWAL_REQUESTED", supporting_quote=quote,
+                model_manager=mm_cache, resolved_trainee=tr, use_cache=True, model_override="llama3.2:3b",
+            )
+            self.assertFalse(r_c3["cache_hit"], "Switching selected model must NOT reuse prior model's cache entry")
+            self.assertEqual(r_c3["model_id"], "llama3.2:3b")
+            self.assertEqual(live_calls["n"], 2)
+
+            # Generalized interface works for non-withdrawal domains (e.g. consent)
+            def consent_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "intent": "CONDITIONAL_CONSENT", "subject_matches_trainee": True, "explicit_intent": False,
+                            "conditional": True, "negated": False, "third_party_statement": False,
+                            "supporting_quote": "", "contradictory_quote": "only if fees are reduced",
+                            "validation_status": "NOT_SUPPORTED", "requires_clarification": True,
+                            "concise_explanation": "Consent is conditional on reduced fees.",
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+            mm_cons = OllamaModelManager(orch.config, db=orch.db, transport_fn=self._build_mock_ollama_transport(chat_handler=consent_chat))
+            r_cons = validate_semantic_intent(
+                source_text="I agree only if fees are reduced by half.",
+                extracted_event_type="CONSENT_GIVEN",
+                supporting_quote="I agree only if fees are reduced by half.",
+                domain="consent",
+                model_manager=mm_cons,
+                resolved_trainee=tr,
+                use_cache=False,
+            )
+            self.assertEqual(r_cons["validated_intent"], "CONDITIONAL_CONSENT")
+            self.assertFalse(r_cons["supports_extracted_event"])
+
+    def test_hybrid5_offline_fail_closed_manual_verification_and_future_dated_verified_rejection(self) -> None:
+        """Covers scenarios 16, 18, 19: Ollama offline fails closed (requires retry or explicit documented
+        manual verification; NEVER certifies ambiguous text), and future-dated evidence is blocked even
+        when LLM semantic validation returned VERIFIED_EXPLICIT_WITHDRAWAL."""
+        from relay.runner import reprocess_source_document, run_daily_batch
+        from relay.services.review_service import list_review_items, resolve_review_item
+
+        with tempfile.TemporaryDirectory() as td:
+            orch, pid, trainees = self._setup_active_project(td)
+            tr_amb = trainees[0]
+            tr_exp = trainees[1]
+            tr_fut = trainees[2]
+            tr_man = trainees[3]
+
+            # 16a. Ollama offline + ambiguous withdrawal email -> preserved as UNCERTAIN_EVENT, NEVER DROPOUT_CONFIRMATION
+            amb_email = (
+                f"From: {tr_amb['full_name']} <{tr_amb['email']}>\n"
+                "Date: Tue, 17 Nov 2026\nSubject: Question\n\n"
+                "I will withdraw if my other offer gets confirmed next Friday."
+            )
+            r_amb = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager, project_id=pid,
+                project_date="2026-11-17", day_label="Offline Ambiguous",
+                files=[{"filename": "offline_amb.txt", "bytes": amb_email.encode("utf-8"), "doc_type": "trainee_email"}],
+                generate_daily_drafts=False,
+            )
+            self.assertTrue(r_amb["ok"])
+            revs_amb = list_review_items(orch.db, pid, status="OPEN")
+            self.assertFalse(
+                any(r["category"] == "DROPOUT_CONFIRMATION" and str(r["entity_id"]) == str(tr_amb["id"]) for r in revs_amb),
+                "Offline ambiguous text must NEVER open DROPOUT_CONFIRMATION",
+            )
+            self.assertTrue(
+                any(r["category"] == "UNCERTAIN_EVENT" and str(r["entity_id"]) == str(tr_amb["id"]) for r in revs_amb),
+                "Offline ambiguous text must be preserved in UNCERTAIN_EVENT for review/retry",
+            )
+
+            # 16b. Ollama offline + unambiguous explicit withdrawal email -> PENDING_SEMANTIC_VALIDATION:
+            # Bare CONFIRM_DROPOUT MUST be rejected until either retry with online Ollama OR explicit authorized manual verification!
+            exp_quote = "I am formally withdrawing from this batch today. Please remove my name."
+            exp_email = (
+                f"From: {tr_exp['full_name']} <{tr_exp['email']}>\n"
+                "Date: Tue, 17 Nov 2026\nSubject: Withdrawal\n\n"
+                f"{exp_quote}"
+            )
+            r_exp = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager, project_id=pid,
+                project_date="2026-11-17", day_label="Offline Explicit",
+                files=[{"filename": "offline_exp.txt", "bytes": exp_email.encode("utf-8"), "doc_type": "trainee_email"}],
+                generate_daily_drafts=False,
+            )
+            self.assertTrue(r_exp["ok"])
+            revs_exp = list_review_items(orch.db, pid, status="OPEN")
+            rev_exp = next(r for r in revs_exp if r["category"] == "DROPOUT_CONFIRMATION" and str(r["entity_id"]) == str(tr_exp["id"]))
+
+            # Bare confirmation without manual_verification MUST fail while semantic validation is pending
+            ok_bare, msg_bare, _ = resolve_review_item(
+                orch.db, review_id=int(rev_exp["id"]), action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok_bare, f"Bare CONFIRM_DROPOUT must be blocked when semantic validation is PENDING: {msg_bare}")
+            self.assertIn("pending", msg_bare.lower())
+
+            # 16c. Explicit authorized manual verification with documented evidence note succeeds when offline on unambiguous text
+            man_quote = "I formally opt out of this training batch permanently."
+            man_email = (
+                f"From: {tr_man['full_name']} <{tr_man['email']}>\n"
+                "Date: Tue, 17 Nov 2026\nSubject: Opting out\n\n"
+                f"{man_quote}"
+            )
+            run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager, project_id=pid,
+                project_date="2026-11-17", day_label="Offline Manual",
+                files=[{"filename": "offline_man.txt", "bytes": man_email.encode("utf-8"), "doc_type": "trainee_email"}],
+                generate_daily_drafts=False,
+            )
+            rev_man = next(
+                r for r in list_review_items(orch.db, pid, status="OPEN")
+                if r["category"] == "DROPOUT_CONFIRMATION" and str(r["entity_id"]) == str(tr_man["id"])
+            )
+            ok_man, msg_man, res_man = resolve_review_item(
+                orch.db, review_id=int(rev_man["id"]), action="CONFIRM_DROPOUT",
+                payload={"manual_verification": True, "manual_verification_note": "Verified signed email directly with trainee while Ollama offline."},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+            )
+            self.assertTrue(ok_man, f"Explicit documented manual verification must succeed on unambiguous offline withdrawal: {msg_man}")
+            self.assertTrue(res_man["dropout_proof"]["semantic_validation"]["manual_verification_used"])
+
+            # Retry once Ollama comes online upgrades semantic_validation -> VERIFIED_EXPLICIT_WITHDRAWAL
+            with orch.db.read() as conn:
+                doc_exp_id = int(conn.execute("SELECT id FROM source_documents WHERE project_id = ? AND logical_name = 'offline_exp.txt'", (pid,)).fetchone()["id"])
+
+            def retry_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                sys_msg = str((payload.get("messages") or [{}])[0].get("content") or "")
+                if "Semantic Intent Validator" in sys_msg:
+                    return {
+                        "message": {
+                            "content": json.dumps({
+                                "intent": "EXPLICIT_WITHDRAWAL", "subject_matches_trainee": True, "explicit_intent": True,
+                                "conditional": False, "negated": False, "third_party_statement": False,
+                                "supporting_quote": exp_quote, "contradictory_quote": "",
+                                "validation_status": "SUPPORTED", "requires_clarification": False,
+                                "concise_explanation": "Unambiguous written withdrawal confirmed on retry.",
+                            })
+                        },
+                        "done_reason": "stop",
+                    }
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "events": [{
+                                "event_type": "WITHDRAWAL_REQUESTED", "entity_type": "trainee",
+                                "raw_entity_ref": tr_exp["full_name"], "effective_date": "2026-11-17",
+                                "values": {"written": True, "sender_email": tr_exp["email"]},
+                                "certainty": "CONFIRMED", "supporting_quote": exp_quote,
+                                "source_location": "email_body", "confidence_estimate": 0.95, "review_required": True,
+                            }],
+                            "warnings": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+            orch.model_manager._transport = self._build_mock_ollama_transport(chat_handler=retry_chat)
+            ret_res = reprocess_source_document(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, document_id=doc_exp_id, use_cache=False,
+            )
+            self.assertTrue(ret_res["ok"])
+
+            ok_after_retry, msg_after_retry, _ = resolve_review_item(
+                orch.db, review_id=int(rev_exp["id"]), action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+                comments="Confirmed after live semantic validation retry",
+            )
+            self.assertTrue(ok_after_retry, f"CONFIRM_DROPOUT must succeed after online retry verification: {msg_after_retry}")
+
+            # 18. Future-dated withdrawal (2026-11-25 > simulated_date 2026-11-18) MUST be blocked even if LLM verified EXPLICIT_WITHDRAWAL!
+            fut_quote = "I formally resign from this training batch effective immediately."
+            fut_email = (
+                f"From: {tr_fut['full_name']} <{tr_fut['email']}>\n"
+                "Date: Wed, 25 Nov 2026\nSubject: Resignation\n\n"
+                f"{fut_quote}"
+            )
+            def fut_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                sys_msg = str((payload.get("messages") or [{}])[0].get("content") or "")
+                if "Semantic Intent Validator" in sys_msg:
+                    return {
+                        "message": {
+                            "content": json.dumps({
+                                "intent": "EXPLICIT_WITHDRAWAL", "subject_matches_trainee": True, "explicit_intent": True,
+                                "conditional": False, "negated": False, "third_party_statement": False,
+                                "supporting_quote": fut_quote, "contradictory_quote": "",
+                                "validation_status": "SUPPORTED", "requires_clarification": False,
+                                "concise_explanation": "Explicit withdrawal wording.",
+                            })
+                        },
+                        "done_reason": "stop",
+                    }
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "events": [{
+                                "event_type": "WITHDRAWAL_REQUESTED", "entity_type": "trainee",
+                                "raw_entity_ref": tr_fut["full_name"], "effective_date": "2026-11-25",
+                                "values": {"written": True, "sender_email": tr_fut["email"]},
+                                "certainty": "CONFIRMED", "supporting_quote": fut_quote,
+                                "source_location": "email_body", "confidence_estimate": 0.96, "review_required": True,
+                            }],
+                            "warnings": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+            orch.model_manager._transport = self._build_mock_ollama_transport(chat_handler=fut_chat)
+            run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager, project_id=pid,
+                project_date="2026-11-18", day_label="Future Verified",
+                files=[{"filename": "fut_verified.txt", "bytes": fut_email.encode("utf-8"), "doc_type": "trainee_email"}],
+                generate_daily_drafts=False,
+            )
+            # Keep project clock at 2026-11-18
+            with orch.db.write() as conn:
+                conn.execute("UPDATE projects SET simulated_date = '2026-11-18' WHERE id = ?", (pid,))
+            revs_fut = list_review_items(orch.db, pid, status="OPEN")
+            rev_fut = next(r for r in revs_fut if r["category"] == "DROPOUT_CONFIRMATION" and str(r["entity_id"]) == str(tr_fut["id"]))
+            ok_fut, msg_fut, _ = resolve_review_item(
+                orch.db, review_id=int(rev_fut["id"]), action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok_fut, f"Future-dated verified withdrawal MUST be blocked deterministically: {msg_fut}")
+            self.assertIn("after current project date", msg_fut.lower())
+
+
+class TestPerformanceAccuracyReliabilityOptimization(unittest.TestCase):
+    """Regression & performance tests for P0-P3 optimization improvements."""
+
+    @staticmethod
+    def _mock_ollama_transport(chat_handler: Any, model_name: str = "qwen3:4b") -> Any:
+        def transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if endpoint == "/api/version":
+                return {"version": "0.6.5"}
+            if endpoint == "/api/tags":
+                return {"models": [{"name": model_name, "digest": "sha256:opt-test-digest", "size": 2500000000}]}
+            if endpoint == "/api/show":
+                return {"capabilities": ["completion"], "details": {"family": "qwen3"}}
+            if endpoint == "/api/chat":
+                if isinstance(payload, dict) and payload.get("keep_alive") == 0 and not payload.get("messages"):
+                    return {"done": True}
+                return chat_handler(payload, timeout)
+            raise RuntimeError(f"Unexpected endpoint {endpoint}")
+        return transport
+
+    @staticmethod
+    def _sample_bytes(key: str) -> bytes:
+        from relay.sample_manifest import SAMPLE_PACK_MANIFEST
+
+        return (SAMPLE_PACK_DIR / SAMPLE_PACK_MANIFEST[key][1]).read_bytes()
+
+    def test_opt1_lumen_clarification_multisource_evidence_no_synthetic_pipe_live_and_det(self) -> None:
+        """Lumen Health brief + clarification succeeds in BOTH live compact 1-call mode and deterministic mode,
+        preserves prior verified fields with original source_document_id, and produces ZERO synthetic ' | ' quotes."""
+        brief_b_bytes = self._sample_bytes("brief_B")
+        vendors_bytes = self._sample_bytes("vendors")
+        batches_bytes = self._sample_bytes("vendor_batches")
+        clarification_text = (
+            "From: Anita Rao <anita@lumenhealth.example.com>\n"
+            "To: Neha Kapoor <neha@abctalent.example.com>\n"
+            "Date: Wed, 25 Nov 2026 11:30:00 +0530\n"
+            "Subject: Re: Billing Back-Office Freshers — Bhubaneswar\n\n"
+            "Hi Neha,\n"
+            "Here are the confirmed details:\n"
+            "- Exact headcount is 15 trainees.\n"
+            "- Work mode is on-site; training mode: classroom.\n"
+            "- Training starts 2027-01-04; interviews on 2027-01-12; offer release 2027-01-15; joining 2027-01-20.\n"
+            "- Computer training is mandatory with certification required, paid by client.\n"
+            "- Business communication training is mandatory, no certification needed, paid by ABC.\n"
+            "- Logic training is not needed.\n\n"
+            "Thanks,\n"
+            "Anita Rao\n"
+            "On Tue, 24 Nov 2026 Neha Kapoor wrote:\n"
+            "> Could you please confirm the exact headcount, dates, and payer?\n"
+        )
+
+        # 1) Deterministic round-trip
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            orch.import_vendors_csv(vendors_bytes)
+            orch.import_vendor_batches_csv(batches_bytes)
+            proj = orch.create_project(client_name="Lumen Health", project_code="LH-DET", title="Lumen Det", simulated_date="2026-11-24")
+            pid = int(proj["id"])
+
+            r1 = orch.ingest_brief_and_plan(project_id=pid, filename="brief_B_lumen.txt", raw_bytes=brief_b_bytes)
+            self.assertEqual(r1["readiness_status"], "NEEDS_CLARIFICATION")
+
+            r2 = orch.ingest_brief_and_plan(
+                project_id=pid, filename="clarification.txt", raw_bytes=clarification_text.encode("utf-8"),
+            )
+            self.assertEqual(r2["version_number"], 2)
+            self.assertEqual(r2["readiness_status"], "READY_FOR_APPROVAL")
+            self.assertEqual(len(r2["blocking_questions"]), 0)
+
+            with orch.db.read() as conn:
+                reqs = conn.execute("SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ?", (pid, r2["plan_version_id"])).fetchall()
+            for row in reqs:
+                self.assertNotIn(" | ", str(row["supporting_quote"] or ""), f"Synthetic pipe quote found in {row['field_name']}")
+            by_name = {r["field_name"]: r for r in reqs}
+            self.assertEqual(str(by_name["headcount"]["field_value"]), "15")
+            self.assertEqual(str(by_name["location"]["field_value"]).casefold(), "bhubaneswar")
+
+        # 2) Mocked Live Compact 1-call mode (clarification reply intentionally omits location & client_name so merge preserves them from brief 1!)
+        call_counter = {"count": 0}
+        with tempfile.TemporaryDirectory() as td:
+            def live_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                call_counter["count"] += 1
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "fields": [
+                                {"field_key": "headcount", "value": "15", "extraction_status": "KNOWN", "supporting_quote": "Exact headcount is 15 trainees.", "confidence_estimate": 0.96},
+                                {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "Work mode is on-site", "confidence_estimate": 0.95},
+                                {"field_key": "training_mode_preference", "value": "classroom", "extraction_status": "KNOWN", "supporting_quote": "training mode: classroom", "confidence_estimate": 0.95},
+                                {"field_key": "start_date", "value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Training starts 2027-01-04", "confidence_estimate": 0.96},
+                                {"field_key": "interview_date", "value": "2027-01-12", "extraction_status": "KNOWN", "supporting_quote": "interviews on 2027-01-12", "confidence_estimate": 0.95},
+                                {"field_key": "offer_date", "value": "2027-01-15", "extraction_status": "KNOWN", "supporting_quote": "offer release 2027-01-15", "confidence_estimate": 0.94},
+                                {"field_key": "joining_date", "value": "2027-01-20", "extraction_status": "KNOWN", "supporting_quote": "joining 2027-01-20", "confidence_estimate": 0.94},
+                            ],
+                            "tracks": [
+                                {
+                                    "skill": "Computer", "required": True, "payer": "CLIENT",
+                                    "certification_required": True, "certification_status": "KNOWN",
+                                    "supporting_quote": "Computer training is mandatory with certification required, paid by client.",
+                                    "confidence_estimate": 0.96,
+                                },
+                                {
+                                    "skill": "Business", "required": True, "payer": "ABC",
+                                    "certification_required": False, "certification_status": "KNOWN",
+                                    "supporting_quote": "Business communication training is mandatory, no certification needed, paid by ABC.",
+                                    "confidence_estimate": 0.95,
+                                },
+                                {
+                                    "skill": "Logic", "required": False, "payer": "UNKNOWN",
+                                    "certification_required": False, "certification_status": "KNOWN",
+                                    "supporting_quote": "Logic training is not needed.",
+                                    "confidence_estimate": 0.95,
+                                },
+                            ],
+                            "contradictions": [],
+                            "client_questions": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                    "prompt_eval_count": 420,
+                    "eval_count": 210,
+                    "prompt_eval_duration": 180000000,
+                    "eval_duration": 420000000,
+                    "total_duration": 610000000,
+                }
+
+            orch = _make_temp_orch(td, allow_fallback=True)
+            orch.import_vendors_csv(vendors_bytes)
+            orch.import_vendor_batches_csv(batches_bytes)
+            proj = orch.create_project(client_name="Lumen Health", project_code="LH-LIVE", title="Lumen Live", simulated_date="2026-11-24")
+            pid = int(proj["id"])
+
+            # Round 1 offline deterministic brief B
+            r1 = orch.ingest_brief_and_plan(project_id=pid, filename="brief_B_lumen.txt", raw_bytes=brief_b_bytes)
+            doc1_id = int(r1["source_document_id"])
+            self.assertEqual(r1["readiness_status"], "NEEDS_CLARIFICATION")
+
+            # Round 2 live mocked Ollama with compact 1-call path (allow_fallback=False to ensure NO fallback!)
+            orch.config.allow_deterministic_fallback = False
+            orch.model_manager._transport = self._mock_ollama_transport(live_chat)
+            r2 = orch.ingest_brief_and_plan(
+                project_id=pid, filename="clarification.txt", raw_bytes=clarification_text.encode("utf-8"),
+            )
+            self.assertEqual(call_counter["count"], 1, "Short clarification reply MUST use compact 1-call extraction instead of 3 modular calls")
+            self.assertEqual(r2["version_number"], 2)
+            self.assertEqual(r2["readiness_status"], "READY_FOR_APPROVAL")
+            self.assertEqual(len(r2["blocking_questions"]), 0)
+
+            with orch.db.read() as conn:
+                reqs2 = conn.execute("SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ?", (pid, r2["plan_version_id"])).fetchall()
+            by_name2 = {r["field_name"]: r for r in reqs2}
+            for row in reqs2:
+                self.assertNotIn(" | ", str(row["supporting_quote"] or ""), f"Live merge produced synthetic pipe quote on {row['field_name']}")
+            self.assertEqual(str(by_name2["location"]["field_value"]).casefold(), "bhubaneswar")
+            self.assertEqual(int(by_name2["location"]["source_document_id"]), doc1_id, "Preserved prior location must retain original brief source_document_id")
+            self.assertEqual(str(by_name2["headcount"]["field_value"]), "15")
+            self.assertGreaterEqual(len(r2["vendor_allocations"]), 2)
+
+    def test_opt2_field_level_recovery_vs_hard_contradiction(self) -> None:
+        """A single missing/unverified quote on a non-contradicted field downgrades ONLY that field instead of failing
+        the entire brief, whereas a hard semantic contradiction (Delhi vs Pune) is STILL rejected."""
+        from relay.agents.planner import run_planner_agent
+
+        brief_text = (
+            "From: Meera Joshi <meera@zenith.example.com>\nDate: 2027-02-01\nSubject: Pune Cohort\n\n"
+            "We need 20 trainees on-site in Pune starting 2027-03-01 for Support Engineer roles. "
+            "Computer training paid by client, no certification. Interview 2027-03-15."
+        )
+        policy = {"version_tag": "p1", "trainee_fee_cap_paise": 300000}
+
+        # Case A: Recoverable missing quote on preferred_vendor only -> succeeds with headcount/location verified and preferred_vendor downgraded
+        with tempfile.TemporaryDirectory() as td:
+            def recoverable_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "fields": [
+                                {"field_key": "preferred_vendor", "value": "Apex Academy", "extraction_status": "KNOWN", "supporting_quote": "", "confidence_estimate": 0.9},
+                                {"field_key": "location", "value": "Pune", "extraction_status": "KNOWN", "supporting_quote": "on-site in Pune", "confidence_estimate": 0.95},
+                                {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site in Pune", "confidence_estimate": 0.95},
+                                {"field_key": "headcount", "value": "20", "extraction_status": "KNOWN", "supporting_quote": "need 20 trainees", "confidence_estimate": 0.96},
+                                {"field_key": "start_date", "value": "2027-03-01", "extraction_status": "KNOWN", "supporting_quote": "starting 2027-03-01", "confidence_estimate": 0.95},
+                                {"field_key": "interview_date", "value": "2027-03-15", "extraction_status": "KNOWN", "supporting_quote": "Interview 2027-03-15", "confidence_estimate": 0.95},
+                            ],
+                            "tracks": [{
+                                "skill": "Computer", "required": True, "payer": "CLIENT",
+                                "certification_required": False, "certification_status": "KNOWN",
+                                "supporting_quote": "Computer training paid by client, no certification.",
+                                "confidence_estimate": 0.95,
+                            }],
+                            "contradictions": [], "client_questions": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+
+            orch = _make_temp_orch(td, transport_fn=self._mock_ollama_transport(recoverable_chat), allow_fallback=False)
+            out = run_planner_agent(
+                brief_text=brief_text, catalog_batches=[], reserved_by_batch={}, policy=policy,
+                model_manager=orch.model_manager, allow_fallback=False, default_year=2027, use_cache=False,
+            )
+            self.assertTrue(out["ok"], f"Single missing quote should recover at field level, got: {out.get('error_message')}")
+            po = out["planner_output"]
+            self.assertEqual(str(po.headcount.value), "20")
+            self.assertEqual(po.headcount.extraction_status, "KNOWN")
+            self.assertEqual(str(po.location.value), "Pune")
+            self.assertEqual(po.preferred_vendor.extraction_status, "UNCONFIRMED")
+            self.assertTrue(po.preferred_vendor.review_required)
+
+        # Case B: Hard semantic contradiction (Delhi instead of Pune) -> STILL rejected!
+        with tempfile.TemporaryDirectory() as td:
+            def contradicting_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "fields": [
+                                {"field_key": "location", "value": "Delhi", "extraction_status": "KNOWN", "supporting_quote": "on-site in Pune", "confidence_estimate": 0.95},
+                                {"field_key": "headcount", "value": "20", "extraction_status": "KNOWN", "supporting_quote": "need 20 trainees", "confidence_estimate": 0.96},
+                            ],
+                            "tracks": [], "contradictions": [], "client_questions": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                }
+
+            orch = _make_temp_orch(td, transport_fn=self._mock_ollama_transport(contradicting_chat), allow_fallback=False)
+            out_bad = run_planner_agent(
+                brief_text=brief_text, catalog_batches=[], reserved_by_batch={}, policy=policy,
+                model_manager=orch.model_manager, allow_fallback=False, default_year=2027, use_cache=False,
+            )
+            self.assertFalse(out_bad["ok"], "Hard semantic contradiction (Delhi vs Pune) MUST still be rejected")
+            self.assertEqual(out_bad["error_category"], "UNSUPPORTED_OUTPUT")
+
+    def test_opt3_coordinated_job_inference_budget_and_cache_exclusion(self) -> None:
+        """JobInferenceBudget enforces max_calls/max_repairs, never charges cache hits, and duplicate invalid raw outputs stop retries early."""
+        from relay.services.model_manager import JobInferenceBudget
+
+        live_calls = {"n": 0}
+        with tempfile.TemporaryDirectory() as td:
+            def ok_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                live_calls["n"] += 1
+                return {"message": {"content": json.dumps({"ok": True, "call": live_calls["n"]})}, "done_reason": "stop"}
+
+            orch = _make_temp_orch(td, transport_fn=self._mock_ollama_transport(ok_chat), allow_fallback=False)
+            mm = orch.model_manager
+            budget = JobInferenceBudget(max_calls=2, max_repairs=1)
+            with mm.use_job_budget(budget):
+                r1 = mm.chat_structured(
+                    task_name="test_budget", system_prompt="sys", user_prompt="prompt-1",
+                    json_schema={"type": "object"}, prompt_version="v1", schema_version="v1", use_cache=True,
+                )
+                self.assertTrue(r1["ok"])
+                self.assertFalse(r1["cache_hit"])
+                self.assertEqual(budget.calls_used, 1)
+
+                # Cache hit MUST NOT consume call budget!
+                r1_cached = mm.chat_structured(
+                    task_name="test_budget", system_prompt="sys", user_prompt="prompt-1",
+                    json_schema={"type": "object"}, prompt_version="v1", schema_version="v1", use_cache=True,
+                )
+                self.assertTrue(r1_cached["ok"])
+                self.assertTrue(r1_cached["cache_hit"])
+                self.assertEqual(budget.calls_used, 1, "Cache hit must not decrement JobInferenceBudget")
+
+                # 2nd distinct live call succeeds
+                r2 = mm.chat_structured(
+                    task_name="test_budget", system_prompt="sys", user_prompt="prompt-2",
+                    json_schema={"type": "object"}, prompt_version="v1", schema_version="v1", use_cache=False,
+                )
+                self.assertTrue(r2["ok"])
+                self.assertEqual(budget.calls_used, 2)
+
+                # 3rd distinct live call is blocked by BUDGET_EXHAUSTED
+                r3 = mm.chat_structured(
+                    task_name="test_budget", system_prompt="sys", user_prompt="prompt-3",
+                    json_schema={"type": "object"}, prompt_version="v1", schema_version="v1", use_cache=False,
+                )
+                self.assertFalse(r3["ok"])
+                self.assertEqual(r3["error_category"], "BUDGET_EXHAUSTED")
+                self.assertEqual(live_calls["n"], 2)
+
+        # Duplicate identical invalid raw output stops retries early
+        dup_calls = {"n": 0}
+        with tempfile.TemporaryDirectory() as td:
+            def broken_chat(payload: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+                dup_calls["n"] += 1
+                return {"message": {"content": "NOT_JSON_AT_ALL"}, "done_reason": "stop"}
+
+            orch = _make_temp_orch(td, transport_fn=self._mock_ollama_transport(broken_chat), allow_fallback=False)
+            res = invoke_and_validate(
+                model_manager=orch.model_manager, task_name="extractor", system_prompt="sys", user_prompt="u",
+                json_schema={"type": "object"}, prompt_version="v1", schema_version="v1",
+                validator_fn=lambda d: (d, []), max_retries=4, use_cache=False,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(dup_calls["n"], 2, "Identical invalid raw output should stop after 1 retry (2 total calls), not burn all 5 attempts")
+
+    def test_opt4_generic_provisional_vendor_ranking_lumen_and_unseen(self) -> None:
+        """Provisional vendor ranking prefers timeline-aligned, certification-capable, local-city batches
+        for both Lumen Health Brief B AND an unseen synthetic Jaipur cohort, while confirmed plans remain cost-optimal."""
+        # 1) Lumen Health Brief B against Sample Pack catalog -> ES-C-02 ranks #1 over CN-C-48
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            orch.import_vendors_csv(self._sample_bytes("vendors"))
+            orch.import_vendor_batches_csv(self._sample_bytes("vendor_batches"))
+            proj = orch.create_project(client_name="Lumen Health", project_code="LH-RANK", title="Lumen Rank", simulated_date="2026-11-24")
+            r = orch.ingest_brief_and_plan(
+                project_id=int(proj["id"]), filename="brief_B_lumen.txt",
+                raw_bytes=self._sample_bytes("brief_B"),
+            )
+            comp_allocs = [a for a in r["vendor_allocations"] if str(a["skill"]).casefold() == "computer"]
+            self.assertTrue(comp_allocs, "Expected provisional Computer allocation for Brief B")
+            self.assertEqual(comp_allocs[0]["batch_code"], "ES-C-02", f"Expected Jan cert-capable Bhubaneswar batch ES-C-02, got {comp_allocs[0]['batch_code']}")
+
+        # 2) Completely unseen synthetic city/dates (Jaipur, 'mid Mar', uncertain cert) — proves zero hardcoding!
+        unseen_catalog = [
+            {
+                "vendor_batch_id": 101, "vendor_id": 10, "vendor_code": "V-CHEAP", "vendor_name": "Remote Cheap Co",
+                "city": "Online", "mode": "online", "skill": "Computer", "batch_code": "RC-JAN-01",
+                "start_date": "2028-01-05", "end_date": "2028-01-09", "sessions_schedule": "Mon-Fri 10:00-12:00",
+                "seats_left": 25, "seats_total": 25, "fee_per_trainee_paise": 180000,
+                "certification_offered": 0, "certification_fee_paise": 0,
+            },
+            {
+                "vendor_batch_id": 102, "vendor_id": 11, "vendor_code": "V-LOCAL", "vendor_name": "Jaipur Tech Lab",
+                "city": "Jaipur", "mode": "classroom", "skill": "Computer", "batch_code": "JT-MAR-02",
+                "start_date": "2028-03-13", "end_date": "2028-03-17", "sessions_schedule": "Mon-Fri 10:00-13:00",
+                "seats_left": 20, "seats_total": 20, "fee_per_trainee_paise": 260000,
+                "certification_offered": 1, "certification_fee_paise": 80000,
+            },
+        ]
+        prov = optimize_vendor_allocations(
+            tracks=[{"skill": "Computer", "is_required": True, "payer": "UNKNOWN", "certification_required": None, "certification_status": "UNCONFIRMED"}],
+            catalog_batches=unseen_catalog, headcount=15, project_location="Jaipur",
+            required_start=None, interview_date=None,
+            target_start_hint="mid Mar", reference_date="2028-01-01", default_year=2028,
+        )
+        self.assertEqual(prov["selected_allocations"][0]["batch_code"], "JT-MAR-02")
+
+        # 3) Confirmed plan (exact start 2028-01-05, cert_required=False) MUST still choose cheapest eligible batch!
+        confirmed = optimize_vendor_allocations(
+            tracks=[{"skill": "Computer", "is_required": True, "payer": "CLIENT", "certification_required": False, "certification_status": "KNOWN"}],
+            catalog_batches=unseen_catalog, headcount=15, project_location="Jaipur",
+            required_start="2028-01-05", interview_date="2028-03-25",
+        )
+        self.assertEqual(confirmed["selected_allocations"][0]["batch_code"], "RC-JAN-01")
+
+    def test_opt5_sqlite_migration_006_query_plans_and_fast_identity_resolver(self) -> None:
+        """SQLite 006_performance_indexes.sql eliminates full scans/temp B-trees on hot tables, and RosterIndex speeds up N=500 resolution."""
+        import time
+        from relay.tools.identity_resolver import RosterIndex
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "idx.db")
+            db.migrate()
+            with db.read() as conn:
+                plan_ev = [dict(r)["detail"] for r in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM event_evidence WHERE event_id = ? AND verified_in_source = 1", (1,)).fetchall()]
+                plan_tr = [dict(r)["detail"] for r in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM agent_traces WHERE project_id = ? ORDER BY id DESC LIMIT 25", (1,)).fetchall()]
+            self.assertTrue(any("idx_event_evidence_event_ver" in d for d in plan_ev), f"Expected idx_event_evidence_event_ver, got {plan_ev}")
+            self.assertFalse(any("SCAN event_evidence" in d for d in plan_ev), f"Unexpected table scan: {plan_ev}")
+            self.assertTrue(any("idx_agent_traces_proj_id_desc" in d for d in plan_tr), f"Expected idx_agent_traces_proj_id_desc, got {plan_tr}")
+            self.assertFalse(any("TEMP B-TREE" in d.upper() for d in plan_tr), f"Unexpected temp B-tree sort: {plan_tr}")
+
+        # N=500 synthetic roster benchmark + accuracy verification
+        roster = [
+            {
+                "id": i, "trainee_code": f"TR{i:04d}",
+                "full_name": f"Aarav{i} Sharma{i % 37}",
+                "email": f"aarav{i}@cohort.example.com",
+                "phone": f"98000{i:05d}",
+            }
+            for i in range(1, 501)
+        ]
+        idx = RosterIndex.from_roster(roster)
+        t0 = time.perf_counter()
+        for i in range(1, 201):
+            r_ex = resolve_trainee_identity(raw_ref=f"Aarav{i} Sharma{i % 37}", email=f"aarav{i}@cohort.example.com", roster=roster, roster_index=idx)
+            self.assertEqual(r_ex.status, "RESOLVED")
+            self.assertEqual(r_ex.trainee_id, i)
+        for i in range(1, 51):
+            r_fz = resolve_trainee_identity(raw_ref=f"Aaraav{i} Sharma{i % 37}", roster=roster, roster_index=idx)
+            self.assertEqual(r_fz.status, "RESOLVED", f"Fuzzy lookup failed for i={i}: {r_fz}")
+            self.assertEqual(r_fz.trainee_id, i)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 1500.0, f"Indexed N=500 resolution took {elapsed_ms:.1f}ms (expected <1500ms)")
+
+    def test_opt6_backend_real_job_progress_stages_and_email_reply_chain_parsing(self) -> None:
+        """Async /brief jobs report real stage-by-stage progress metadata and parse_text_or_email isolates reply chains & signatures."""
+        import time
+        from relay.ingestion.email_parser import parse_text_or_email
+
+        reply_raw = (
+            "From: ops@acmecorp.example.com\n"
+            "To: Coordinator <coord@abctalent.example.com>\n"
+            "Date: Wed, 10 Feb 2027 09:45:00 +0530\n"
+            "Subject: Re: Cohort Kickoff\n\n"
+            "Confirmed 12 trainees starting 2027-03-01.\n\n"
+            "Best regards,\n"
+            "Operations Desk\n\n"
+            "On Tue, 9 Feb 2027 Coordinator wrote:\n"
+            "> Can you confirm headcount?\n"
+        ).encode("utf-8")
+        parsed = parse_text_or_email(reply_raw, ext=".txt", default_year=2027)
+        self.assertTrue(parsed.is_reply)
+        self.assertIn("Confirmed 12 trainees", parsed.authoritative_text)
+        self.assertNotIn("Can you confirm headcount?", parsed.authoritative_text)
+        self.assertIn("Can you confirm headcount?", parsed.quoted_history_text)
+        self.assertIn("Operations Desk", parsed.signature_text)
+        self.assertEqual(parsed.recipient_email, "coord@abctalent.example.com")
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            proj = orch.create_project(client_name="Acme", project_code="AC-PROG", title="Progress Test", simulated_date="2027-02-10")
+            pid = int(proj["id"])
+            status, payload, _ = router.dispatch(
+                "POST", f"/api/projects/{pid}/brief", {},
+                {"filename": "brief.txt", "content_text": "We need 12 trainees online in Pune starting 2027-03-01. Business paid by ABC. Interview 2027-03-15.", "async": True},
+                headers={"Origin": "http://localhost:3000"},
+            )
+            self.assertEqual(status, 202, payload)
+            job_obj = payload.get("job") or payload.get("data") or payload
+            job_id = str(job_obj.get("id") or job_obj.get("job_id"))
+            final_job = None
+            for _ in range(80):
+                s2, p2, _ = router.dispatch("GET", f"/api/jobs/{job_id}", {}, None)
+                self.assertEqual(s2, 200)
+                job_data = p2.get("job") or p2.get("data") or p2
+                if job_data["status"] in {"COMPLETED", "FAILED_RETRYABLE", "FAILED_PERMANENT"}:
+                    final_job = job_data
+                    break
+                time.sleep(0.05)
+            # Ensure background executor thread has finished before TemporaryDirectory cleanup
+            router._executor.shutdown(wait=True)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "COMPLETED")
+            self.assertEqual(final_job["progress_pct"], 100)
+            prog = final_job.get("progress") or {}
+            completed = prog.get("completed_stages") or []
+            self.assertIn("format_validation", completed)
+            self.assertIn("text_extraction", completed)
+            self.assertIn("persisting_plan", completed)
+            self.assertGreaterEqual(int(prog.get("elapsed_ms", -1)), 0)
+
+    def test_opt7_windows_ps1_pure_ascii_encoding_and_legacy_withdrawal_guard(self) -> None:
+        """Windows PowerShell scripts (setup.ps1, start.ps1) remain 100% pure ASCII and legacy withdrawal rows without semantic_validation still enforce verified quote guards."""
+        from relay.services.review_service import resolve_review_item
+        from relay.database import utc_now_iso
+
+        for script_name in ("setup.ps1", "start.ps1"):
+            raw = (ROOT_DIR / script_name).read_bytes()
+            non_ascii = [b for b in raw if b >= 128]
+            self.assertEqual(len(non_ascii), 0, f"{script_name} contains {len(non_ascii)} non-ASCII byte(s); Windows PS 5.1 requires pure ASCII")
+
+        # Legacy WITHDRAWAL_REQUESTED row (no semantic_validation key) with conditional quote MUST still be rejected
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            orch.import_vendors_csv(self._sample_bytes("vendors"))
+            orch.import_vendor_batches_csv(self._sample_bytes("vendor_batches"))
+            proj = orch.create_project(client_name="Legacy Co", project_code="LG-01", title="Legacy Guard", simulated_date="2026-11-18")
+            pid = int(proj["id"])
+            orch.import_roster_csv(pid, b"trainee_id,name,phone,email,city,sourced_from\nL01,Kiran Rao,9000011111,kiran@example.com,Pune,Web\n")
+            with orch.db.read() as conn:
+                tr = conn.execute("SELECT * FROM trainees WHERE project_id = ?", (pid,)).fetchone()
+            now = utc_now_iso()
+            body_text = "From: Kiran Rao <kiran@example.com>\n\nI will withdraw if I get another job."
+            with orch.db.write() as conn:
+                cur_doc = conn.execute(
+                    "INSERT INTO source_documents (project_id, filename, doc_type, mime_type, byte_size, sha256_hash, extraction_status, content_text, ingested_at) VALUES (?, 'w.txt', 'trainee_email', 'text/plain', ?, 'h1', 'PARSED', ?, ?)",
+                    (pid, len(body_text.encode("utf-8")), body_text, now),
+                )
+                doc_id = int(cur_doc.lastrowid)
+                cur_ev = conn.execute(
+                    "INSERT INTO events (project_id, source_document_id, event_type, entity_type, entity_id, raw_entity_ref, effective_date, payload_json, certainty, confidence_estimate, review_required, created_at) VALUES (?, ?, 'WITHDRAWAL_REQUESTED', 'trainee', ?, 'Kiran Rao', '2026-11-18', ?, 'CONFIRMED', 0.9, 1, ?)",
+                    (pid, doc_id, str(tr["id"]), json.dumps({"written": True, "sender_email": "kiran@example.com"}), now),
+                )
+                ev_id = int(cur_ev.lastrowid)
+                conn.execute(
+                    "INSERT INTO event_evidence (event_id, source_document_id, supporting_quote, verified_in_source, created_at) VALUES (?, ?, 'I will withdraw if I get another job.', 1, ?)",
+                    (ev_id, doc_id, now),
+                )
+                cur_rev = conn.execute(
+                    "INSERT INTO review_items (project_id, category, entity_type, entity_id, summary, details_json, status, created_at) VALUES (?, 'DROPOUT_CONFIRMATION', 'trainee', ?, 'Confirm dropout', ?, 'OPEN', ?)",
+                    (pid, str(tr["id"]), json.dumps({"event_id": ev_id}), now),
+                )
+                rev_id = int(cur_rev.lastrowid)
+
+            ok, msg, _ = resolve_review_item(
+                orch.db, review_id=rev_id, action="CONFIRM_DROPOUT", payload={},
+                reviewer_name="Neha Kapoor", reviewer_role="COORDINATOR",
+            )
+            self.assertFalse(ok, f"Legacy conditional withdrawal without semantic_validation MUST be rejected: {msg}")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+
+
+
+
 
 

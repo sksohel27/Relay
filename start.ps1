@@ -1,4 +1,4 @@
-# Relay — Windows Local Start Script (8 GB RAM Laptop Friendly)
+# Relay - Windows Local Start Script (8 GB RAM Laptop Friendly)
 # Configures canonical env vars matching relay/config.py, applies Ollama server-side
 # memory guards (starting `ollama serve` if offline, or warning to restart if already running),
 # and launches Express proxy (127.0.0.1:3000) + authoritative Python backend (127.0.0.1:8000).
@@ -20,7 +20,9 @@ function Assert-LastExitCode {
     }
 }
 
-# Load .env WITHOUT overriding explicit caller environment variables
+# Parse .env into a local hashtable ONLY (never export into process env so SQLite app_settings
+# strictly outrank .env and code defaults; explicit caller OS env vars retain top precedence).
+$dotEnv = @{}
 if (Test-Path ".env") {
     Get-Content ".env" -Encoding UTF8 | ForEach-Object {
         $line = $_.Trim()
@@ -28,95 +30,94 @@ if (Test-Path ".env") {
             $parts = $line.Split("=", 2)
             $k = $parts[0].Trim()
             $v = $parts[1].Trim().Trim('"').Trim("'")
-            if ($k -and $null -eq [Environment]::GetEnvironmentVariable($k, "Process")) {
-                [Environment]::SetEnvironmentVariable($k, $v, "Process")
+            if ($k -and $v -ne "") {
+                $dotEnv[$k] = $v
             }
         }
     }
 }
 
-# Resolve canonical HARDWARE_MODE (CLI -Mode > explicit env > .env > low_memory)
-$effectiveMode = if ($Mode) { $Mode } elseif ($env:HARDWARE_MODE) { $env:HARDWARE_MODE } else { "low_memory" }
-if ($effectiveMode -eq "cpu_only") { $effectiveMode = "cpu" }
-
-# Apply canonical environment variables (never swap user-selected models)
-if (-not $env:HOST) { $env:HOST = "127.0.0.1" }
-if (-not $env:PORT) { $env:PORT = "3000" }
-if (-not $env:OLLAMA_HOST) { $env:OLLAMA_HOST = "http://127.0.0.1:11434" }
-if (-not $env:OLLAMA_MAX_LOADED_MODELS) { $env:OLLAMA_MAX_LOADED_MODELS = "1" }
-if (-not $env:OLLAMA_NUM_PARALLEL) { $env:OLLAMA_NUM_PARALLEL = "1" }
-if (-not $env:OLLAMA_NO_CLOUD) { $env:OLLAMA_NO_CLOUD = "1" }
-if (-not $env:MAX_CONCURRENT_INFERENCE) { $env:MAX_CONCURRENT_INFERENCE = "1" }
-if (-not $env:CLOUD_ENABLED) { $env:CLOUD_ENABLED = "false" }
-if (-not $env:AUTO_SEND_ENABLED) { $env:AUTO_SEND_ENABLED = "false" }
-if (-not $env:TEXT_MODEL) { $env:TEXT_MODEL = "qwen3:4b" }
-if (-not $env:OCR_MODEL) { $env:OCR_MODEL = "glm-ocr:q8_0" }
-if ($null -eq [Environment]::GetEnvironmentVariable("FALLBACK_MODEL", "Process")) {
-    $env:FALLBACK_MODEL = ""
+function Get-EffectiveSetting {
+    param([string]$Key, [string]$Default)
+    $osVal = [Environment]::GetEnvironmentVariable($Key, "Process")
+    if ($null -ne $osVal -and $osVal -ne "") { return $osVal }
+    if ($dotEnv.ContainsKey($Key) -and $dotEnv[$Key] -ne "") { return $dotEnv[$Key] }
+    return $Default
 }
-if (-not $env:THINK_MODE) { $env:THINK_MODE = "false" }
-if (-not $env:TEMPERATURE) { $env:TEMPERATURE = "0" }
-if (-not $env:MAX_RETRIES) { $env:MAX_RETRIES = "2" }
-if (-not $env:REQUEST_TIMEOUT_SECONDS) { $env:REQUEST_TIMEOUT_SECONDS = "120" }
-if (-not $env:LOW_MEMORY_CONTEXT_LENGTH) { $env:LOW_MEMORY_CONTEXT_LENGTH = "2048" }
-if (-not $env:TEXT_CONTEXT_LENGTH) { $env:TEXT_CONTEXT_LENGTH = "2048" }
-if (-not $env:OCR_CONTEXT_LENGTH) { $env:OCR_CONTEXT_LENGTH = "4096" }
-if (-not $env:OCR_MAX_OUTPUT_TOKENS) { $env:OCR_MAX_OUTPUT_TOKENS = "2048" }
 
-$env:HARDWARE_MODE = $effectiveMode
-if ($effectiveMode -eq "cpu") {
-    $env:OLLAMA_NUM_GPU = "0"
-    if (-not $env:OLLAMA_CONTEXT_LENGTH) { $env:OLLAMA_CONTEXT_LENGTH = $env:TEXT_CONTEXT_LENGTH }
-} elseif ($effectiveMode -eq "low_memory") {
-    if ($Mode -eq "low_memory") {
-        # Tighten context budgets only — never replace TEXT_MODEL or OCR_MODEL
-        $env:TEXT_CONTEXT_LENGTH = "2048"
-        $env:LOW_MEMORY_CONTEXT_LENGTH = "2048"
+# Only apply HARDWARE_MODE into the process env when the user explicitly passed -Mode CLI flag
+if ($Mode) {
+    $cliMode = if ($Mode -eq "cpu_only") { "cpu" } else { $Mode }
+    [Environment]::SetEnvironmentVariable("HARDWARE_MODE", $cliMode, "Process")
+    if ($cliMode -eq "cpu") {
+        [Environment]::SetEnvironmentVariable("OLLAMA_NUM_GPU", "0", "Process")
     }
-    $env:OLLAMA_CONTEXT_LENGTH = $env:LOW_MEMORY_CONTEXT_LENGTH
-} else {
-    if (-not $env:OLLAMA_CONTEXT_LENGTH) { $env:OLLAMA_CONTEXT_LENGTH = $env:TEXT_CONTEXT_LENGTH }
 }
 
-Write-Host "=== Starting Relay (HARDWARE_MODE=$effectiveMode, TEXT_MODEL=$($env:TEXT_MODEL), OCR_MODEL=$($env:OCR_MODEL), think=$($env:THINK_MODE), text_ctx=$($env:TEXT_CONTEXT_LENGTH), ocr_ctx=$($env:OCR_CONTEXT_LENGTH)) ===" -ForegroundColor Cyan
+$displayHost = Get-EffectiveSetting "HOST" "127.0.0.1"
+$displayPort = Get-EffectiveSetting "PORT" "3000"
+$ollamaHost = Get-EffectiveSetting "OLLAMA_HOST" "http://127.0.0.1:11434"
+$ollamaMaxLoaded = Get-EffectiveSetting "OLLAMA_MAX_LOADED_MODELS" "1"
+$ollamaNumParallel = Get-EffectiveSetting "OLLAMA_NUM_PARALLEL" "1"
+$ollamaContext = Get-EffectiveSetting "OLLAMA_CONTEXT_LENGTH" (Get-EffectiveSetting "LOW_MEMORY_CONTEXT_LENGTH" "2048")
+$effectiveMode = Get-EffectiveSetting "HARDWARE_MODE" "low_memory"
+$displayTextModel = Get-EffectiveSetting "TEXT_MODEL" "qwen3:4b"
+$displayOcrModel = Get-EffectiveSetting "OCR_MODEL" "glm-ocr:q8_0"
 
-# Optional explicit Ollama restart so server-side memory env vars take effect
+Write-Host "=== Starting Relay (mode_default=$effectiveMode, default_text_model=$displayTextModel, default_ocr_model=$displayOcrModel; persisted SQLite settings take precedence over .env) ===" -ForegroundColor Cyan
+
+# Optional explicit Ollama restart so server-side memory env vars take effect for Ollama daemon only
 $ollamaCmd = Get-Command ollama -ErrorAction SilentlyContinue
 if ($RestartOllama -and $ollamaCmd) {
-    Write-Host "Restarting local Ollama daemon with OLLAMA_MAX_LOADED_MODELS=$($env:OLLAMA_MAX_LOADED_MODELS), OLLAMA_NUM_PARALLEL=$($env:OLLAMA_NUM_PARALLEL), OLLAMA_CONTEXT_LENGTH=$($env:OLLAMA_CONTEXT_LENGTH)..." -ForegroundColor Yellow
+    Write-Host "Restarting local Ollama daemon with OLLAMA_MAX_LOADED_MODELS=$ollamaMaxLoaded, OLLAMA_NUM_PARALLEL=$ollamaNumParallel, OLLAMA_CONTEXT_LENGTH=$ollamaContext..." -ForegroundColor Yellow
     Get-Process -Name "ollama*" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
 }
 
 $ollamaOnline = $false
 try {
-    $resp = Invoke-RestMethod -Uri "$($env:OLLAMA_HOST)/api/tags" -TimeoutSec 2
+    $resp = Invoke-RestMethod -Uri "$ollamaHost/api/tags" -TimeoutSec 2
     $count = if ($resp.models) { $resp.models.Count } else { 0 }
     $ollamaOnline = $true
-    Write-Host "[OK] Local Ollama already running at $($env:OLLAMA_HOST) ($count model(s) installed)" -ForegroundColor Green
+    Write-Host "[OK] Local Ollama already running at $ollamaHost ($count model(s) installed)" -ForegroundColor Green
     if (-not $RestartOllama) {
         Write-Host "     NOTE: Existing Ollama process keeps the env vars it started with. Re-run with -RestartOllama if you changed OLLAMA_MAX_LOADED_MODELS, OLLAMA_NUM_PARALLEL, or OLLAMA_CONTEXT_LENGTH." -ForegroundColor Gray
     }
 } catch {
     if ($ollamaCmd) {
         Write-Host "Starting local Ollama daemon with single-model memory guards..." -ForegroundColor Yellow
-        Start-Process -FilePath $ollamaCmd.Source -ArgumentList "serve" -WindowStyle Hidden
+        $prevMaxLoaded = [Environment]::GetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", "Process")
+        $prevNumParallel = [Environment]::GetEnvironmentVariable("OLLAMA_NUM_PARALLEL", "Process")
+        $prevNoCloud = [Environment]::GetEnvironmentVariable("OLLAMA_NO_CLOUD", "Process")
+        $prevCtx = [Environment]::GetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH", "Process")
+        try {
+            [Environment]::SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", $ollamaMaxLoaded, "Process")
+            [Environment]::SetEnvironmentVariable("OLLAMA_NUM_PARALLEL", $ollamaNumParallel, "Process")
+            [Environment]::SetEnvironmentVariable("OLLAMA_NO_CLOUD", (Get-EffectiveSetting "OLLAMA_NO_CLOUD" "1"), "Process")
+            [Environment]::SetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH", $ollamaContext, "Process")
+            Start-Process -FilePath $ollamaCmd.Source -ArgumentList "serve" -WindowStyle Hidden
+        } finally {
+            [Environment]::SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", $prevMaxLoaded, "Process")
+            [Environment]::SetEnvironmentVariable("OLLAMA_NUM_PARALLEL", $prevNumParallel, "Process")
+            [Environment]::SetEnvironmentVariable("OLLAMA_NO_CLOUD", $prevNoCloud, "Process")
+            [Environment]::SetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH", $prevCtx, "Process")
+        }
         for ($i = 0; $i -lt 10; $i++) {
             Start-Sleep -Milliseconds 500
             try {
-                $resp = Invoke-RestMethod -Uri "$($env:OLLAMA_HOST)/api/tags" -TimeoutSec 2
+                $resp = Invoke-RestMethod -Uri "$ollamaHost/api/tags" -TimeoutSec 2
                 $ollamaOnline = $true
-                Write-Host "[OK] Started Ollama at $($env:OLLAMA_HOST) with OLLAMA_MAX_LOADED_MODELS=$($env:OLLAMA_MAX_LOADED_MODELS), OLLAMA_NUM_PARALLEL=$($env:OLLAMA_NUM_PARALLEL)." -ForegroundColor Green
+                Write-Host "[OK] Started Ollama at $ollamaHost with OLLAMA_MAX_LOADED_MODELS=$ollamaMaxLoaded, OLLAMA_NUM_PARALLEL=$ollamaNumParallel." -ForegroundColor Green
                 break
             } catch {}
         }
     }
     if (-not $ollamaOnline) {
-        Write-Warning "Ollama is not reachable at $($env:OLLAMA_HOST). Start Ollama Desktop or run 'ollama serve' for live LLM/OCR inference."
+        Write-Warning "Ollama is not reachable at $ollamaHost. Start Ollama Desktop or run 'ollama serve' for live LLM/OCR inference."
     }
 }
 
-Write-Host "Launching UI & API proxy at http://$($env:HOST):$($env:PORT) (Python backend on loopback 127.0.0.1)..." -ForegroundColor Yellow
+Write-Host "Launching UI & API proxy at http://$displayHost`:$displayPort (Python backend on loopback 127.0.0.1)..." -ForegroundColor Yellow
 
 if ($Prod) {
     if (-not (Test-Path "dist")) {

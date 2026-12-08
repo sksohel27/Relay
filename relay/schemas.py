@@ -101,6 +101,22 @@ VALID_EVENT_TYPES = {e.value for e in EventType}
 
 
 @dataclass
+class EvidenceRecord:
+    field_name: str
+    supporting_quote: str
+    source_document_id: Optional[int] = None
+    source_hash: str = ""
+    source_start_offset: Optional[int] = None
+    source_end_offset: Optional[int] = None
+    verified_in_source: bool = False
+    extraction_method: str = "llm"
+    evidence_status: str = "VERIFIED"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class ExtractedField:
     value: Any
     extraction_status: str = ExtractionStatus.UNKNOWN.value
@@ -110,6 +126,7 @@ class ExtractedField:
     confidence_estimate: float = 0.0
     validation_status: str = "PENDING"
     review_required: bool = False
+    evidence_records: List[EvidenceRecord] = field(default_factory=list)
 
     def validate(self) -> List[str]:
         errs: List[str] = []
@@ -120,7 +137,10 @@ class ExtractedField:
         return errs
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if not d.get("evidence_records"):
+            d.pop("evidence_records", None)
+        return d
 
 
 @dataclass
@@ -134,9 +154,16 @@ class TrackRequirement:
     supporting_quote: str = ""
     confidence_estimate: float = 0.0
     notes: str = ""
+    requirement_scope: str = "REQUIRED"
+    certification_scope: str = "UNKNOWN"
+    source_document_id: Optional[int] = None
+    evidence_records: List[EvidenceRecord] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if not d.get("evidence_records"):
+            d.pop("evidence_records", None)
+        return d
 
 
 @dataclass
@@ -272,22 +299,27 @@ _EXTRACTED_FIELD_SCHEMA: Dict[str, Any] = {
     "required": ["value", "extraction_status", "supporting_quote", "confidence_estimate"],
 }
 
+def _ef_ref() -> Dict[str, Any]:
+    return {"$ref": "#/$defs/ef"}
+
+
 PLANNER_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
+    "$defs": {"ef": _EXTRACTED_FIELD_SCHEMA},
     "properties": {
-        "client_name": _EXTRACTED_FIELD_SCHEMA,
-        "contact_name": _EXTRACTED_FIELD_SCHEMA,
-        "contact_email": _EXTRACTED_FIELD_SCHEMA,
-        "role_title": _EXTRACTED_FIELD_SCHEMA,
-        "location": _EXTRACTED_FIELD_SCHEMA,
-        "headcount": _EXTRACTED_FIELD_SCHEMA,
-        "work_mode": _EXTRACTED_FIELD_SCHEMA,
-        "training_mode_preference": _EXTRACTED_FIELD_SCHEMA,
-        "preferred_vendor": _EXTRACTED_FIELD_SCHEMA,
-        "start_date": _EXTRACTED_FIELD_SCHEMA,
-        "interview_date": _EXTRACTED_FIELD_SCHEMA,
-        "offer_date": _EXTRACTED_FIELD_SCHEMA,
-        "joining_date": _EXTRACTED_FIELD_SCHEMA,
+        "client_name": _ef_ref(),
+        "contact_name": _ef_ref(),
+        "contact_email": _ef_ref(),
+        "role_title": _ef_ref(),
+        "location": _ef_ref(),
+        "headcount": _ef_ref(),
+        "work_mode": _ef_ref(),
+        "training_mode_preference": _ef_ref(),
+        "preferred_vendor": _ef_ref(),
+        "start_date": _ef_ref(),
+        "interview_date": _ef_ref(),
+        "offer_date": _ef_ref(),
+        "joining_date": _ef_ref(),
         "tracks": {
             "type": "array",
             "items": {
@@ -328,6 +360,141 @@ PLANNER_JSON_SCHEMA: Dict[str, Any] = {
         "client_name", "location", "headcount", "work_mode",
         "start_date", "interview_date", "tracks", "missing_fields", "clarification_questions",
     ],
+}
+
+PLANNER_PROFILE_KEYS: Tuple[str, ...] = (
+    "client_name",
+    "contact_name",
+    "contact_email",
+    "role_title",
+    "location",
+    "headcount",
+    "work_mode",
+    "training_mode_preference",
+    "preferred_vendor",
+)
+
+PLANNER_TIMELINE_KEYS: Tuple[str, ...] = (
+    "start_date",
+    "interview_date",
+    "offer_date",
+    "joining_date",
+)
+
+PLANNER_PROFILE_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "fields": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "field_key": {"type": "string", "enum": list(PLANNER_PROFILE_KEYS)},
+                    "value": {},
+                    "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "supporting_quote": {"type": "string"},
+                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
+            },
+        },
+    },
+    "required": ["fields"],
+}
+
+PLANNER_TIMELINE_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "fields": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "field_key": {"type": "string", "enum": list(PLANNER_TIMELINE_KEYS)},
+                    "value": {},
+                    "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "supporting_quote": {"type": "string"},
+                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
+            },
+        },
+    },
+    "required": ["fields"],
+}
+
+PLANNER_TRACKS_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "tracks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "skill": {"type": "string"},
+                    "required": {"type": ["boolean", "null"]},
+                    "payer": {"type": "string", "enum": sorted(VALID_PAYERS)},
+                    "payer_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "certification_required": {"type": ["boolean", "null"]},
+                    "certification_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "supporting_quote": {"type": "string"},
+                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                    "notes": {"type": "string"},
+                },
+                "required": ["skill", "payer", "supporting_quote", "confidence_estimate"],
+            },
+        },
+        "contradictions": {"type": "array", "items": {"type": "string"}},
+        "client_questions": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["tracks"],
+}
+
+PLANNER_ALL_SCALAR_KEYS: Tuple[str, ...] = PLANNER_PROFILE_KEYS + PLANNER_TIMELINE_KEYS
+
+PLANNER_COMPACT_COMBINED_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "fields": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "field_key": {"type": "string", "enum": list(PLANNER_ALL_SCALAR_KEYS)},
+                    "value": {},
+                    "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "supporting_quote": {"type": "string"},
+                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
+            },
+        },
+        "tracks": PLANNER_TRACKS_JSON_SCHEMA["properties"]["tracks"],
+        "contradictions": {"type": "array", "items": {"type": "string"}},
+        "client_questions": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["fields", "tracks"],
+}
+
+PLANNER_FIELD_REPAIR_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "fields": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "field_key": {"type": "string", "enum": list(PLANNER_ALL_SCALAR_KEYS)},
+                    "value": {},
+                    "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "supporting_quote": {"type": "string"},
+                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
+            },
+        },
+    },
+    "required": ["fields"],
 }
 
 EXTRACTOR_JSON_SCHEMA: Dict[str, Any] = {
@@ -431,17 +598,29 @@ def validate_planner_payload(data: Any, doc_id: Optional[int] = None) -> Tuple[O
                 p_status = "UNCONFIRMED"
             if c_status not in VALID_EXTRACTION_STATUSES:
                 c_status = "UNKNOWN"
+            req_v = t.get("required") if isinstance(t.get("required"), (bool, type(None))) else None
+            cert_v = t.get("certification_required") if isinstance(t.get("certification_required"), (bool, type(None))) else None
+            req_scope = str(
+                t.get("requirement_scope")
+                or ("REQUIRED" if req_v is True else ("NOT_REQUIRED" if req_v is False else "PROPOSED"))
+            ).upper()
+            cert_scope = str(
+                t.get("certification_scope")
+                or ("ALL_TRAINEES" if cert_v is True else ("NONE" if cert_v is False else "UNKNOWN"))
+            ).upper()
             tracks.append(
                 TrackRequirement(
                     skill=str(t["skill"]).strip(),
-                    required=t.get("required") if isinstance(t.get("required"), (bool, type(None))) else None,
+                    required=req_v,
                     payer=payer,
                     payer_status=p_status,
-                    certification_required=t.get("certification_required") if isinstance(t.get("certification_required"), (bool, type(None))) else None,
+                    certification_required=cert_v,
                     certification_status=c_status,
                     supporting_quote=str(t.get("supporting_quote", "")),
                     confidence_estimate=conf,
                     notes=str(t.get("notes", "")),
+                    requirement_scope=req_scope,
+                    certification_scope=cert_scope,
                 )
             )
 
@@ -484,6 +663,158 @@ def validate_planner_payload(data: Any, doc_id: Optional[int] = None) -> Tuple[O
     if errors:
         return None, errors
     return out, []
+
+
+def validate_planner_fields_payload(
+    data: Any,
+    allowed_keys: Tuple[str, ...],
+    doc_id: Optional[int] = None,
+) -> Tuple[Optional[Dict[str, ExtractedField]], List[str]]:
+    """Validate compact modular scalar-fields extraction payload (accepts `fields[]` or direct key-object dicts)."""
+    if not isinstance(data, dict):
+        return None, ["Planner module output must be a JSON object."]
+    errors: List[str] = []
+    parsed: Dict[str, ExtractedField] = {}
+    allowed_set = set(allowed_keys)
+
+    def _build_ef(k: str, raw: Dict[str, Any]) -> ExtractedField:
+        status = str(raw.get("extraction_status", "UNKNOWN")).upper()
+        try:
+            conf = float(raw.get("confidence_estimate", 0.0))
+        except (TypeError, ValueError):
+            errors.append(f"Field '{k}' has non-numeric confidence_estimate.")
+            conf = 0.0
+        ef = ExtractedField(
+            value=raw.get("value"),
+            extraction_status=status,
+            source_document_id=doc_id,
+            source_location=str(raw.get("source_location", "")),
+            supporting_quote=str(raw.get("supporting_quote", "")),
+            confidence_estimate=conf,
+            validation_status="PENDING",
+            review_required=bool(raw.get("review_required", status in {"UNCONFIRMED", "CONFLICTED", "INFERRED"})),
+        )
+        errors.extend([f"{k}: {e}" for e in ef.validate()])
+        return ef
+
+    if "fields" in data:
+        raw_list = data.get("fields")
+        if not isinstance(raw_list, list):
+            return None, ["Field 'fields' must be a list."]
+        for i, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                errors.append(f"fields[{i}] must be an object.")
+                continue
+            fk = str(item.get("field_key") or "").strip()
+            if fk not in allowed_set:
+                continue
+            parsed[fk] = _build_ef(fk, item)
+    elif any(k in data for k in allowed_keys):
+        for k in allowed_keys:
+            raw = data.get(k)
+            if isinstance(raw, dict):
+                parsed[k] = _build_ef(k, raw)
+            elif raw is not None:
+                errors.append(f"Field '{k}' must be an object.")
+    else:
+        return None, ["Planner module output missing 'fields' array."]
+
+    for k in allowed_keys:
+        if k not in parsed:
+            parsed[k] = ExtractedField(value=None, extraction_status="UNKNOWN", source_document_id=doc_id)
+
+    if errors:
+        return None, errors
+    return parsed, []
+
+
+def validate_planner_tracks_payload(data: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Validate modular training-tracks extraction payload."""
+    if not isinstance(data, dict):
+        return None, ["Planner tracks output must be a JSON object."]
+    tracks_raw = data.get("tracks")
+    if not isinstance(tracks_raw, list):
+        return None, ["Field 'tracks' must be a list."]
+    errors: List[str] = []
+    tracks: List[TrackRequirement] = []
+    for i, t in enumerate(tracks_raw):
+        if not isinstance(t, dict) or not t.get("skill"):
+            errors.append(f"tracks[{i}] missing valid 'skill'.")
+            continue
+        payer = str(t.get("payer", "UNKNOWN")).upper()
+        if payer not in VALID_PAYERS:
+            errors.append(f"tracks[{i}] invalid payer '{payer}'.")
+            payer = "UNKNOWN"
+        try:
+            conf = float(t.get("confidence_estimate", 0.0))
+        except (TypeError, ValueError):
+            errors.append(f"tracks[{i}] invalid confidence_estimate.")
+            conf = 0.0
+        if not (0.0 <= conf <= 1.0):
+            errors.append(f"tracks[{i}] confidence_estimate out of [0,1].")
+        p_status = str(t.get("payer_status", "KNOWN" if payer != "UNKNOWN" else "UNKNOWN")).upper()
+        c_status = str(t.get("certification_status", "UNKNOWN")).upper()
+        if p_status not in VALID_EXTRACTION_STATUSES:
+            p_status = "UNCONFIRMED"
+        if c_status not in VALID_EXTRACTION_STATUSES:
+            c_status = "UNKNOWN"
+        req_v = t.get("required") if isinstance(t.get("required"), (bool, type(None))) else None
+        cert_v = t.get("certification_required") if isinstance(t.get("certification_required"), (bool, type(None))) else None
+        req_scope = str(
+            t.get("requirement_scope")
+            or ("REQUIRED" if req_v is True else ("NOT_REQUIRED" if req_v is False else "PROPOSED"))
+        ).upper()
+        cert_scope = str(
+            t.get("certification_scope")
+            or ("ALL_TRAINEES" if cert_v is True else ("NONE" if cert_v is False else "UNKNOWN"))
+        ).upper()
+        tracks.append(
+            TrackRequirement(
+                skill=str(t["skill"]).strip(),
+                required=req_v,
+                payer=payer,
+                payer_status=p_status,
+                certification_required=cert_v,
+                certification_status=c_status,
+                supporting_quote=str(t.get("supporting_quote", "")),
+                confidence_estimate=conf,
+                notes=str(t.get("notes", "")),
+                requirement_scope=req_scope,
+                certification_scope=cert_scope,
+            )
+        )
+    if errors:
+        return None, errors
+    return {
+        "tracks": tracks,
+        "contradictions": [str(x) for x in (data.get("contradictions") or []) if isinstance(x, str)],
+        "client_questions": [str(x) for x in (data.get("client_questions") or []) if isinstance(x, str)],
+    }, []
+
+
+def validate_planner_combined_payload(
+    data: Any,
+    doc_id: Optional[int] = None,
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Validate single-call compact combined planner payload (`fields[]` + `tracks[]`)."""
+    if not isinstance(data, dict):
+        return None, ["Planner combined output must be a JSON object."]
+    if "fields" not in data or "tracks" not in data:
+        return None, ["Planner combined output must contain both 'fields' and 'tracks' arrays."]
+    fields_map, f_errs = validate_planner_fields_payload(data, PLANNER_ALL_SCALAR_KEYS, doc_id=doc_id)
+    tracks_obj, t_errs = validate_planner_tracks_payload(data)
+    all_errs = list(f_errs) + list(t_errs)
+    if all_errs or fields_map is None or tracks_obj is None:
+        return None, all_errs or ["Invalid combined planner payload."]
+    for tr in tracks_obj["tracks"]:
+        if tr.source_document_id is None:
+            tr.source_document_id = doc_id
+    return {
+        "fields": fields_map,
+        "tracks": tracks_obj["tracks"],
+        "contradictions": tracks_obj.get("contradictions") or [],
+        "client_questions": tracks_obj.get("client_questions") or [],
+    }, []
 
 
 _EVENT_TYPE_ALIASES: Dict[str, str] = {
@@ -623,3 +954,215 @@ def validate_drafter_payload(data: Any, purpose: str, recipient_role: str) -> Tu
         supporting_fact_ids=[str(f) for f in fact_ids],
         unresolved_items=[str(u) for u in (data.get("unresolved_items") or [])],
     ), []
+
+
+class SemanticIntentDomain(str, Enum):
+    WITHDRAWAL = "withdrawal"
+    CONSENT = "consent"
+    ABSENCE = "absence"
+    SCOPE_CHANGE = "scope_change"
+    CLARIFICATION = "clarification"
+
+
+class WithdrawalIntent(str, Enum):
+    EXPLICIT_WITHDRAWAL = "EXPLICIT_WITHDRAWAL"
+    CONDITIONAL_WITHDRAWAL = "CONDITIONAL_WITHDRAWAL"
+    POSSIBLE_WITHDRAWAL = "POSSIBLE_WITHDRAWAL"
+    CONTINUING_TRAINING = "CONTINUING_TRAINING"
+    TEMPORARY_ABSENCE = "TEMPORARY_ABSENCE"
+    MEDICAL_EXPLANATION = "MEDICAL_EXPLANATION"
+    WITHDRAWAL_ENQUIRY = "WITHDRAWAL_ENQUIRY"
+    THIRD_PARTY_REPORT = "THIRD_PARTY_REPORT"
+    WITHDRAWAL_RETRACTION = "WITHDRAWAL_RETRACTION"
+    CONTRADICTORY_INTENT = "CONTRADICTORY_INTENT"
+    UNKNOWN_INTENT = "UNKNOWN_INTENT"
+
+
+class SemanticValidationStatus(str, Enum):
+    SUPPORTED = "SUPPORTED"
+    NOT_SUPPORTED = "NOT_SUPPORTED"
+    AMBIGUOUS = "AMBIGUOUS"
+    CONTRADICTED = "CONTRADICTED"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+
+
+VALID_WITHDRAWAL_INTENTS = [e.value for e in WithdrawalIntent]
+VALID_SEMANTIC_VALIDATION_STATUSES = [e.value for e in SemanticValidationStatus]
+
+_DOMAIN_INTENTS: Dict[str, List[str]] = {
+    "withdrawal": list(VALID_WITHDRAWAL_INTENTS),
+    "consent": [
+        "EXPLICIT_CONSENT_GIVEN",
+        "CONSENT_REFUSED",
+        "CONDITIONAL_CONSENT",
+        "CONSENT_ENQUIRY",
+        "CONSENT_WITHDRAWN",
+        "THIRD_PARTY_REPORT",
+        "CONTRADICTORY_INTENT",
+        "UNKNOWN_INTENT",
+    ],
+    "absence": [
+        "TEMPORARY_ABSENCE",
+        "MEDICAL_EXPLANATION",
+        "FUTURE_ABSENCE",
+        "CONTINUING_TRAINING",
+        "EXPLICIT_WITHDRAWAL",
+        "THIRD_PARTY_REPORT",
+        "CONTRADICTORY_INTENT",
+        "UNKNOWN_INTENT",
+    ],
+    "scope_change": [
+        "CLIENT_SCOPE_CHANGE",
+        "CONDITIONAL_SCOPE_CHANGE",
+        "SCOPE_ENQUIRY",
+        "NO_SCOPE_CHANGE",
+        "CONTRADICTORY_INTENT",
+        "UNKNOWN_INTENT",
+    ],
+    "clarification": [
+        "CLARIFICATION_CONFIRMED",
+        "CLARIFICATION_AMBIGUOUS",
+        "CLARIFICATION_REFUSED",
+        "CONTRADICTORY_INTENT",
+        "UNKNOWN_INTENT",
+    ],
+}
+
+VALID_GENERAL_SEMANTIC_INTENTS = sorted({i for items in _DOMAIN_INTENTS.values() for i in items})
+
+
+def build_semantic_intent_schema(domain: str = "withdrawal") -> Dict[str, Any]:
+    """Return a compact JSON Schema for focused semantic intent validation (optimized for 8 GB local models)."""
+    allowed = _DOMAIN_INTENTS.get((domain or "withdrawal").strip().lower(), VALID_WITHDRAWAL_INTENTS)
+    return {
+        "type": "object",
+        "properties": {
+            "intent": {"type": "string", "enum": list(allowed)},
+            "subject_matches_trainee": {"type": "boolean"},
+            "explicit_intent": {"type": "boolean"},
+            "conditional": {"type": "boolean"},
+            "negated": {"type": "boolean"},
+            "third_party_statement": {"type": "boolean"},
+            "supporting_quote": {"type": "string"},
+            "contradictory_quote": {"type": "string"},
+            "validation_status": {"type": "string", "enum": list(VALID_SEMANTIC_VALIDATION_STATUSES)},
+            "requires_clarification": {"type": "boolean"},
+            "concise_explanation": {"type": "string"},
+        },
+        "required": [
+            "intent",
+            "subject_matches_trainee",
+            "explicit_intent",
+            "conditional",
+            "negated",
+            "third_party_statement",
+            "supporting_quote",
+            "contradictory_quote",
+            "validation_status",
+            "requires_clarification",
+            "concise_explanation",
+        ],
+    }
+
+
+SEMANTIC_INTENT_VALIDATION_JSON_SCHEMA: Dict[str, Any] = build_semantic_intent_schema("withdrawal")
+
+
+@dataclass
+class SemanticIntentValidationResult:
+    intent: str
+    subject_matches_trainee: bool
+    explicit_intent: bool
+    conditional: bool
+    negated: bool
+    third_party_statement: bool
+    supporting_quote: str
+    contradictory_quote: str
+    validation_status: str
+    requires_clarification: bool
+    concise_explanation: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def validate_semantic_intent_payload(
+    data: Any,
+    *,
+    domain: str = "withdrawal",
+) -> Tuple[Optional[SemanticIntentValidationResult], List[str]]:
+    """Strictly validate a focused semantic intent validation JSON payload."""
+    if not isinstance(data, dict):
+        return None, ["Semantic intent validation output must be a JSON object."]
+
+    domain_l = (domain or "withdrawal").strip().lower()
+    allowed_intents = set(_DOMAIN_INTENTS.get(domain_l, VALID_WITHDRAWAL_INTENTS))
+    errors: List[str] = []
+
+    raw_intent = data.get("intent")
+    intent = str(raw_intent or "").strip().upper()
+    if not isinstance(raw_intent, str) or intent not in allowed_intents:
+        errors.append(f"Invalid intent '{raw_intent}' for domain '{domain_l}'.")
+
+    raw_status = data.get("validation_status")
+    val_status = str(raw_status or "").strip().upper()
+    if not isinstance(raw_status, str) or val_status not in VALID_SEMANTIC_VALIDATION_STATUSES:
+        errors.append(f"Invalid validation_status '{raw_status}'.")
+
+    bool_fields = (
+        "subject_matches_trainee",
+        "explicit_intent",
+        "conditional",
+        "negated",
+        "third_party_statement",
+        "requires_clarification",
+    )
+    parsed_bools: Dict[str, bool] = {}
+    for bf in bool_fields:
+        val = data.get(bf)
+        if not isinstance(val, bool):
+            errors.append(f"Field '{bf}' must be a boolean, got {type(val).__name__}.")
+        else:
+            parsed_bools[bf] = val
+
+    supp = data.get("supporting_quote")
+    if not isinstance(supp, str):
+        errors.append("Field 'supporting_quote' must be a string.")
+        supp_s = ""
+    else:
+        supp_s = supp.strip()
+
+    contra = data.get("contradictory_quote")
+    if not isinstance(contra, str):
+        errors.append("Field 'contradictory_quote' must be a string.")
+        contra_s = ""
+    else:
+        contra_s = contra.strip()
+
+    expl = data.get("concise_explanation")
+    if not isinstance(expl, str) or not expl.strip():
+        errors.append("Field 'concise_explanation' must be a non-empty string.")
+        expl_s = ""
+    else:
+        expl_s = expl.strip()[:400]
+
+    if not errors and val_status == "SUPPORTED" and not supp_s:
+        errors.append("validation_status='SUPPORTED' requires a non-empty verbatim supporting_quote.")
+
+    if errors:
+        return None, errors
+
+    return SemanticIntentValidationResult(
+        intent=intent,
+        subject_matches_trainee=parsed_bools["subject_matches_trainee"],
+        explicit_intent=parsed_bools["explicit_intent"],
+        conditional=parsed_bools["conditional"],
+        negated=parsed_bools["negated"],
+        third_party_statement=parsed_bools["third_party_statement"],
+        supporting_quote=supp_s,
+        contradictory_quote=contra_s,
+        validation_status=val_status,
+        requires_clarification=parsed_bools["requires_clarification"],
+        concise_explanation=expl_s,
+    ), []
+

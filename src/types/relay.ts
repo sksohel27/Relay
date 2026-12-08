@@ -32,9 +32,24 @@ export interface HealthResponse {
   text_model: string;
   fallback_model?: string;
   ocr_model: string;
+  planner_model?: string;
+  extractor_model?: string;
+  drafter_model?: string;
   text_model_ready: boolean;
   fallback_model_ready?: boolean;
   ocr_model_ready: boolean;
+  planner_model_ready?: boolean;
+  extractor_model_ready?: boolean;
+  drafter_model_ready?: boolean;
+  model_verification_status?: string;
+  applied_models?: Record<string, string>;
+  saved_preferences?: Record<string, string>;
+  verified_configuration?: Record<string, string>;
+  effective_configuration?: Record<string, string>;
+  pending_configuration?: Record<string, string>;
+  active_job_configuration?: Record<string, Record<string, unknown>>;
+  unverified_preferences?: Record<string, string>;
+  model_validation_errors?: string[];
   think_mode?: boolean;
   cloud_enabled: boolean;
   auto_send_enabled: boolean;
@@ -132,6 +147,11 @@ export interface AvailableVendorBatch {
   fee_per_trainee_paise: number;
   certification_offered: number;
   certification_fee_paise: number;
+  cert_exam_date?: string | null;
+  eligibility_status?: 'ELIGIBLE' | 'ELIGIBLE_WITH_SPLIT' | 'CONDITIONAL' | 'INELIGIBLE' | 'REQUIRES_CLARIFICATION' | string;
+  eligible_for_single_switch?: boolean;
+  eligibility_reasons?: string[];
+  soft_warnings?: string[];
 }
 
 export interface RequirementRevision {
@@ -188,13 +208,32 @@ export interface PayerBreakdown {
   display?: string;
 }
 
+export interface JobProgressMeta {
+  stage?: string;
+  detail?: string;
+  pct?: number;
+  completed_stages?: string[];
+  elapsed_ms?: number;
+  model_id?: string | null;
+  cache_hit?: boolean;
+  inference_mode?: string | null;
+  budget?: {
+    max_calls?: number;
+    calls_used?: number;
+    max_repairs?: number;
+    repairs_used?: number;
+    elapsed_sec?: number;
+  };
+}
+
 export interface ProcessingJob {
   id: string;
   project_id: number | null;
   job_type: string;
-  status: 'QUEUED' | 'IN_PROGRESS' | 'COMPLETED' | 'FAILED_RETRYABLE' | 'FAILED_PERMANENT' | string;
+  status: 'QUEUED' | 'IN_PROGRESS' | 'COMPLETED' | 'FAILED_RETRYABLE' | 'FAILED_PERMANENT' | 'CANCELLED' | string;
   progress_pct: number;
   current_step: string;
+  progress?: JobProgressMeta | null;
   next_required_action?: string | null;
   request_idempotency_key?: string | null;
   caller_idempotency_key?: string | null;
@@ -235,6 +274,20 @@ export interface RunLogItem {
   summary: Record<string, unknown>;
 }
 
+export interface PlanReadiness {
+  requirement_completeness?: string;
+  vendor_skill_feasibility?: string;
+  capacity_feasibility?: string;
+  schedule_feasibility?: string;
+  certification_feasibility?: string;
+  payer_feasibility?: string;
+  consent_completeness?: string;
+  financial_authorization?: string;
+  overall_readiness?: string;
+  provisional_feasibility?: string;
+  blocking_reasons?: string[];
+}
+
 export interface PlanVersionSummary {
   id: number;
   project_id?: number;
@@ -243,6 +296,9 @@ export interface PlanVersionSummary {
   feasibility_status: string;
   content_hash: string;
   headcount: number | null;
+  headcount_status?: string;
+  headcount_qualification?: 'EXACT' | 'APPROXIMATE' | 'RANGE' | 'UNKNOWN' | string;
+  readiness?: PlanReadiness;
   delivery_mode?: string;
   location?: string;
   start_date: string | null;
@@ -264,7 +320,10 @@ export interface PlanTrackItem {
   training_track_id?: number;
   skill: string;
   payer: string;
-  certification_required: number | boolean;
+  certification_required: number | boolean | null;
+  certification_status?: string;
+  certification_scope?: string;
+  requirement_scope?: string;
   delivery_mode?: string;
   batch_code?: string;
   vendor_code?: string;

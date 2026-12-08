@@ -72,6 +72,7 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showPolicy, setShowPolicy] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [validationError, setValidationError] = useState<string | null>(null);
   const [restartKeys, setRestartKeys] = useState<string[]>([]);
 
   const [busy, setBusy] = useState(false);
@@ -172,6 +173,7 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
         }
       }
       const res = await relayApi.updateSettings(patch);
+      setValidationError(null);
       setWarnings(Array.isArray(res.warnings) ? res.warnings : []);
       setRestartKeys(Array.isArray(res.restart_required_keys) ? res.restart_required_keys : []);
       const count = Array.isArray(res.changed_keys) ? res.changed_keys.length : 0;
@@ -183,7 +185,9 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
       await loadSettings();
       onRefreshGlobal();
     } catch (e) {
-      onNotify((e as Error).message, 'err');
+      const msg = (e as Error).message;
+      setValidationError(msg);
+      onNotify(msg, 'err');
     } finally {
       setBusy(false);
     }
@@ -372,6 +376,14 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
           />
         )}
         {meta.description && <p className="text-[11px] text-[#666666]">{meta.description}</p>}
+        {(meta.min !== undefined || meta.max !== undefined || meta.default !== undefined) && (
+          <p className="text-[10px] font-mono text-[#666666]">
+            {meta.min !== undefined && meta.max !== undefined ? `Range: ${meta.min}–${meta.max}` : ''}
+            {meta.default !== undefined && meta.default !== null
+              ? `${meta.min !== undefined && meta.max !== undefined ? ' · ' : ''}Recommended: ${String(meta.default)}`
+              : ''}
+          </p>
+        )}
         {meta.low_memory_note && (
           <p className="text-[10px] text-[#A34E00]">{meta.low_memory_note}</p>
         )}
@@ -390,9 +402,10 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
               Hardware &amp; Local Ollama Runtime
             </h2>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              disabled={loadingModels}
               onClick={() => {
                 void loadSettings();
                 void loadModels();
@@ -401,7 +414,7 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
               className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] rounded cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingModels ? 'animate-spin' : ''}`} />
-              Refresh Status
+              Test Ollama Connection
             </button>
             <button
               type="button"
@@ -409,7 +422,7 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
               onClick={() => void handleUnload()}
               className="btn-secondary px-3 py-1.5 text-[12px] rounded cursor-pointer"
             >
-              Unload Active Model
+              Unload Current Model
             </button>
           </div>
         </div>
@@ -500,7 +513,7 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
             className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] rounded cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingModels ? 'animate-spin' : ''}`} />
-            Refresh Models
+            Refresh Installed Models
           </button>
         </div>
 
@@ -609,117 +622,315 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
           </table>
         </div>
 
-        {/* Model Assignments */}
+        {/* Model Assignments (Native <select> dropdowns populated from live Ollama discovery) */}
         <div className="pt-2 space-y-3">
-          <h3 className="text-[12px] font-bold uppercase tracking-wider text-[#303030]">
-            Model Assignments
-          </h3>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-[12px]">
-            <div>
-              <label htmlFor="assign-text" className="block text-[11px] font-semibold uppercase tracking-wider text-[#666666] mb-1">
-                Primary Text Model
-              </label>
-              <input
-                id="assign-text"
-                list="relay-text-models"
-                type="text"
-                value={String(form.text_model ?? 'qwen3:4b')}
-                onChange={(e) => setField('text_model', e.target.value)}
-                className="relay-input w-full h-9 font-mono text-[12px]"
-              />
-              <datalist id="relay-text-models">
-                {textCompatible.map((m) => (
-                  <option key={m.name} value={m.name} />
-                ))}
-              </datalist>
-            </div>
-            <div>
-              <label htmlFor="assign-ocr" className="block text-[11px] font-semibold uppercase tracking-wider text-[#666666] mb-1">
-                OCR / Vision Model
-              </label>
-              <input
-                id="assign-ocr"
-                list="relay-ocr-models"
-                type="text"
-                value={String(form.ocr_model ?? 'glm-ocr:q8_0')}
-                onChange={(e) => setField('ocr_model', e.target.value)}
-                className="relay-input w-full h-9 font-mono text-[12px]"
-              />
-              <datalist id="relay-ocr-models">
-                {ocrCompatible.map((m) => (
-                  <option key={m.name} value={m.name} />
-                ))}
-              </datalist>
-            </div>
-            <div>
-              <label htmlFor="assign-fallback" className="block text-[11px] font-semibold uppercase tracking-wider text-[#666666] mb-1">
-                Fallback Text Model (Optional)
-              </label>
-              <input
-                id="assign-fallback"
-                list="relay-text-models"
-                type="text"
-                value={String(form.fallback_model ?? '')}
-                onChange={(e) => setField('fallback_model', e.target.value)}
-                placeholder="None (optional)"
-                className="relay-input w-full h-9 font-mono text-[12px]"
-              />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-[12px] font-bold uppercase tracking-wider text-[#303030]">
+              Model Assignments
+            </h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={testingModel !== null || ollamaStatus !== 'online' || !String(form.text_model || '').trim()}
+                onClick={() => void handleTestModel(String(form.text_model || ''), 'text')}
+                className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] rounded cursor-pointer"
+              >
+                <Play className="w-3 h-3" />
+                {testingModel === String(form.text_model || '') ? 'Testing Text...' : 'Test Selected Text Model'}
+              </button>
+              <button
+                type="button"
+                disabled={testingModel !== null || ollamaStatus !== 'online' || !String(form.ocr_model || '').trim()}
+                onClick={() => void handleTestModel(String(form.ocr_model || ''), 'ocr')}
+                className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] rounded cursor-pointer"
+              >
+                <Play className="w-3 h-3" />
+                {testingModel === String(form.ocr_model || '') ? 'Testing OCR...' : 'Test Selected OCR Model'}
+              </button>
+              <span className="font-mono text-[11px] text-[#666666]">
+                Status:{' '}
+                <span
+                  className={
+                    health?.model_verification_status === 'VERIFIED_ONLINE'
+                      ? 'text-[#16843A] font-semibold'
+                      : 'text-[#B45309] font-semibold'
+                  }
+                >
+                  {String(
+                    health?.model_verification_status ||
+                      config.model_verification_status ||
+                      (ollamaStatus === 'online' ? 'VERIFIED_ONLINE' : 'OFFLINE_UNVERIFIED'),
+                  )}
+                </span>
+              </span>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-[12px] pt-1">
-            <div>
-              <label htmlFor="assign-planner" className="block text-[11px] uppercase tracking-wider text-[#666666] mb-1">
-                Planner Override (optional)
-              </label>
-              <input
-                id="assign-planner"
-                list="relay-text-models"
-                type="text"
-                value={String(form.planner_model ?? '')}
-                onChange={(e) => setField('planner_model', e.target.value)}
-                placeholder="Inherits primary text model"
-                className="relay-input w-full h-8 font-mono text-[12px]"
-              />
+          {validationError && (
+            <div className="p-3 bg-[#FEF2F2] border border-[#FECACA] rounded text-[12px] text-[#C62828] flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">Model / Settings Validation Rejected</div>
+                <div className="text-[11px] mt-0.5">{validationError}</div>
+              </div>
             </div>
-            <div>
-              <label htmlFor="assign-extractor" className="block text-[11px] uppercase tracking-wider text-[#666666] mb-1">
-                Extractor Override (optional)
-              </label>
-              <input
-                id="assign-extractor"
-                list="relay-text-models"
-                type="text"
-                value={String(form.extractor_model ?? '')}
-                onChange={(e) => setField('extractor_model', e.target.value)}
-                placeholder="Inherits primary text model"
-                className="relay-input w-full h-8 font-mono text-[12px]"
-              />
-            </div>
-            <div>
-              <label htmlFor="assign-drafter" className="block text-[11px] uppercase tracking-wider text-[#666666] mb-1">
-                Drafter Override (optional)
-              </label>
-              <input
-                id="assign-drafter"
-                list="relay-text-models"
-                type="text"
-                value={String(form.drafter_model ?? '')}
-                onChange={(e) => setField('drafter_model', e.target.value)}
-                placeholder="Inherits primary text model"
-                className="relay-input w-full h-8 font-mono text-[12px]"
-              />
-            </div>
-          </div>
+          )}
+
+          {(() => {
+            const unverified = (config.unverified_preferences || health?.unverified_preferences || {}) as Record<
+              string,
+              string
+            >;
+            const effective = (config.effective_configuration ||
+              health?.effective_configuration ||
+              config.applied_models ||
+              health?.applied_models ||
+              {}) as Record<string, string>;
+            const entries = Object.entries(unverified).filter(([, v]) => Boolean(v));
+            const valErrors = Array.isArray(health?.model_validation_errors)
+              ? health.model_validation_errors
+              : [];
+            return (
+              <>
+                {valErrors.length > 0 && ollamaStatus === 'online' && (
+                  <div className="p-3 bg-[#FEF2F2] border border-[#FECACA] rounded text-[12px] text-[#C62828] space-y-1">
+                    <div className="font-semibold">Missing or Incompatible Configured Model(s)</div>
+                    <ul className="list-disc list-inside text-[11px] space-y-0.5">
+                      {valErrors.map((errMsg, idx) => (
+                        <li key={`mve-${idx}`}>{errMsg}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {entries.length > 0 && (
+                  <div className="p-3 bg-[#FFF8EB] border border-[#F59E0B] rounded text-[12px] text-[#92400E] space-y-1">
+                    <div className="font-semibold">
+                      Pending Unverified Preferences (Ollama {ollamaStatus} — NOT used for inference)
+                    </div>
+                    <div className="text-[11px]">
+                      Saved offline preferences stay isolated from the effective verified runtime configuration until Ollama confirms availability:
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono text-[11px]">
+                      <div>
+                        <span className="font-semibold">Pending preference(s):</span>{' '}
+                        {entries.map(([k, v]) => `${k}=${v}`).join(', ')}
+                      </div>
+                      <div>
+                        <span className="font-semibold">Effective verified runtime:</span>{' '}
+                        {entries.map(([k]) => `${k}=${effective[k] || '(none)'}`).join(', ')}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+
+          {(() => {
+            const renderModelSelect = ({
+              id,
+              fieldKey,
+              compatibleList,
+              emptyOptionLabel,
+              compact,
+            }: {
+              id: string;
+              fieldKey: string;
+              compatibleList: DiscoveredModel[];
+              emptyOptionLabel?: string;
+              compact?: boolean;
+            }) => {
+              const currentVal = String(form[fieldKey] ?? '');
+              const isInstalledCompatible =
+                !currentVal ||
+                compatibleList.some(
+                  (m) => m.name === currentVal || (!currentVal.includes(':') && m.name === `${currentVal}:latest`),
+                );
+              const missingLabel =
+                ollamaStatus === 'online'
+                  ? `${currentVal} (missing / incompatible)`
+                  : `${currentVal} (saved — Ollama offline)`;
+              return (
+                <select
+                  id={id}
+                  value={currentVal}
+                  onChange={(e) => setField(fieldKey, e.target.value)}
+                  className={`relay-input w-full ${compact ? 'h-8' : 'h-9'} py-0 font-mono text-[12px] cursor-pointer`}
+                >
+                  {emptyOptionLabel !== undefined && <option value="">{emptyOptionLabel}</option>}
+                  {currentVal && !isInstalledCompatible && (
+                    <option value={currentVal}>{missingLabel}</option>
+                  )}
+                  {compatibleList.map((m) => (
+                    <option key={m.name} value={m.name}>
+                      {m.name} ({m.size_gb} GB{m.quantization_level ? ` · ${m.quantization_level}` : ''}
+                      {m.loaded ? ' · loaded' : ''})
+                    </option>
+                  ))}
+                </select>
+              );
+            };
+
+            return (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-[12px]">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="assign-text"
+                        className="block text-[11px] font-semibold uppercase tracking-wider text-[#666666]"
+                      >
+                        Primary Text Model
+                      </label>
+                      <span
+                        className={`font-mono text-[10px] ${health?.text_model_ready ? 'text-[#16843A]' : 'text-[#B45309]'}`}
+                      >
+                        {health?.text_model_ready ? 'ready' : ollamaStatus === 'online' ? 'unavailable' : 'unverified'}
+                      </span>
+                    </div>
+                    {renderModelSelect({
+                      id: 'assign-text',
+                      fieldKey: 'text_model',
+                      compatibleList: textCompatible,
+                    })}
+                    {testResults[String(form.text_model || '')] && (
+                      <div
+                        className={`text-[10px] font-mono mt-1 ${
+                          testResults[String(form.text_model || '')].ok ? 'text-[#16843A]' : 'text-[#C62828]'
+                        }`}
+                      >
+                        {testResults[String(form.text_model || '')].msg}
+                      </div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="assign-ocr"
+                        className="block text-[11px] font-semibold uppercase tracking-wider text-[#666666]"
+                      >
+                        OCR / Vision Model
+                      </label>
+                      <span
+                        className={`font-mono text-[10px] ${health?.ocr_model_ready ? 'text-[#16843A]' : 'text-[#B45309]'}`}
+                      >
+                        {health?.ocr_model_ready ? 'ready' : ollamaStatus === 'online' ? 'unavailable' : 'unverified'}
+                      </span>
+                    </div>
+                    {renderModelSelect({
+                      id: 'assign-ocr',
+                      fieldKey: 'ocr_model',
+                      compatibleList: ocrCompatible,
+                    })}
+                    {testResults[String(form.ocr_model || '')] && (
+                      <div
+                        className={`text-[10px] font-mono mt-1 ${
+                          testResults[String(form.ocr_model || '')].ok ? 'text-[#16843A]' : 'text-[#C62828]'
+                        }`}
+                      >
+                        {testResults[String(form.ocr_model || '')].msg}
+                      </div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="assign-fallback"
+                        className="block text-[11px] font-semibold uppercase tracking-wider text-[#666666]"
+                      >
+                        Fallback Text Model (Optional)
+                      </label>
+                      {Boolean(form.fallback_model) && (
+                        <span
+                          className={`font-mono text-[10px] ${health?.fallback_model_ready ? 'text-[#16843A]' : 'text-[#B45309]'}`}
+                        >
+                          {health?.fallback_model_ready
+                            ? 'ready'
+                            : ollamaStatus === 'online'
+                              ? 'unavailable'
+                              : 'unverified'}
+                        </span>
+                      )}
+                    </div>
+                    {renderModelSelect({
+                      id: 'assign-fallback',
+                      fieldKey: 'fallback_model',
+                      compatibleList: textCompatible,
+                      emptyOptionLabel: 'None — Disabled',
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-[12px] pt-1">
+                  <div>
+                    <label
+                      htmlFor="assign-planner"
+                      className="block text-[11px] uppercase tracking-wider text-[#666666] mb-1"
+                    >
+                      Planner Override (optional)
+                    </label>
+                    {renderModelSelect({
+                      id: 'assign-planner',
+                      fieldKey: 'planner_model',
+                      compatibleList: textCompatible,
+                      emptyOptionLabel: 'Use Primary Model',
+                      compact: true,
+                    })}
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="assign-extractor"
+                      className="block text-[11px] uppercase tracking-wider text-[#666666] mb-1"
+                    >
+                      Extractor Override (optional)
+                    </label>
+                    {renderModelSelect({
+                      id: 'assign-extractor',
+                      fieldKey: 'extractor_model',
+                      compatibleList: textCompatible,
+                      emptyOptionLabel: 'Use Primary Model',
+                      compact: true,
+                    })}
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="assign-drafter"
+                      className="block text-[11px] uppercase tracking-wider text-[#666666] mb-1"
+                    >
+                      Drafter Override (optional)
+                    </label>
+                    {renderModelSelect({
+                      id: 'assign-drafter',
+                      fieldKey: 'drafter_model',
+                      compatibleList: textCompatible,
+                      emptyOptionLabel: 'Use Primary Model',
+                      compact: true,
+                    })}
+                  </div>
+                </div>
+              </>
+            );
+          })()}
         </div>
       </section>
 
       {/* Resource Presets */}
       <section className="relay-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#DDDDDD]">
-          <h2 className="font-display text-[15px] font-bold text-[#303030] heading-accent">
-            Resource Presets
-          </h2>
+          <div className="flex items-center gap-3">
+            <h2 className="font-display text-[15px] font-bold text-[#303030] heading-accent">
+              Resource Presets
+            </h2>
+            <span
+              className={`font-mono text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                activePreset === 'custom'
+                  ? 'border-[#F59E0B] bg-[#FFF8EB] text-[#92400E]'
+                  : 'border-[#DDDDDD] bg-[#F5F5F5] text-[#303030]'
+              }`}
+            >
+              Active profile: {activePreset === 'custom' ? 'Custom' : activePreset.replace(/_/g, ' ')}
+            </span>
+          </div>
           <span className="text-[11px] text-[#666666]">
             Adjusts performance parameters without changing your selected models.
           </span>
@@ -863,7 +1074,7 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
             className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] rounded cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            Reset to Recommended (Keep Models)
+            Reset to Recommended Parameters
           </button>
           <div className="flex items-center gap-2">
             <button
@@ -881,7 +1092,7 @@ export function SettingsPage({ health, onRefreshGlobal, onNotify }: SettingsPage
               className="btn-brand inline-flex items-center gap-1.5 px-4 py-1.5 text-[12px] rounded cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
-              Save &amp; Persist
+              Save &amp; Apply Configuration
             </button>
           </div>
         </div>

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, X } from 'lucide-react';
 import { formatStageLabel, type ProcessingJob } from '../types/relay';
 
@@ -8,14 +9,46 @@ interface JobProgressBarProps {
   onRetry?: () => void;
 }
 
+function formatElapsed(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0s';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const m = Math.floor(secs / 60);
+  const s = Math.round(secs % 60);
+  return `${m}m ${s}s`;
+}
+
 export function JobProgressBar({ job, deduplicated, onDismiss, onRetry }: JobProgressBarProps) {
+  const isRunning = job?.status === 'QUEUED' || job?.status === 'IN_PROGRESS';
+  const [liveElapsedMs, setLiveElapsedMs] = useState<number>(0);
+
+  useEffect(() => {
+    if (!job || !isRunning) return;
+    const baseMs = typeof job.progress?.elapsed_ms === 'number' ? job.progress.elapsed_ms : 0;
+    const anchor = Date.now() - baseMs;
+    setLiveElapsedMs(baseMs);
+    const id = window.setInterval(() => {
+      setLiveElapsedMs(Date.now() - anchor);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [job?.id, isRunning, job?.progress?.elapsed_ms]);
+
   if (!job) return null;
 
-  const isRunning = job.status === 'QUEUED' || job.status === 'IN_PROGRESS';
   const isDone = job.status === 'COMPLETED';
   const isInterrupted = job.error_category === 'INTERRUPTED_ON_RESTART';
   const isFailed = job.status === 'FAILED_RETRYABLE' || job.status === 'FAILED_PERMANENT';
-  const pct = Math.max(5, Math.min(100, Number(job.progress_pct || 0)));
+  const pct = Math.max(5, Math.min(100, Number(job.progress?.pct ?? job.progress_pct ?? 0)));
+  const meta = job.progress;
+  const elapsedDisplay = isRunning
+    ? formatElapsed(Math.max(liveElapsedMs, Number(meta?.elapsed_ms ?? 0)))
+    : typeof meta?.elapsed_ms === 'number'
+      ? formatElapsed(meta.elapsed_ms)
+      : null;
+  const stageLabel = meta?.stage && isRunning ? formatStageLabel(meta.stage) : null;
+  const callsUsed = meta?.budget?.calls_used;
+  const completedCount = Array.isArray(meta?.completed_stages) ? meta.completed_stages.length : 0;
 
   const toneBox = isFailed
     ? 'bg-red-50 border-red-200 text-red-900'
@@ -33,6 +66,12 @@ export function JobProgressBar({ job, deduplicated, onDismiss, onRetry }: JobPro
           <span className="font-mono font-medium">
             {isInterrupted ? 'INTERRUPTED' : formatStageLabel(job.status)}
           </span>
+          {stageLabel && (
+            <>
+              <span className="opacity-40">·</span>
+              <span className="font-mono text-[11px] text-blue-800">{stageLabel}</span>
+            </>
+          )}
           <span className="opacity-40">·</span>
           <span className="truncate">{job.current_step || job.job_type}</span>
           {deduplicated && (
@@ -40,8 +79,21 @@ export function JobProgressBar({ job, deduplicated, onDismiss, onRetry }: JobPro
           )}
         </div>
         <div className="flex items-center gap-2 font-mono text-[11px] shrink-0 tabular-nums">
-          <span className="opacity-70">{job.id}</span>
-          <span>{pct}%</span>
+          {meta?.model_id && (
+            <span className="opacity-75 hidden sm:inline">
+              {meta.model_id}
+              {meta.cache_hit ? ' (cached)' : meta.inference_mode === 'deterministic_fallback' ? ' (fallback)' : ''}
+            </span>
+          )}
+          {typeof callsUsed === 'number' && callsUsed > 0 && (
+            <span className="opacity-70">{callsUsed} call{callsUsed === 1 ? '' : 's'}</span>
+          )}
+          {completedCount > 0 && isRunning && (
+            <span className="opacity-70">{completedCount} step{completedCount === 1 ? '' : 's'} done</span>
+          )}
+          {elapsedDisplay && <span className="opacity-80">{elapsedDisplay}</span>}
+          <span className="opacity-60">{job.id}</span>
+          <span className="font-semibold">{pct}%</span>
           {isFailed && onRetry && job.status === 'FAILED_RETRYABLE' && (
             <button
               type="button"

@@ -134,12 +134,25 @@ def invoke_and_validate(
     max_output_tokens_override: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run local Ollama structured call with bounded JSON/schema/evidence repair loop."""
-    retries_allowed = model_manager.config.max_retries if max_retries is None else max_retries
+    retries_allowed = model_manager.active_config.max_retries if max_retries is None else max_retries
     validation_log: List[Dict[str, Any]] = []
     current_user_prompt = user_prompt
     total_ms = 0
     retry_count = 0
     last_resp: Dict[str, Any] = {}
+    last_raw_content: Optional[str] = None
+
+    def _can_retry(attempt_idx: int, raw_content: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+        if attempt_idx >= retries_allowed:
+            return False, None
+        if raw_content is not None and last_raw_content is not None and raw_content.strip() == last_raw_content.strip():
+            return False, "Repeated identical invalid model output; skipping redundant retry."
+        jb = model_manager.active_budget
+        if jb is not None:
+            ok_r, msg_r = jb.consume_repair()
+            if not ok_r:
+                return False, msg_r
+        return True, None
 
     for attempt in range(retries_allowed + 1):
         resp = model_manager.chat_structured(
@@ -173,7 +186,7 @@ def invoke_and_validate(
                 "parsed": None,
                 "error_category": resp.get("error_category", "MODEL_ERROR"),
                 "error_message": resp.get("error_message", "Local model invocation failed."),
-                "model_id": resp.get("model_id", model_manager.config.text_model),
+                "model_id": resp.get("model_id", model_manager.active_config.text_model),
                 "model_digest": resp.get("model_digest", ""),
                 "retry_count": retry_count,
                 "duration_ms": total_ms,
@@ -182,18 +195,22 @@ def invoke_and_validate(
                 "validation_results": validation_log,
             }
 
+        raw_content = str(resp.get("content") or "")
+
         if resp.get("output_truncated"):
             err_msg = "Model output truncated (hit max_output_tokens)."
             validation_log.append({"attempt": attempt + 1, "stage": "truncation_check", "passed": False, "message": err_msg})
-            if attempt < retries_allowed:
+            can_r, stop_reason = _can_retry(attempt, raw_content)
+            if can_r:
+                last_raw_content = raw_content
                 retry_count += 1
-                current_user_prompt = user_prompt + "\n\nCORRECTION: Your previous output was truncated. Return concise JSON fitting strictly within the token budget."
+                current_user_prompt = user_prompt + "\n\nCORRECTION: Output truncated. Return concise valid JSON strictly within token budget."
                 continue
             return {
                 "ok": False,
                 "parsed": None,
                 "error_category": "OUTPUT_TRUNCATED",
-                "error_message": err_msg,
+                "error_message": f"{err_msg} ({stop_reason})" if stop_reason else err_msg,
                 "model_id": resp.get("model_id"),
                 "model_digest": resp.get("model_digest", ""),
                 "retry_count": retry_count,
@@ -203,10 +220,12 @@ def invoke_and_validate(
                 "validation_results": validation_log,
             }
 
-        parsed_json, json_err = parse_json_strict(str(resp.get("content") or ""))
+        parsed_json, json_err = parse_json_strict(raw_content)
         if json_err:
             validation_log.append({"attempt": attempt + 1, "stage": "json_parse", "passed": False, "message": json_err})
-            if attempt < retries_allowed:
+            can_r, stop_reason = _can_retry(attempt, raw_content)
+            if can_r:
+                last_raw_content = raw_content
                 retry_count += 1
                 current_user_prompt = user_prompt + f"\n\nVALIDATION FEEDBACK: {json_err} Output ONLY valid JSON matching the schema."
                 continue
@@ -215,7 +234,7 @@ def invoke_and_validate(
                 "ok": False,
                 "parsed": None,
                 "error_category": err_cat,
-                "error_message": json_err,
+                "error_message": f"{json_err} ({stop_reason})" if stop_reason else json_err,
                 "model_id": resp.get("model_id"),
                 "model_digest": resp.get("model_digest", ""),
                 "retry_count": retry_count,
@@ -228,7 +247,9 @@ def invoke_and_validate(
         obj, schema_errs = validator_fn(parsed_json)
         if schema_errs or obj is None:
             validation_log.append({"attempt": attempt + 1, "stage": "schema_validation", "passed": False, "errors": schema_errs[:8]})
-            if attempt < retries_allowed:
+            can_r, stop_reason = _can_retry(attempt, raw_content)
+            if can_r:
+                last_raw_content = raw_content
                 retry_count += 1
                 feedback = "; ".join(schema_errs[:5])
                 current_user_prompt = user_prompt + f"\n\nSCHEMA VALIDATION ERRORS: {feedback}. Fix and return valid JSON."
@@ -237,7 +258,7 @@ def invoke_and_validate(
                 "ok": False,
                 "parsed": None,
                 "error_category": "SCHEMA_VALIDATION_FAILED",
-                "error_message": "; ".join(schema_errs[:5]),
+                "error_message": "; ".join(schema_errs[:5]) + (f" ({stop_reason})" if stop_reason else ""),
                 "model_id": resp.get("model_id"),
                 "model_digest": resp.get("model_digest", ""),
                 "retry_count": retry_count,
@@ -258,17 +279,19 @@ def invoke_and_validate(
                 "errors": hard_evidence_errs[:8],
                 "warnings": soft_warnings[:8],
             })
-            if hard_evidence_errs and attempt < retries_allowed:
-                retry_count += 1
-                feedback = "; ".join(hard_evidence_errs[:4])
-                current_user_prompt = user_prompt + f"\n\nUNSUPPORTED OUTPUT REJECTED: {feedback}. Only extract facts supported by verbatim quotes from the source."
-                continue
             if hard_evidence_errs:
+                can_r, stop_reason = _can_retry(attempt, raw_content)
+                if can_r:
+                    last_raw_content = raw_content
+                    retry_count += 1
+                    feedback = "; ".join(hard_evidence_errs[:4])
+                    current_user_prompt = user_prompt + f"\n\nUNSUPPORTED OUTPUT REJECTED: {feedback}. Only extract facts supported by verbatim quotes from the source."
+                    continue
                 return {
                     "ok": False,
                     "parsed": obj,
                     "error_category": "UNSUPPORTED_OUTPUT",
-                    "error_message": "; ".join(hard_evidence_errs[:5]),
+                    "error_message": "; ".join(hard_evidence_errs[:5]) + (f" ({stop_reason})" if stop_reason else ""),
                     "warnings": soft_warnings,
                     "model_id": resp.get("model_id"),
                     "model_digest": resp.get("model_digest", ""),
@@ -292,6 +315,9 @@ def invoke_and_validate(
             "thinking_enabled": bool(resp.get("thinking_enabled", False)),
             "think_mode_sent": resp.get("think_mode_sent"),
             "load_duration_ms": resp.get("load_duration_ms", 0),
+            "prompt_eval_duration_ms": resp.get("prompt_eval_duration_ms", 0),
+            "eval_duration_ms": resp.get("eval_duration_ms", 0),
+            "total_duration_ms": resp.get("total_duration_ms", 0),
             "prompt_truncated_warning": bool(resp.get("prompt_truncated_warning", False)),
             "oom_recovered": bool(resp.get("oom_recovered", False)),
             "params_used": resp.get("params_used") or {},

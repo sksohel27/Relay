@@ -404,7 +404,11 @@ export function OverviewPage({
                     {tr.ineligible_count}
                   </td>
                   <td className="px-5 py-3 text-right font-mono tabular-nums text-[#303030]">
-                    {tr.certification_required ? tr.certified_count : 'N/A'}
+                    {tr.certification_required === null || tr.certification_required === undefined
+                      ? 'Pending'
+                      : tr.certification_required
+                      ? tr.certified_count
+                      : 'N/A'}
                   </td>
                 </tr>
               ))}

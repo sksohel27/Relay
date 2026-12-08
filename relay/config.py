@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import platform
@@ -22,6 +23,15 @@ MIGRATIONS_DIR = ROOT_DIR / "relay" / "migrations"
 DEFAULT_ENV_FILE = ROOT_DIR / ".env"
 _ENV_LOADED_PATH: str | None = None
 _DOTENV_SET_KEYS: set[str] = set()
+_DOTENV_VALUES: Dict[str, str] = {}
+MODEL_SLOT_KEYS: Tuple[str, ...] = (
+    "text_model",
+    "ocr_model",
+    "fallback_model",
+    "planner_model",
+    "extractor_model",
+    "drafter_model",
+)
 
 # Canonical defaults tuned for local Windows/Linux 8 GB RAM laptops
 DEFAULT_TEXT_MODEL = "qwen3:4b"
@@ -408,9 +418,13 @@ def load_dotenv_file(env_path: Path | None = None, *, override: bool = False) ->
                 continue
             if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
                 val = val[1:-1]
+            # Skip blank KEY= placeholders (e.g., copied from .env.example) so code defaults stay intact
+            if val == "" and not override:
+                continue
             if override or key not in os.environ:
                 os.environ[key] = val
                 _DOTENV_SET_KEYS.add(key)
+                _DOTENV_VALUES[key] = val
         _ENV_LOADED_PATH = str(target)
         return target
     except OSError:
@@ -418,8 +432,12 @@ def load_dotenv_file(env_path: Path | None = None, *, override: bool = False) ->
 
 
 def is_explicit_os_env(env_key: str) -> bool:
-    """True when `env_key` was supplied explicitly via process environment (not loaded from .env)."""
-    return env_key in os.environ and env_key not in _DOTENV_SET_KEYS
+    """True when `env_key` was supplied explicitly via process environment (not merely seeded from .env)."""
+    if env_key not in os.environ:
+        return False
+    if env_key in _DOTENV_SET_KEYS and env_key in _DOTENV_VALUES and os.environ.get(env_key) == _DOTENV_VALUES[env_key]:
+        return False
+    return True
 
 
 def normalize_hardware_mode(raw: str | None) -> str:
@@ -802,6 +820,8 @@ class RelayConfig:
     backend_host: str = field(default_factory=lambda: os.environ.get("RELAY_BACKEND_HOST", "127.0.0.1"))
     backend_port: int = field(default_factory=lambda: _env_int("RELAY_BACKEND_PORT", 8000))
     timezone: str = field(default_factory=lambda: os.environ.get("RELAY_TIMEZONE", "Asia/Kolkata"))
+    applied_verified_models: Dict[str, str] = field(default_factory=dict)
+    unverified_model_preferences: Dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.hardware_mode = normalize_hardware_mode(self.hardware_mode)
@@ -816,20 +836,50 @@ class RelayConfig:
         self.cloud_enabled = False if not _env_bool("CLOUD_ENABLED", False) else self.cloud_enabled
         if self.resource_preset not in {"low_memory", "balanced", "higher_accuracy", "custom"}:
             self.resource_preset = "custom"
+        if not self.applied_verified_models:
+            self.applied_verified_models = self.model_slots_dict()
+
+    def snapshot(self) -> "RelayConfig":
+        """Return an immutable deep copy of this configuration for pinning to an active job."""
+        return copy.deepcopy(self)
+
+    def model_slots_dict(self) -> Dict[str, str]:
+        return {k: str(getattr(self, k, "") or "") for k in MODEL_SLOT_KEYS}
+
+    def applied_models_dict(self) -> Dict[str, str]:
+        base = self.model_slots_dict()
+        if isinstance(self.applied_verified_models, dict) and self.applied_verified_models:
+            return {k: str(self.applied_verified_models.get(k, base[k]) or "") for k in MODEL_SLOT_KEYS}
+        return base
+
+    def effective_models_dict(self) -> Dict[str, str]:
+        """Effective models actually used for inference: never substitutes unverified offline preferences."""
+        saved = self.model_slots_dict()
+        verified = self.applied_models_dict()
+        unverified = self.unverified_model_preferences or {}
+        return {
+            k: (verified.get(k, "") if k in unverified else saved.get(k, ""))
+            for k in MODEL_SLOT_KEYS
+        }
+
+    def effective_fallback_model(self) -> str:
+        """Return the effective verified fallback text model (empty when disabled or unverified)."""
+        return self.effective_models_dict().get("fallback_model", "")
 
     def model_for_task(self, task_name: str, explicit_override: Optional[str] = None) -> str:
-        """Resolve the active model for a given agent task, honoring optional per-agent overrides."""
+        """Resolve the effective verified model for a given agent task, honoring optional overrides."""
         if explicit_override:
             return explicit_override.strip()
+        eff = self.effective_models_dict()
         if task_name == "ocr":
-            return self.ocr_model
-        if task_name == "planner" and self.planner_model:
-            return self.planner_model
-        if task_name == "extractor" and self.extractor_model:
-            return self.extractor_model
-        if task_name == "drafter" and self.drafter_model:
-            return self.drafter_model
-        return self.text_model
+            return eff.get("ocr_model") or self.ocr_model
+        if task_name == "planner" and eff.get("planner_model"):
+            return eff["planner_model"]
+        if task_name == "extractor" and eff.get("extractor_model"):
+            return eff["extractor_model"]
+        if task_name == "drafter" and eff.get("drafter_model"):
+            return eff["drafter_model"]
+        return eff.get("text_model") or self.text_model
 
     def apply_preset(self, preset_name: str) -> Dict[str, Any]:
         """Apply a named resource preset WITHOUT altering user-selected models."""
@@ -887,8 +937,26 @@ class RelayConfig:
             return loaded
 
         raw_patch: Dict[str, Any] = {}
+        stored_applied: Optional[Dict[str, str]] = None
+        stored_unverified: Optional[Dict[str, str]] = None
         for r in rows:
             k = str(r["key"])
+            if k == "_applied_verified_models":
+                try:
+                    parsed = json.loads(r["value_json"])
+                    if isinstance(parsed, dict):
+                        stored_applied = {str(mk): str(mv or "") for mk, mv in parsed.items() if mk in MODEL_SLOT_KEYS}
+                except Exception:
+                    pass
+                continue
+            if k == "_unverified_model_preferences":
+                try:
+                    parsed = json.loads(r["value_json"])
+                    if isinstance(parsed, dict):
+                        stored_unverified = {str(mk): str(mv or "") for mk, mv in parsed.items() if mk in MODEL_SLOT_KEYS and str(mv or "").strip()}
+                except Exception:
+                    pass
+                continue
             if k not in PERSISTABLE_SETTING_KEYS:
                 continue
             env_name = _SETTING_ENV_MAP.get(k)
@@ -915,6 +983,11 @@ class RelayConfig:
                             loaded[k] = one[k]
                     except ValueError:
                         continue
+        if stored_applied is not None:
+            self.applied_verified_models = {k: stored_applied.get(k, str(getattr(self, k, "") or "")) for k in MODEL_SLOT_KEYS}
+        else:
+            self.applied_verified_models = self.model_slots_dict()
+        self.unverified_model_preferences = stored_unverified or {}
         return loaded
 
     def save_persisted_settings(self, db: Any, keys: Optional[List[str]] = None, updated_by: str = "user") -> None:
@@ -936,6 +1009,26 @@ class RelayConfig:
                     "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at, updated_by) VALUES (?, ?, ?, ?)",
                     (k, json.dumps(getattr(self, k)), now, updated_by[:80]),
                 )
+
+    def save_model_verification_state(self, db: Any, updated_by: str = "user") -> None:
+        """Persist applied_verified_models and unverified_model_preferences metadata in SQLite `app_settings`."""
+        from relay.database import utc_now_iso
+
+        now = utc_now_iso()
+        with db.write() as conn:
+            exists = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='app_settings'"
+            ).fetchone()
+            if not exists:
+                return
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at, updated_by) VALUES (?, ?, ?, ?)",
+                ("_applied_verified_models", json.dumps(self.applied_models_dict()), now, updated_by[:80]),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at, updated_by) VALUES (?, ?, ?, ?)",
+                ("_unverified_model_preferences", json.dumps(self.unverified_model_preferences or {}), now, updated_by[:80]),
+            )
 
     def env_overridden_keys(self) -> List[str]:
         return [k for k, env_name in _SETTING_ENV_MAP.items() if is_explicit_os_env(env_name)]
@@ -992,6 +1085,16 @@ class RelayConfig:
             "planner_model": self.planner_model,
             "extractor_model": self.extractor_model,
             "drafter_model": self.drafter_model,
+            "applied_models": self.applied_models_dict(),
+            "saved_preferences": self.model_slots_dict(),
+            "verified_configuration": self.applied_models_dict(),
+            "effective_configuration": self.effective_models_dict(),
+            "pending_configuration": dict(self.unverified_model_preferences or {}),
+            "unverified_preferences": dict(self.unverified_model_preferences or {}),
+            "has_unverified_models": bool(self.unverified_model_preferences),
+            "model_verification_status": (
+                "UNVERIFIED_OLLAMA_OFFLINE" if self.unverified_model_preferences else "CONFIGURED"
+            ),
             "text_context_length": self.text_context_length,
             "low_memory_context_length": self.low_memory_context_length,
             "effective_text_context_length": self.budget_for("planner").context_length,

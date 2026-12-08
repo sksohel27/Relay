@@ -14,7 +14,12 @@ Enforces:
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+from dataclasses import dataclass, field
 import hashlib
+import http.client
+import io
 import json
 import socket
 import threading
@@ -22,10 +27,77 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from relay.config import RelayConfig, detect_hardware
 from relay.database import Database, utc_now_iso
+
+
+@dataclass
+class JobInferenceBudget:
+    """Coordinated per-job budget bounding total LLM calls, repair retries, chunking depth, and wall time."""
+
+    max_calls: int = 12
+    max_repairs: int = 4
+    max_chunk_depth: int = 2
+    max_duration_sec: float = 300.0
+    calls_used: int = 0
+    repairs_used: int = 0
+    started_monotonic: float = field(default_factory=time.monotonic)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def elapsed_sec(self) -> float:
+        return max(0.0, time.monotonic() - self.started_monotonic)
+
+    def can_call(self) -> Tuple[bool, str]:
+        with self._lock:
+            if self.calls_used >= self.max_calls:
+                return False, f"Job inference call budget exhausted ({self.calls_used}/{self.max_calls} calls)."
+            if self.elapsed_sec() >= self.max_duration_sec:
+                return False, f"Job inference time budget exhausted ({self.elapsed_sec():.1f}s/{self.max_duration_sec:.0f}s)."
+            return True, ""
+
+    def consume_call(self) -> Tuple[bool, str]:
+        with self._lock:
+            if self.calls_used >= self.max_calls:
+                return False, f"Job inference call budget exhausted ({self.calls_used}/{self.max_calls} calls)."
+            if self.elapsed_sec() >= self.max_duration_sec:
+                return False, f"Job inference time budget exhausted ({self.elapsed_sec():.1f}s/{self.max_duration_sec:.0f}s)."
+            self.calls_used += 1
+            return True, ""
+
+    def consume_repair(self) -> Tuple[bool, str]:
+        with self._lock:
+            if self.repairs_used >= self.max_repairs:
+                return False, f"Job repair retry budget exhausted ({self.repairs_used}/{self.max_repairs} repairs)."
+            if self.calls_used >= self.max_calls:
+                return False, f"Job inference call budget exhausted ({self.calls_used}/{self.max_calls} calls)."
+            if self.elapsed_sec() >= self.max_duration_sec:
+                return False, f"Job inference time budget exhausted ({self.elapsed_sec():.1f}s/{self.max_duration_sec:.0f}s)."
+            self.repairs_used += 1
+            return True, ""
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "max_calls": self.max_calls,
+                "calls_used": self.calls_used,
+                "max_repairs": self.max_repairs,
+                "repairs_used": self.repairs_used,
+                "max_chunk_depth": self.max_chunk_depth,
+                "max_duration_sec": self.max_duration_sec,
+                "elapsed_sec": round(self.elapsed_sec(), 2),
+            }
+
+
+_JOB_CONFIG_SNAPSHOT: contextvars.ContextVar[Optional[RelayConfig]] = contextvars.ContextVar(
+    "_relay_job_config_snapshot",
+    default=None,
+)
+_JOB_INFERENCE_BUDGET: contextvars.ContextVar[Optional[JobInferenceBudget]] = contextvars.ContextVar(
+    "_relay_job_inference_budget",
+    default=None,
+)
 
 
 _ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -172,11 +244,17 @@ class OllamaModelManager:
         self._queue_sem = threading.BoundedSemaphore(max(1, config.max_queue_size))
         self._active_model: Optional[str] = None
         self._in_flight: Optional[Dict[str, Any]] = None
+        self._job_snapshots_lock = threading.Lock()
+        self._active_job_snapshots: Dict[str, Dict[str, Any]] = {}
         self._model_digests: Dict[str, str] = {}
         self._model_caps_cache: Dict[str, Dict[str, Any]] = {}
         self._think_unsupported_models: set[str] = set()
         self._oom_circuit_until: float = 0.0
         self._last_health: Optional[Dict[str, Any]] = None
+        self._http_pool_lock = threading.Lock()
+        self._http_pool: Dict[Tuple[str, str, int], http.client.HTTPConnection] = {}
+        self._cache_writes_since_prune: int = 0
+        self._max_cache_rows: int = 2000
         self._stats: Dict[str, Any] = {
             "total_calls": 0,
             "live_calls": 0,
@@ -187,23 +265,181 @@ class OllamaModelManager:
             "oom_recoveries": 0,
             "timeouts": 0,
             "offline_errors": 0,
+            "budget_exhausted": 0,
+            "http_pool_reuses": 0,
         }
+
+    @property
+    def active_config(self) -> RelayConfig:
+        """Return the active job's immutable config snapshot if bound, else live config."""
+        return _JOB_CONFIG_SNAPSHOT.get() or self.config
+
+    @property
+    def active_budget(self) -> Optional[JobInferenceBudget]:
+        """Return the active job's coordinated inference budget if bound."""
+        return _JOB_INFERENCE_BUDGET.get()
+
+    @property
+    def active_job_configurations(self) -> Dict[str, Dict[str, Any]]:
+        with self._job_snapshots_lock:
+            return {k: dict(v) for k, v in self._active_job_snapshots.items()}
+
+    @contextlib.contextmanager
+    def use_job_budget(self, budget: Optional[JobInferenceBudget] = None) -> Iterator[JobInferenceBudget]:
+        """Bind a coordinated JobInferenceBudget to the current execution context."""
+        b = budget or JobInferenceBudget()
+        tok = _JOB_INFERENCE_BUDGET.set(b)
+        try:
+            yield b
+        finally:
+            _JOB_INFERENCE_BUDGET.reset(tok)
+
+    @contextlib.contextmanager
+    def use_job_config_snapshot(
+        self,
+        snapshot: Optional[RelayConfig] = None,
+        *,
+        job_id: Optional[str] = None,
+        budget: Optional[JobInferenceBudget] = None,
+    ) -> Iterator[RelayConfig]:
+        """Bind an immutable RelayConfig snapshot (and optional JobInferenceBudget) to the current job context."""
+        snap = snapshot or self.config.snapshot()
+        key = job_id or f"ctx_{threading.get_ident()}"
+        token = _JOB_CONFIG_SNAPSHOT.set(snap)
+        budget_token = _JOB_INFERENCE_BUDGET.set(budget) if budget is not None else None
+        with self._job_snapshots_lock:
+            self._active_job_snapshots[key] = {
+                "job_id": key,
+                "effective_models": snap.effective_models_dict(),
+                "text_context_length": snap.text_context_length,
+                "low_memory_context_length": snap.low_memory_context_length,
+                "hardware_mode": snap.hardware_mode,
+                "resource_preset": snap.resource_preset,
+                "started_at": utc_now_iso(),
+            }
+        try:
+            yield snap
+        finally:
+            if budget_token is not None:
+                _JOB_INFERENCE_BUDGET.reset(budget_token)
+            _JOB_CONFIG_SNAPSHOT.reset(token)
+            with self._job_snapshots_lock:
+                self._active_job_snapshots.pop(key, None)
 
     @property
     def in_flight_status(self) -> Optional[Dict[str, Any]]:
         return dict(self._in_flight) if self._in_flight else None
 
+    def close_connections(self) -> None:
+        """Close any pooled persistent HTTP keep-alive connections cleanly."""
+        with self._http_pool_lock:
+            for conn in self._http_pool.values():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._http_pool.clear()
+
     def _http_json(self, path: str, payload: Optional[Dict[str, Any]] = None, timeout: int = 5) -> Dict[str, Any]:
         if self._transport is not None:
             return self._transport(path, payload, timeout)
-        base = _validate_local_ollama_url(self.config.effective_ollama_url())
+        base = _validate_local_ollama_url(self.active_config.effective_ollama_url())
+        parsed = urllib.parse.urlparse(base)
+        scheme = parsed.scheme or "http"
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        full_path = f"{base_path}{path}"
         url = f"{base}{path}"
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        method = "POST" if payload is not None else "GET"
         data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(url, data=data_bytes, headers=headers, method="POST" if payload is not None else "GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw) if raw.strip() else {}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        }
+        pool_key = (scheme, host, port)
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            conn: Optional[http.client.HTTPConnection] = None
+            reused = False
+            with self._http_pool_lock:
+                conn = self._http_pool.pop(pool_key, None)
+            if conn is not None:
+                reused = True
+                try:
+                    conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                    reused = False
+            if conn is None:
+                conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                conn = conn_cls(host, port, timeout=timeout)
+
+            try:
+                conn.request(method, full_path, body=data_bytes, headers=headers)
+                resp = conn.getresponse()
+                raw_bytes = resp.read()
+                status = int(resp.status)
+                reason = str(resp.reason or "")
+                conn_hdr = str(resp.getheader("Connection") or "").lower()
+                if conn_hdr == "close":
+                    conn.close()
+                else:
+                    with self._http_pool_lock:
+                        old = self._http_pool.get(pool_key)
+                        self._http_pool[pool_key] = conn
+                    if old is not None and old is not conn:
+                        try:
+                            old.close()
+                        except Exception:
+                            pass
+                if reused:
+                    self._stats["http_pool_reuses"] += 1
+
+                if status >= 400:
+                    raise urllib.error.HTTPError(
+                        url=url,
+                        code=status,
+                        msg=reason,
+                        hdrs=resp.headers,
+                        fp=io.BytesIO(raw_bytes),
+                    )
+                raw_str = raw_bytes.decode("utf-8", errors="replace")
+                return json.loads(raw_str) if raw_str.strip() else {}
+            except urllib.error.HTTPError:
+                raise
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError) as exc:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                last_exc = exc
+                if attempt == 0:
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except (TimeoutError, socket.timeout):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            except OSError as exc:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise urllib.error.URLError(exc) from exc
+        if last_exc is not None:
+            raise urllib.error.URLError(last_exc) from last_exc
+        return {}
 
     def _model_supports_thinking(self, model_name: str) -> bool:
         if model_name in self._think_unsupported_models:
@@ -352,7 +588,29 @@ class OllamaModelManager:
             "text_model_ready": False,
             "ocr_model_ready": False,
             "fallback_model_ready": False,
+            "planner_model_ready": False,
+            "extractor_model_ready": False,
+            "drafter_model_ready": False,
             "fallback_model_configured": bool(self.config.fallback_model),
+            "model_verification_status": "UNVERIFIED_OLLAMA_OFFLINE"
+            if getattr(self.config, "unverified_model_preferences", None)
+            else "OFFLINE_UNVERIFIED",
+            "applied_models": self.config.applied_models_dict()
+            if hasattr(self.config, "applied_models_dict")
+            else {},
+            "saved_preferences": self.config.model_slots_dict()
+            if hasattr(self.config, "model_slots_dict")
+            else {},
+            "verified_configuration": self.config.applied_models_dict()
+            if hasattr(self.config, "applied_models_dict")
+            else {},
+            "effective_configuration": self.config.effective_models_dict()
+            if hasattr(self.config, "effective_models_dict")
+            else {},
+            "pending_configuration": dict(getattr(self.config, "unverified_model_preferences", {}) or {}),
+            "active_job_configuration": self.active_job_configurations,
+            "unverified_preferences": dict(getattr(self.config, "unverified_model_preferences", {}) or {}),
+            "model_validation_errors": [],
             "cloud_enabled": self.config.cloud_enabled,
             "auto_send_enabled": self.config.auto_send_enabled,
             "allow_deterministic_fallback": self.config.allow_deterministic_fallback,
@@ -392,10 +650,53 @@ class OllamaModelManager:
                     "supports_thinking": caps["supports_thinking"],
                 })
             info["installed_models"] = installed
-            names = {m["name"] for m in installed}
-            info["text_model_ready"] = self._match_installed(self.config.text_model, names)
-            info["ocr_model_ready"] = self._match_installed(self.config.ocr_model, names)
-            info["fallback_model_ready"] = bool(self.config.fallback_model) and self._match_installed(self.config.fallback_model, names)
+            installed_by_name = {m["name"]: m for m in installed}
+            names = set(installed_by_name.keys())
+
+            def _resolve_installed(target: str) -> Optional[Dict[str, Any]]:
+                if not target:
+                    return None
+                if target in installed_by_name:
+                    return installed_by_name[target]
+                if ":" not in target and f"{target}:latest" in installed_by_name:
+                    return installed_by_name[f"{target}:latest"]
+                return None
+
+            tm_entry = _resolve_installed(self.config.text_model)
+            om_entry = _resolve_installed(self.config.ocr_model)
+            fm_entry = _resolve_installed(self.config.fallback_model) if self.config.fallback_model else None
+            pm_entry = _resolve_installed(self.config.planner_model) if self.config.planner_model else tm_entry
+            em_entry = _resolve_installed(self.config.extractor_model) if self.config.extractor_model else tm_entry
+            dm_entry = _resolve_installed(self.config.drafter_model) if self.config.drafter_model else tm_entry
+
+            info["text_model_ready"] = bool(tm_entry and tm_entry.get("compatible_text"))
+            info["ocr_model_ready"] = bool(om_entry and om_entry.get("compatible_ocr"))
+            info["fallback_model_ready"] = bool(fm_entry and fm_entry.get("compatible_text"))
+            info["planner_model_ready"] = bool(pm_entry and pm_entry.get("compatible_text"))
+            info["extractor_model_ready"] = bool(em_entry and em_entry.get("compatible_text"))
+            info["drafter_model_ready"] = bool(dm_entry and dm_entry.get("compatible_text"))
+
+            slot_issues: List[str] = []
+            checks = [
+                ("text_model", self.config.text_model, tm_entry, "compatible_text", True),
+                ("ocr_model", self.config.ocr_model, om_entry, "compatible_ocr", True),
+                ("fallback_model", self.config.fallback_model, fm_entry, "compatible_text", False),
+                ("planner_model", self.config.planner_model, pm_entry, "compatible_text", False),
+                ("extractor_model", self.config.extractor_model, em_entry, "compatible_text", False),
+                ("drafter_model", self.config.drafter_model, dm_entry, "compatible_text", False),
+            ]
+            for sname, sval, sentry, cap_key, req in checks:
+                if not sval and not req:
+                    continue
+                if not sval and req:
+                    slot_issues.append(f"{sname}: not configured")
+                elif not sentry:
+                    slot_issues.append(f"{sname}='{sval}' is not installed in Ollama")
+                elif not sentry.get(cap_key):
+                    slot_issues.append(f"{sname}='{sval}' is incompatible for its assigned role")
+
+            info["model_validation_errors"] = slot_issues
+            info["model_verification_status"] = "VERIFIED_ONLINE" if not slot_issues else "UNAVAILABLE_ONLINE"
 
             try:
                 ps = self._http_json("/api/ps", None, timeout=2)
@@ -417,13 +718,12 @@ class OllamaModelManager:
                 pass
 
             info["ollama_status"] = "online"
-            missing = []
-            if not info["text_model_ready"]:
-                missing.append(self.config.text_model)
-            if not info["ocr_model_ready"]:
-                missing.append(self.config.ocr_model)
-            if missing:
-                info["recovery_hint"] = "Missing configured model(s) in Ollama: " + ", ".join(missing) + ". Select an installed model in Settings or install via `ollama pull <model>`."
+            if slot_issues:
+                info["recovery_hint"] = (
+                    "Missing or incompatible configured model(s) in Ollama: "
+                    + "; ".join(slot_issues)
+                    + ". Select a compatible installed model in Settings or install via `ollama pull <model>`."
+                )
         except Exception as exc:
             info["ollama_status"] = "offline"
             info["error"] = str(exc)[:200]
@@ -446,7 +746,86 @@ class OllamaModelManager:
             return True
         return False
 
-    def unload_model(self, model_name: Optional[str] = None) -> bool:
+    def validate_model_selection(self, model_assignments: Dict[str, str]) -> Dict[str, Any]:
+        """Validate selected models against live installed Ollama inventory and task compatibility.
+
+        Returns:
+          {
+            "online": bool,
+            "ok": bool,
+            "errors": [...],
+            "warnings": [...],
+            "resolved": {slot: canonical_name},
+            "discovery": <discover_models result>,
+          }
+        """
+        non_empty = {k: str(v or "").strip() for k, v in model_assignments.items() if str(v or "").strip()}
+        if not non_empty:
+            return {"online": False, "ok": True, "errors": [], "warnings": [], "resolved": {}, "discovery": None}
+
+        disc = self.discover_models(include_show=True)
+        online = disc.get("ollama_status") == "online"
+        errors: List[str] = []
+        warnings: List[str] = []
+        resolved: Dict[str, str] = {}
+
+        if online:
+            by_name = {str(m["name"]): m for m in (disc.get("models") or [])}
+            for slot, raw_name in non_empty.items():
+                matched = by_name.get(raw_name)
+                if matched is None and ":" not in raw_name:
+                    matched = by_name.get(f"{raw_name}:latest")
+                if matched is None:
+                    errors.append(
+                        f"Selected {slot} '{raw_name}' is not installed in Ollama. "
+                        "Choose an installed model or run `ollama pull` first."
+                    )
+                    continue
+                canonical = str(matched["name"])
+                if slot == "ocr_model":
+                    if not matched.get("compatible_ocr"):
+                        reason = matched.get("ocr_incompatibility_reason") or "Model does not support vision/OCR."
+                        errors.append(f"Selected ocr_model '{canonical}' is incompatible with OCR tasks: {reason}")
+                        continue
+                else:
+                    if not matched.get("compatible_text"):
+                        reason = matched.get("text_incompatibility_reason") or "Model does not support structured text tasks."
+                        errors.append(f"Selected {slot} '{canonical}' is incompatible with text agent tasks: {reason}")
+                        continue
+                resolved[slot] = canonical
+        else:
+            # Offline static heuristic guard against obviously wrong task categories / malformed model names
+            for slot, raw_name in non_empty.items():
+                if any(ch.isspace() for ch in raw_name):
+                    errors.append(f"Selected {slot} '{raw_name}' is not a valid Ollama model identifier.")
+                    continue
+                caps = classify_model_capabilities(raw_name)
+                if slot == "ocr_model":
+                    if caps.get("is_embedding_only"):
+                        errors.append(f"Selected ocr_model '{raw_name}' appears to be an embedding model, incompatible with OCR.")
+                        continue
+                else:
+                    if caps.get("is_embedding_only") or caps.get("is_ocr_only"):
+                        reason = caps.get("text_incompatibility_reason") or "Incompatible with structured text agents."
+                        errors.append(f"Selected {slot} '{raw_name}' is incompatible with text tasks: {reason}")
+                        continue
+                resolved[slot] = raw_name
+                warnings.append(
+                    f"Ollama is offline: '{raw_name}' ({slot}) recorded as an unverified preference and is NOT installed or ready; previously applied model configuration remains preserved until verified online."
+                )
+
+        return {
+            "online": online,
+            "ok": len(errors) == 0,
+            "errors": errors,
+            "warnings": warnings,
+            "resolved": resolved,
+            "discovery": disc,
+        }
+
+    def unload_model(self, model_name: Optional[str] = None, *, force: bool = False) -> bool:
+        if self._in_flight is not None and not force:
+            return False
         target = model_name or self._active_model
         if not target:
             # Best-effort check of /api/ps to unload whatever is currently resident
@@ -459,7 +838,7 @@ class OllamaModelManager:
                 for m in models:
                     nm = str(m.get("name", ""))
                     if nm:
-                        all_ok = self.unload_model(nm) and all_ok
+                        all_ok = self.unload_model(nm, force=force) and all_ok
                 return all_ok
             except Exception:
                 return True
@@ -474,8 +853,9 @@ class OllamaModelManager:
 
     def _ensure_single_loaded_model(self, desired_model: str) -> None:
         """Unload the previous model ONLY when switching to a DIFFERENT model."""
-        if self.config.ollama_max_loaded_models <= 1 and self._active_model and self._active_model != desired_model:
-            self.unload_model(self._active_model)
+        cfg = self.active_config
+        if cfg.ollama_max_loaded_models <= 1 and self._active_model and self._active_model != desired_model:
+            self.unload_model(self._active_model, force=True)
             self._stats["model_switches"] += 1
 
     def test_model_inference(self, model_name: str, task_type: str = "text") -> Dict[str, Any]:
@@ -484,12 +864,32 @@ class OllamaModelManager:
         if not target:
             return {"ok": False, "error": "Model name is required."}
         t0 = time.monotonic()
+
+        # Respect active-job and memory protections: never run test inference or evict loaded models mid-job
+        active_jobs = self.active_job_configurations
+        if self._in_flight is not None or active_jobs or getattr(self, "_active_inferences", 0) > 0:
+            return {
+                "ok": False,
+                "status": "ACTIVE_JOB_IN_PROGRESS",
+                "model": target,
+                "requested_model": target,
+                "task_type": task_type,
+                "error": (
+                    "Cannot run model inference test while an active job or inference is running. "
+                    "Wait for completion to preserve memory limits and active-job configuration."
+                ),
+                "in_flight": self.in_flight_status,
+                "active_jobs": list(active_jobs.keys()),
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+
         disc = self.discover_models(include_show=True)
         if disc["ollama_status"] != "online":
             return {
                 "ok": False,
                 "status": "OLLAMA_OFFLINE",
                 "model": target,
+                "requested_model": target,
                 "error": disc.get("error") or "Local Ollama server is offline.",
                 "duration_ms": int((time.monotonic() - t0) * 1000),
             }
@@ -499,6 +899,7 @@ class OllamaModelManager:
                 "ok": False,
                 "status": "MODEL_NOT_INSTALLED",
                 "model": target,
+                "requested_model": target,
                 "error": f"Model '{target}' is not installed in Ollama.",
                 "duration_ms": int((time.monotonic() - t0) * 1000),
             }
@@ -508,23 +909,28 @@ class OllamaModelManager:
                     "ok": False,
                     "status": "INCOMPATIBLE_MODEL",
                     "model": found["name"],
+                    "requested_model": found["name"],
                     "error": found.get("ocr_incompatibility_reason") or "Model does not report vision/OCR capability.",
                     "duration_ms": int((time.monotonic() - t0) * 1000),
                 }
-            # Tiny 1x1 valid white PNG to verify image endpoint responds without loading huge image
+            # Tiny 1x1 valid white PNG to verify image endpoint responds without mutating shared config
             tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
-            prev_ocr = self.config.ocr_model
-            self.config.ocr_model = found["name"]
-            try:
-                res = self.generate_ocr(image_b64=tiny_png_b64, prompt="Reply OK if image received.")
-            finally:
-                self.config.ocr_model = prev_ocr
+            res = self.generate_ocr(
+                image_b64=tiny_png_b64,
+                prompt="Reply OK if image received.",
+                model_override=found["name"],
+            )
+            actual_model = str(res.get("model_id") or found["name"])
             return {
                 "ok": bool(res.get("ok")),
                 "status": "READY" if res.get("ok") else res.get("error_category", "FAILED"),
-                "model": found["name"],
+                "model": actual_model,
+                "model_id": actual_model,
+                "requested_model": found["name"],
                 "task_type": "ocr",
                 "response_preview": str(res.get("text") or "")[:120],
+                "context_length": res.get("context_length"),
+                "load_duration_ms": res.get("load_duration_ms"),
                 "error": res.get("error_message"),
                 "duration_ms": int((time.monotonic() - t0) * 1000),
                 "metadata": found,
@@ -535,6 +941,7 @@ class OllamaModelManager:
                 "ok": False,
                 "status": "INCOMPATIBLE_MODEL",
                 "model": found["name"],
+                "requested_model": found["name"],
                 "error": found.get("text_incompatibility_reason") or "Model is incompatible with structured text tasks.",
                 "duration_ms": int((time.monotonic() - t0) * 1000),
             }
@@ -554,10 +961,13 @@ class OllamaModelManager:
             use_cache=False,
             model_override=found["name"],
         )
+        actual_model = str(res.get("model_id") or found["name"])
         return {
             "ok": bool(res.get("ok")),
             "status": "READY" if res.get("ok") else res.get("error_category", "FAILED"),
-            "model": found["name"],
+            "model": actual_model,
+            "model_id": actual_model,
+            "requested_model": found["name"],
             "task_type": "text",
             "response_preview": str(res.get("content") or "")[:120],
             "think_mode_sent": res.get("think_mode_sent"),
@@ -634,29 +1044,42 @@ class OllamaModelManager:
                     """,
                     (key, source_hash, model_id, model_digest, prompt_version, schema_version, context_hash, params_hash, policy_version, json.dumps(response), utc_now_iso()),
                 )
+                self._cache_writes_since_prune += 1
+                if self._cache_writes_since_prune >= 50:
+                    self._cache_writes_since_prune = 0
+                    conn.execute(
+                        """
+                        DELETE FROM inference_cache
+                        WHERE cache_key NOT IN (
+                            SELECT cache_key FROM inference_cache ORDER BY created_at DESC LIMIT ?
+                        )
+                        """,
+                        (self._max_cache_rows,),
+                    )
         except Exception:
             pass
 
     def _build_ollama_options(self, *, num_ctx: int, num_predict: int, temperature: float) -> Dict[str, Any]:
+        cfg = self.active_config
         opts: Dict[str, Any] = {
             "temperature": temperature,
             "num_ctx": int(num_ctx),
             "num_predict": int(num_predict),
         }
-        if self.config.num_gpu is not None:
-            opts["num_gpu"] = int(self.config.num_gpu)
-        elif self.config.hardware_mode == "cpu":
+        if cfg.num_gpu is not None:
+            opts["num_gpu"] = int(cfg.num_gpu)
+        elif cfg.hardware_mode == "cpu":
             opts["num_gpu"] = 0
-        if self.config.num_thread is not None:
-            opts["num_thread"] = int(self.config.num_thread)
-        if self.config.top_p is not None:
-            opts["top_p"] = float(self.config.top_p)
-        if self.config.top_k is not None:
-            opts["top_k"] = int(self.config.top_k)
-        if self.config.repeat_penalty is not None:
-            opts["repeat_penalty"] = float(self.config.repeat_penalty)
-        if self.config.seed is not None:
-            opts["seed"] = int(self.config.seed)
+        if cfg.num_thread is not None:
+            opts["num_thread"] = int(cfg.num_thread)
+        if cfg.top_p is not None:
+            opts["top_p"] = float(cfg.top_p)
+        if cfg.top_k is not None:
+            opts["top_k"] = int(cfg.top_k)
+        if cfg.repeat_penalty is not None:
+            opts["repeat_penalty"] = float(cfg.repeat_penalty)
+        if cfg.seed is not None:
+            opts["seed"] = int(cfg.seed)
         return opts
 
     @staticmethod
@@ -699,25 +1122,26 @@ class OllamaModelManager:
     ) -> Dict[str, Any]:
         """Execute a bounded, serialized structured JSON chat call against local Ollama."""
         self._stats["total_calls"] += 1
-        budget = self.config.budget_for(task_name)
-        target_model = self.config.model_for_task(task_name, explicit_override=model_override)
+        cfg = self.active_config
+        budget = cfg.budget_for(task_name)
+        target_model = cfg.model_for_task(task_name, explicit_override=model_override)
         digest = self._model_digests.get(target_model, "")
         num_predict = int(max_output_tokens_override or budget.max_output_tokens)
         want_think_param = self._model_supports_thinking(target_model)
-        think_val = bool(self.config.think_mode)
+        think_val = bool(cfg.think_mode)
 
         params = {
-            "temperature": self.config.temperature,
+            "temperature": cfg.temperature,
             "num_ctx": budget.context_length,
             "num_predict": num_predict,
-            "hardware_mode": self.config.hardware_mode,
+            "hardware_mode": cfg.hardware_mode,
             "think_mode": think_val,
-            "top_p": self.config.top_p,
-            "top_k": self.config.top_k,
-            "repeat_penalty": self.config.repeat_penalty,
-            "seed": self.config.seed,
-            "num_gpu": self.config.num_gpu if self.config.num_gpu is not None else (0 if self.config.hardware_mode == "cpu" else None),
-            "num_thread": self.config.num_thread,
+            "top_p": cfg.top_p,
+            "top_k": cfg.top_k,
+            "repeat_penalty": cfg.repeat_penalty,
+            "seed": cfg.seed,
+            "num_gpu": cfg.num_gpu if cfg.num_gpu is not None else (0 if cfg.hardware_mode == "cpu" else None),
+            "num_thread": cfg.num_thread,
         }
 
         params_hash = _sha256_str(json.dumps(params, sort_keys=True))
@@ -736,10 +1160,32 @@ class OllamaModelManager:
             policy_version=policy_version,
         )
 
-        # Prompt truncation safety check
+        # Pre-inference token-budget enforcement: NEVER submit requests exceeding configured context_length!
         est_in = estimate_tokens(system_prompt + user_prompt)
         schema_reserve = estimate_tokens(json.dumps(json_schema))
-        prompt_truncated_warning = (est_in + schema_reserve + num_predict) > budget.context_length
+        est_total = est_in + schema_reserve + num_predict
+        if est_total > budget.context_length:
+            return {
+                "ok": False,
+                "error_category": "CONTEXT_BUDGET_EXCEEDED",
+                "error_message": (
+                    f"Request exceeds configured context budget ({est_in} input + {schema_reserve} schema + "
+                    f"{num_predict} reserved output = {est_total} tokens > num_ctx {budget.context_length}). "
+                    "Restructure or chunk the document before calling inference."
+                ),
+                "estimated_input_tokens": est_in,
+                "estimated_schema_tokens": schema_reserve,
+                "estimated_total_tokens": est_total,
+                "prompt_truncated_warning": True,
+                "model_id": target_model,
+                "model_digest": digest,
+                "context_length": budget.context_length,
+                "max_output_tokens": num_predict,
+                "thinking_enabled": think_val if want_think_param else False,
+                "cache_hit": False,
+                "is_live_llm": False,
+                "duration_ms": 0,
+            }
 
         if use_cache:
             cached = self._cache_get(cache_key)
@@ -749,6 +1195,26 @@ class OllamaModelManager:
                     **cached,
                     "cache_hit": True,
                     "is_live_llm": False,  # Distinguish cached output from fresh live inference!
+                    "duration_ms": 0,
+                }
+
+        job_budget = self.active_budget
+        if job_budget is not None:
+            ok_budget, budget_reason = job_budget.consume_call()
+            if not ok_budget:
+                self._stats["budget_exhausted"] += 1
+                return {
+                    "ok": False,
+                    "error_category": "BUDGET_EXHAUSTED",
+                    "error_message": budget_reason,
+                    "budget_snapshot": job_budget.snapshot(),
+                    "model_id": target_model,
+                    "model_digest": digest,
+                    "context_length": budget.context_length,
+                    "max_output_tokens": num_predict,
+                    "thinking_enabled": think_val if want_think_param else False,
+                    "cache_hit": False,
+                    "is_live_llm": False,
                     "duration_ms": 0,
                 }
 
@@ -788,8 +1254,9 @@ class OllamaModelManager:
                 self._ensure_single_loaded_model(target_model)
                 t0 = time.monotonic()
                 models_to_try = [target_model]
-                if self.config.fallback_model and self.config.fallback_model != target_model:
-                    models_to_try.append(self.config.fallback_model)
+                eff_fallback = cfg.effective_fallback_model()
+                if eff_fallback and eff_fallback != target_model:
+                    models_to_try.append(eff_fallback)
 
                 last_err_cat = "OLLAMA_OFFLINE"
                 last_err_msg = "Local Ollama server unreachable."
@@ -800,27 +1267,31 @@ class OllamaModelManager:
                         # Only switch to optional fallback model after OOM if already installed (never auto-download!)
                         if self._transport is None and model_name not in self._model_digests:
                             break
-                        self.unload_model(models_to_try[m_idx - 1])
+                        self.unload_model(models_to_try[m_idx - 1], force=True)
                         self._stats["model_switches"] += 1
 
                     # Bounded OOM context-reduction attempts on the SAME model before trying optional fallback
                     ctx_attempts: List[int] = [budget.context_length]
                     if m_idx == 0:
                         reduced = self._next_reduced_ctx(budget.context_length)
-                        if reduced is not None and (len(models_to_try) == 1 or budget.context_length > self.config.low_memory_context_length):
-                            ctx_attempts.append(min(reduced, self.config.low_memory_context_length) if budget.context_length > self.config.low_memory_context_length else reduced)
+                        if reduced is not None and (len(models_to_try) == 1 or budget.context_length > cfg.low_memory_context_length):
+                            ctx_attempts.append(min(reduced, cfg.low_memory_context_length) if budget.context_length > cfg.low_memory_context_length else reduced)
                     else:
-                        ctx_attempts = [min(budget.context_length, self.config.low_memory_context_length)]
+                        ctx_attempts = [min(budget.context_length, cfg.low_memory_context_length)]
 
                     oom_on_model = False
                     for attempt_ctx in ctx_attempts:
+                        min_needed = est_in + schema_reserve + 128
+                        if min_needed > attempt_ctx:
+                            continue
+                        attempt_predict = min(num_predict, max(128, attempt_ctx - est_in - schema_reserve))
                         include_think = self._model_supports_thinking(model_name)
                         for think_retry in (0, 1):
                             send_think = include_think and think_retry == 0
                             options = self._build_ollama_options(
                                 num_ctx=attempt_ctx,
-                                num_predict=num_predict,
-                                temperature=self.config.temperature,
+                                num_predict=attempt_predict,
+                                temperature=cfg.temperature,
                             )
                             payload: Dict[str, Any] = {
                                 "model": model_name,
@@ -830,7 +1301,7 @@ class OllamaModelManager:
                                 ],
                                 "stream": False,
                                 "format": json_schema,
-                                "keep_alive": f"{self.config.keep_alive_seconds}s" if self.config.keep_alive_seconds > 0 else 0,
+                                "keep_alive": f"{cfg.keep_alive_seconds}s" if cfg.keep_alive_seconds > 0 else 0,
                                 "options": options,
                             }
                             if send_think:
@@ -845,7 +1316,7 @@ class OllamaModelManager:
                             try:
                                 resp = self._http_json("/api/chat", payload, timeout=budget.timeout_seconds)
                                 ms = int((time.monotonic() - t0) * 1000)
-                                self._active_model = model_name if self.config.keep_alive_seconds > 0 else None
+                                self._active_model = model_name if cfg.keep_alive_seconds > 0 else None
                                 self._stats["live_calls"] += 1
                                 if had_oom_before_success:
                                     self._stats["oom_recoveries"] += 1
@@ -859,7 +1330,7 @@ class OllamaModelManager:
                                     "model_id": model_name,
                                     "model_digest": self._model_digests.get(model_name, ""),
                                     "context_length": attempt_ctx,
-                                    "max_output_tokens": num_predict,
+                                    "max_output_tokens": attempt_predict,
                                     "think_mode_sent": think_val if send_think else None,
                                     "thinking_enabled": bool(think_val and send_think),
                                     "prompt_eval_count": resp.get("prompt_eval_count"),
@@ -867,8 +1338,9 @@ class OllamaModelManager:
                                     "prompt_eval_duration_ms": int((resp.get("prompt_eval_duration") or 0) / 1_000_000),
                                     "eval_duration_ms": int((resp.get("eval_duration") or 0) / 1_000_000),
                                     "load_duration_ms": int((resp.get("load_duration") or 0) / 1_000_000),
+                                    "total_duration_ms": int((resp.get("total_duration") or 0) / 1_000_000),
                                     "done_reason": done_reason,
-                                    "prompt_truncated_warning": prompt_truncated_warning,
+                                    "prompt_truncated_warning": False,
                                     "output_truncated": out_truncated,
                                     "oom_recovered": had_oom_before_success,
                                     "duration_ms": ms,
@@ -909,7 +1381,7 @@ class OllamaModelManager:
                                     self._stats["oom_events"] += 1
                                     had_oom_before_success = True
                                     oom_on_model = True
-                                    self.unload_model(model_name)
+                                    self.unload_model(model_name, force=True)
                                     last_err_cat = "OUT_OF_MEMORY"
                                     last_err_msg = f"Out-of-memory error loading '{model_name}' (num_ctx={attempt_ctx}): {body}"
                                     break
@@ -926,14 +1398,14 @@ class OllamaModelManager:
                                 self._stats["oom_events"] += 1
                                 had_oom_before_success = True
                                 oom_on_model = True
-                                self.unload_model(model_name)
+                                self.unload_model(model_name, force=True)
                                 last_err_cat = "OUT_OF_MEMORY"
                                 last_err_msg = f"Host memory exhaustion ({model_name}, num_ctx={attempt_ctx}): {exc}"
                                 break
                             except (urllib.error.URLError, ConnectionRefusedError, OSError) as exc:
                                 self._stats["offline_errors"] += 1
                                 last_err_cat = "OLLAMA_OFFLINE"
-                                last_err_msg = f"Local Ollama offline at {self.config.effective_ollama_url()}: {exc}"
+                                last_err_msg = f"Local Ollama offline at {cfg.effective_ollama_url()}: {exc}"
                                 oom_on_model = False
                                 break
                             except RuntimeError as exc:
@@ -945,7 +1417,7 @@ class OllamaModelManager:
                                     self._stats["oom_events"] += 1
                                     had_oom_before_success = True
                                     oom_on_model = True
-                                    self.unload_model(model_name)
+                                    self.unload_model(model_name, force=True)
                                     last_err_cat = "OUT_OF_MEMORY"
                                     last_err_msg = msg_s
                                     break
@@ -990,11 +1462,31 @@ class OllamaModelManager:
     ) -> Dict[str, Any]:
         """Run single-page local vision OCR via glm-ocr:q8_0 with dedicated OCR budget & bounded OOM retry."""
         self._stats["total_calls"] += 1
-        budget = self.config.budget_for("ocr")
-        ocr_model = (model_override or self.config.ocr_model).strip()
+        cfg = self.active_config
+        budget = cfg.budget_for("ocr")
+        ocr_model = cfg.model_for_task("ocr", explicit_override=model_override)
+        job_budget = self.active_budget
+        if job_budget is not None:
+            ok_budget, budget_reason = job_budget.consume_call()
+            if not ok_budget:
+                self._stats["budget_exhausted"] += 1
+                return {
+                    "ok": False,
+                    "model_id": ocr_model,
+                    "error_category": "BUDGET_EXHAUSTED",
+                    "error_message": budget_reason,
+                    "budget_snapshot": job_budget.snapshot(),
+                    "is_live_llm": False,
+                    "duration_ms": 0,
+                }
         acquired = self._queue_sem.acquire(blocking=True, timeout=5.0)
         if not acquired:
-            return {"ok": False, "error_category": "QUEUE_FULL", "error_message": "Inference queue saturated."}
+            return {
+                "ok": False,
+                "model_id": ocr_model,
+                "error_category": "QUEUE_FULL",
+                "error_message": "Inference queue saturated.",
+            }
         try:
             with self._serial_lock:
                 self._ensure_single_loaded_model(ocr_model)
@@ -1014,18 +1506,18 @@ class OllamaModelManager:
                         "num_ctx": ctx_len,
                         "num_predict": max_out,
                     }
-                    if self.config.num_gpu is not None:
-                        options["num_gpu"] = int(self.config.num_gpu)
-                    elif self.config.hardware_mode == "cpu":
+                    if cfg.num_gpu is not None:
+                        options["num_gpu"] = int(cfg.num_gpu)
+                    elif cfg.hardware_mode == "cpu":
                         options["num_gpu"] = 0
-                    if self.config.num_thread is not None:
-                        options["num_thread"] = int(self.config.num_thread)
+                    if cfg.num_thread is not None:
+                        options["num_thread"] = int(cfg.num_thread)
                     payload = {
                         "model": ocr_model,
                         "prompt": prompt,
                         "images": [cur_b64],
                         "stream": False,
-                        "keep_alive": "30s" if self.config.keep_alive_seconds > 0 else 0,
+                        "keep_alive": "30s" if cfg.keep_alive_seconds > 0 else 0,
                         "options": options,
                     }
                     self._in_flight = {
@@ -1036,7 +1528,7 @@ class OllamaModelManager:
                     }
                     try:
                         resp = self._http_json("/api/generate", payload, timeout=budget.timeout_seconds)
-                        self._active_model = ocr_model if self.config.keep_alive_seconds > 0 else None
+                        self._active_model = ocr_model if cfg.keep_alive_seconds > 0 else None
                         self._stats["live_calls"] += 1
                         return {
                             "ok": True,
@@ -1046,6 +1538,8 @@ class OllamaModelManager:
                             "max_output_tokens": max_out,
                             "done_reason": str(resp.get("done_reason") or ""),
                             "load_duration_ms": int((resp.get("load_duration") or 0) / 1_000_000),
+                            "eval_duration_ms": int((resp.get("eval_duration") or 0) / 1_000_000),
+                            "total_duration_ms": int((resp.get("total_duration") or 0) / 1_000_000),
                             "duration_ms": int((time.monotonic() - t0) * 1000),
                             "is_live_llm": True,
                             "oom_recovered": idx > 1,

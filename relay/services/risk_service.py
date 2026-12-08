@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from relay.database import Database, rows_to_dicts, utc_now_iso
 from relay.rules import count_working_days_between
+from relay.services.review_service import verify_written_withdrawal_event
 
 
 def upsert_alert(
@@ -74,7 +75,7 @@ def evaluate_project_risks(db: Database, project_id: int, project_date: str, pol
     with db.read() as conn:
         trainees = conn.execute(
             """
-            SELECT t.id, t.trainee_code, t.full_name, pm.overall_stage
+            SELECT t.id, t.trainee_code, t.full_name, t.email, pm.overall_stage
             FROM trainees t
             JOIN project_memberships pm ON pm.trainee_id = t.id AND pm.project_id = t.project_id
             WHERE t.project_id = ?
@@ -90,28 +91,62 @@ def evaluate_project_risks(db: Database, project_id: int, project_date: str, pol
             """,
             (project_id,),
         ).fetchall()
+        eval_date = str(project_date or "")[:10]
         contacts = conn.execute(
-            "SELECT * FROM contact_events WHERE project_id = ? ORDER BY effective_at ASC",
-            (project_id,),
+            """
+            SELECT * FROM contact_events
+            WHERE project_id = ?
+              AND substr(COALESCE(effective_at, ''), 1, 10) != ''
+              AND substr(effective_at, 1, 10) <= ?
+            ORDER BY effective_at ASC
+            """,
+            (project_id, eval_date),
         ).fetchall()
         withdrawals = conn.execute(
-            "SELECT * FROM update_events WHERE project_id = ? AND event_type = 'WITHDRAWAL_REQUESTED' AND event_state != 'REJECTED'",
-            (project_id,),
+            """
+            SELECT * FROM update_events
+            WHERE project_id = ? AND event_type = 'WITHDRAWAL_REQUESTED'
+              AND entity_type = 'trainee'
+              AND certainty = 'CONFIRMED'
+              AND event_state IN ('VALIDATED', 'NEEDS_REVIEW', 'APPROVED', 'APPLIED')
+              AND substr(COALESCE(effective_at, ''), 1, 10) != ''
+              AND substr(effective_at, 1, 10) <= ?
+            ORDER BY effective_at DESC, id DESC
+            """,
+            (project_id, eval_date),
         ).fetchall()
         pending_v2 = conn.execute(
             "SELECT * FROM plan_versions WHERE project_id = ? AND status IN ('BLOCKED','AWAITING_APPROVAL','DRAFT') AND version_number > 1 ORDER BY version_number DESC LIMIT 1",
             (project_id,),
         ).fetchone()
 
+        contacts_by_trainee: Dict[int, List[Dict[str, Any]]] = {}
+        for c in contacts:
+            contacts_by_trainee.setdefault(int(c["trainee_id"]), []).append(dict(c))
+
+        trainees_by_id: Dict[int, Dict[str, Any]] = {int(t["id"]): dict(t) for t in trainees}
+        withdrawal_tids: set[int] = set()
+        for w in withdrawals:
+            eid = str(w["entity_id"] or "")
+            if not eid.isdigit():
+                continue
+            wtid = int(eid)
+            if wtid in withdrawal_tids or wtid not in trainees_by_id:
+                continue
+            ok_w, _, _ = verify_written_withdrawal_event(
+                conn,
+                project_id=project_id,
+                trainee_row=trainees_by_id[wtid],
+                event_row=dict(w),
+                eval_date=eval_date,
+                contacts_up_to_eval=contacts_by_trainee.get(wtid, []),
+            )
+            if ok_w:
+                withdrawal_tids.add(wtid)
+
     ts_by_trainee: Dict[int, List[Dict[str, Any]]] = {}
     for ts in track_states:
         ts_by_trainee.setdefault(int(ts["trainee_id"]), []).append(dict(ts))
-
-    contacts_by_trainee: Dict[int, List[Dict[str, Any]]] = {}
-    for c in contacts:
-        contacts_by_trainee.setdefault(int(c["trainee_id"]), []).append(dict(c))
-
-    withdrawal_tids = {int(w["entity_id"]) for w in withdrawals if w["entity_id"] and str(w["entity_id"]).isdigit()}
 
     for tr in trainees:
         tid = int(tr["id"])
@@ -225,19 +260,23 @@ def evaluate_project_risks(db: Database, project_id: int, project_date: str, pol
                 )
                 opened += int(is_new)
 
-        # Dropout rule (b): NO CONTACT for >= 3 working days after >= 2 actual sent nudges (drafts never count!)
+        # Dropout rule (b): NO CONTACT for >= 3 working days after >= 2 actual sent nudges on/before project_date (drafts never count!)
         t_contacts = contacts_by_trainee.get(tid, [])
-        outbound_nudges = [c for c in t_contacts if c["direction"] == "OUTBOUND" and c["delivery_status"] in {"SENT", "DELIVERED", "NO_REPLY"}]
         inbound_replies = [c for c in t_contacts if c["direction"] == "INBOUND" and c["delivery_status"] == "REPLIED"]
-        last_reply_date = max((c["effective_at"][:10] for c in inbound_replies), default="")
+        last_reply_date = max((str(c["effective_at"] or "")[:10] for c in inbound_replies), default="")
+        outbound_nudges = [
+            c for c in t_contacts
+            if c["direction"] == "OUTBOUND"
+            and c["delivery_status"] in {"SENT", "DELIVERED", "NO_REPLY"}
+            and (not last_reply_date or str(c["effective_at"] or "")[:10] > last_reply_date)
+        ]
 
         if len(outbound_nudges) >= drop_nudges:
-            first_nudge_date = min(c["effective_at"][:10] for c in outbound_nudges)
-            if not last_reply_date or last_reply_date < first_nudge_date:
-                wd_silent = count_working_days_between(
-                    first_nudge_date, project_date, working_days=working_days, holidays=holidays, inclusive_start=True
-                )
-                if wd_silent >= drop_wd:
+            first_nudge_date = min(str(c["effective_at"] or "")[:10] for c in outbound_nudges)
+            wd_silent = count_working_days_between(
+                first_nudge_date, project_date, working_days=working_days, holidays=holidays, inclusive_start=True
+            )
+            if wd_silent >= drop_wd:
                     ik_drop = f"dropout_candidate_nocontact:{tid}"
                     is_new, _ = upsert_alert(
                         db, project_id=project_id, incident_key=ik_drop, rule_id="DR-01B",

@@ -1,13 +1,14 @@
-# Relay — Windows Local Setup Script (8 GB RAM Laptop Friendly)
+# Relay - Windows Local Setup Script (8 GB RAM Laptop Friendly)
 # Uses exact pre-installed local models: qwen3:4b (text) and glm-ocr:q8_0 (OCR).
-# Usage: .\setup.ps1 [-LowMemory] [-SkipModels]
+# Usage: .\setup.ps1 [-LowMemory] [-SkipModels] [-ForceReinstall]
 param(
     [switch]$SkipModels,
-    [switch]$LowMemory
+    [switch]$LowMemory,
+    [switch]$ForceReinstall
 )
 
 $ErrorActionPreference = "Stop"
-Write-Host "=== Relay Setup (Local Ollama · 8 GB RAM Optimized) ===" -ForegroundColor Cyan
+Write-Host "=== Relay Setup (Local Ollama | 8 GB RAM Optimized) ===" -ForegroundColor Cyan
 
 function Assert-LastExitCode {
     param([string]$StepName)
@@ -82,16 +83,30 @@ if (-not (Test-Path $venvPy)) {
     exit 1
 }
 
-Write-Host "[2/5] Installing Python backend packages (relay\requirements.txt)..." -ForegroundColor Yellow
-& $venvPy -m pip install --upgrade pip --quiet
-Assert-LastExitCode "Upgrading pip"
-& $venvPip install -r relay\requirements.txt
-Assert-LastExitCode "Installing Python dependencies from relay\requirements.txt"
+$pyStamp = ".venv\.relay_req_hash"
+$reqHash = (Get-FileHash "relay\requirements.txt" -Algorithm SHA256).Hash
+if ($ForceReinstall -or -not (Test-Path $pyStamp) -or ((Get-Content $pyStamp -Raw).Trim() -ne $reqHash)) {
+    Write-Host "[2/5] Installing Python backend packages (relay\requirements.txt)..." -ForegroundColor Yellow
+    & $venvPy -m pip install --upgrade pip --quiet
+    Assert-LastExitCode "Upgrading pip"
+    & $venvPip install -r relay\requirements.txt
+    Assert-LastExitCode "Installing Python dependencies from relay\requirements.txt"
+    Set-Content -Path $pyStamp -Value $reqHash -Encoding ASCII
+} else {
+    Write-Host "[2/5] Python packages already up to date (use -ForceReinstall to reinstall)" -ForegroundColor Green
+}
 
 # 3. Install Node.js frontend/proxy dependencies
-Write-Host "[3/5] Installing Node.js packages..." -ForegroundColor Yellow
-npm install
-Assert-LastExitCode "npm install"
+$npmStamp = "node_modules\.relay_pkg_hash"
+$pkgHash = (Get-FileHash "package.json" -Algorithm SHA256).Hash
+if ($ForceReinstall -or -not (Test-Path "node_modules") -or -not (Test-Path $npmStamp) -or ((Get-Content $npmStamp -Raw).Trim() -ne $pkgHash)) {
+    Write-Host "[3/5] Installing Node.js packages..." -ForegroundColor Yellow
+    npm install
+    Assert-LastExitCode "npm install"
+    Set-Content -Path $npmStamp -Value $pkgHash -Encoding ASCII
+} else {
+    Write-Host "[3/5] Node.js packages already up to date (use -ForceReinstall to reinstall)" -ForegroundColor Green
+}
 
 # 4. Seed or update .env using canonical backend variable names
 if (-not (Test-Path ".env")) {
@@ -175,7 +190,7 @@ if (-not $SkipModels) {
             if ($installedText -match "(?m)^$([regex]::Escape($mdl))\b") {
                 Write-Host "      [OK] Already installed: $mdl" -ForegroundColor Green
             } else {
-                Write-Host "      [INFO] Not found locally: $mdl — pulling now..." -ForegroundColor Yellow
+                Write-Host "      [INFO] Not found locally: $mdl - pulling now..." -ForegroundColor Yellow
                 & ollama pull $mdl
                 Assert-LastExitCode "ollama pull $mdl"
             }

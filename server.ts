@@ -6,18 +6,28 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Load .env without overriding explicit process environment variables (Fix 2)
-dotenv.config({ override: false });
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Bind strictly to loopback by default to protect local trainee data (override with HOST=0.0.0.0 if needed)
-const HOST = process.env.HOST || '127.0.0.1';
-const PORT = Number(process.env.PORT || 3000);
-const PY_HOST = process.env.RELAY_BACKEND_HOST || '127.0.0.1';
-const PREFERRED_PY_PORT = Number(process.env.RELAY_BACKEND_PORT || 8000);
-const PROXY_TIMEOUT_MS = Math.max(30_000, Number(process.env.RELAY_PROXY_TIMEOUT_MS || 600_000));
+// Read .env ONLY for Node proxy settings without mutating process.env so Python enforces strict
+// precedence: explicit OS env > saved SQLite app_settings > .env > code defaults (FIX 5).
+let dotEnvVars: Record<string, string> = {};
+try {
+  const envFilePath = path.join(__dirname, '.env');
+  if (fs.existsSync(envFilePath)) {
+    dotEnvVars = dotenv.parse(fs.readFileSync(envFilePath, 'utf8'));
+  }
+} catch {
+  dotEnvVars = {};
+}
+const readEnvSetting = (key: string): string | undefined => process.env[key] ?? dotEnvVars[key];
+
+// Bind to 0.0.0.0 by default so container preview proxies can reach port 3000 (override with HOST env var if needed)
+const HOST = readEnvSetting('HOST') || '0.0.0.0';
+const PORT = Number(readEnvSetting('RELAY_PORT') || readEnvSetting('DEFAULT_APP_PORT') || 3000);
+const PY_HOST = readEnvSetting('RELAY_BACKEND_HOST') || '127.0.0.1';
+const PREFERRED_PY_PORT = Number(readEnvSetting('RELAY_BACKEND_PORT') || 8000);
+const PROXY_TIMEOUT_MS = Math.max(30_000, Number(readEnvSetting('RELAY_PROXY_TIMEOUT_MS') || 600_000));
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 // Only allow loopback Python backend targets
@@ -34,14 +44,23 @@ let shuttingDown = false;
 
 type ProbeResult = 'relay' | 'occupied' | 'free';
 
-function isAllowedMutationOrigin(originHeader: string | undefined, hostHeader: string | undefined): boolean {
+function isAllowedMutationOrigin(
+  originHeader: string | undefined,
+  hostHeader: string | undefined,
+  forwardedHostHeader?: string | undefined,
+): boolean {
   if (!originHeader) return true;
   try {
     const parsed = new URL(originHeader);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     const h = parsed.hostname.toLowerCase();
     if (h === '127.0.0.1' || h === 'localhost' || h === '::1') return true;
-    if (hostHeader && parsed.host.toLowerCase() === hostHeader.trim().toLowerCase()) return true;
+    const originHost = parsed.host.toLowerCase();
+    if (hostHeader && originHost === hostHeader.trim().toLowerCase()) return true;
+    if (forwardedHostHeader) {
+      const firstFwd = forwardedHostHeader.split(',')[0].trim().toLowerCase();
+      if (firstFwd && originHost === firstFwd) return true;
+    }
   } catch {
     return false;
   }
@@ -82,7 +101,8 @@ function probeBackend(port: number): Promise<ProbeResult> {
 }
 
 function resolvePythonExecutable(): string {
-  if (process.env.RELAY_PYTHON_BIN) return process.env.RELAY_PYTHON_BIN;
+  const configured = readEnvSetting('RELAY_PYTHON_BIN');
+  if (configured) return configured;
   const winVenv = path.join(__dirname, '.venv', 'Scripts', 'python.exe');
   if (fs.existsSync(winVenv)) return winVenv;
   const nixVenv = path.join(__dirname, '.venv', 'bin', 'python');
@@ -91,7 +111,8 @@ function resolvePythonExecutable(): string {
 }
 
 async function ensurePythonBackend(): Promise<void> {
-  const candidates = process.env.RELAY_BACKEND_PORT
+  const hasPortEnv = Boolean(readEnvSetting('RELAY_BACKEND_PORT'));
+  const candidates = hasPortEnv
     ? [PREFERRED_PY_PORT]
     : [PREFERRED_PY_PORT, 8001, 8002, 8003, 8765, 8766];
 
@@ -221,8 +242,9 @@ async function main(): Promise<void> {
 
   // Lightweight transparent proxy from /api/* -> Python authoritative backend (zero duplicated rules)
   app.use('/api', (req, res) => {
+    const fwdHostHeader = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : undefined;
     const isMutation = req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT' || req.method === 'DELETE';
-    if (isMutation && !isAllowedMutationOrigin(req.headers.origin, req.headers.host)) {
+    if (isMutation && !isAllowedMutationOrigin(req.headers.origin, req.headers.host, fwdHostHeader)) {
       res.status(403).json({ ok: false, error: 'Blocked cross-origin state-changing API request.' });
       return;
     }
@@ -261,6 +283,10 @@ async function main(): Promise<void> {
       }
       if (typeof req.headers.origin === 'string') {
         headers.origin = req.headers.origin;
+      }
+      const effectiveFwdHost = fwdHostHeader || (typeof req.headers.host === 'string' ? req.headers.host : '');
+      if (effectiveFwdHost) {
+        headers['x-forwarded-host'] = effectiveFwdHost;
       }
 
       const proxyReq = http.request(

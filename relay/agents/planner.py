@@ -13,20 +13,32 @@ import json
 import re
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from relay.agents.llm import calibrate_confidence, invoke_and_validate, load_prompt_template, verify_quote_in_source
 from relay.ingestion.email_parser import parse_text_or_email
 from relay.rules import evaluate_plan_rules
 from relay.schemas import (
     ClarificationQuestion,
+    EvidenceRecord,
     ExtractedField,
+    PLANNER_ALL_SCALAR_KEYS,
+    PLANNER_COMPACT_COMBINED_JSON_SCHEMA,
+    PLANNER_FIELD_REPAIR_JSON_SCHEMA,
     PLANNER_JSON_SCHEMA,
+    PLANNER_PROFILE_JSON_SCHEMA,
+    PLANNER_PROFILE_KEYS,
+    PLANNER_TIMELINE_JSON_SCHEMA,
+    PLANNER_TIMELINE_KEYS,
+    PLANNER_TRACKS_JSON_SCHEMA,
     PlannerOutput,
     TrackRequirement,
+    validate_planner_combined_payload,
+    validate_planner_fields_payload,
     validate_planner_payload,
+    validate_planner_tracks_payload,
 )
-from relay.services.model_manager import OllamaModelManager
+from relay.services.model_manager import OllamaModelManager, estimate_tokens
 from relay.tools.cost_calculator import calculate_plan_forecast
 from relay.tools.vendor_optimizer import optimize_vendor_allocations
 
@@ -90,30 +102,51 @@ def _generic_deterministic_brief_parse(
         client_quote = parsed_email.headers.get("from", parsed_email.sender_email)
         client_status = "INFERRED"
 
-    # Role title
+    # Role title (normalized cleanly without leading prepositions or trailing filler)
     role_val = None
     role_quote = ""
-    role_m = re.search(r"(?:for|hiring)\s+([A-Za-z][A-Za-z0-9 /& -]{3,45}?)\s+(?:roles?|team|positions?|back-office|associates?)", body_text, re.I)
+    role_m = re.search(
+        r"(?:for\s+(?:our\s+|the\s+)?|hiring\s+(?:for\s+)?|looking\s+for\s+)([A-Za-z][A-Za-z0-9 /& -]{2,50}?)(?:\s+(?:roles?|positions?|team)\b|(?=(?:\s+(?:at|in|with|starting|from)\b|\s*(?:,|\.|$))))",
+        body_text,
+        re.I,
+    )
     if role_m:
-        role_val = role_m.group(0).strip()
-        role_quote = role_val
-    elif parsed_email.subject:
-        role_val = parsed_email.subject
+        raw_role = role_m.group(1).strip(" ,.-:")
+        # Guard against matching headcount clauses like "20 trainees"
+        if raw_role and not re.match(r"^(?:around|approx|about|\d+)", raw_role, re.I):
+            role_quote = role_m.group(0).strip()
+            # Title-case lower-case phrases like "billing back-office" while preserving intentional casing
+            role_val = raw_role.title() if raw_role.islower() else raw_role
+    if not role_val and parsed_email.subject and not re.match(r"^(?:re|fwd?)\s*:", parsed_email.subject.strip(), re.I):
+        subj_clean = parsed_email.subject.strip()
+        role_val = subj_clean
         role_quote = f"Subject: {parsed_email.subject}"
 
-    # Location: match against live catalog cities or "in/at <City>" pattern
+    # Location: preserve worksite + city specificity when stated (e.g., "<Worksite> hub, <City>")
     loc_val = None
     loc_quote = ""
+    _non_geo_cities = {"online", "remote", "virtual", "hybrid", "(online)", "tbd", "unknown"}
+    search_lines = list(body_lines) + [ln for ln in lines if ln not in body_lines]
     for city in sorted(set(known_cities), key=len, reverse=True):
-        if not city or city.startswith("("):
+        if not city or city.startswith("(") or city.strip().casefold() in _non_geo_cities:
             continue
         cm = re.search(rf"\b{re.escape(city)}\b", brief_text, re.I)
         if cm:
             loc_val = city
-            for ln in lines:
+            for ln in search_lines:
                 if city.casefold() in ln.casefold():
-                    loc_quote = ln[:160]
-                    break
+                    if not loc_quote:
+                        loc_quote = ln[:160]
+                    # Check if a specific worksite precedes ", <City>" on the same line
+                    ws_m = re.search(
+                        rf"\b([A-Z][A-Za-z0-9-]*(?:\s+[A-Za-z0-9-]+){{0,3}}\s+(?:hub|plant|campus|office|center|centre|park|warehouse|unit|site|facility))\s*,\s*{re.escape(city)}\b",
+                        ln,
+                        re.I,
+                    )
+                    if ws_m:
+                        loc_val = ws_m.group(0).strip()
+                        loc_quote = ln[:160]
+                        break
             break
     if not loc_val:
         lm = re.search(r"\b(?:in|at)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b", body_text)
@@ -277,6 +310,8 @@ def _generic_deterministic_brief_parse(
                 certification_required=False, certification_status="KNOWN",
                 supporting_quote=matched_chunks[0][:180], confidence_estimate=0.92,
                 notes="Explicitly excluded by client brief.",
+                requirement_scope="NOT_REQUIRED",
+                certification_scope="NONE",
             ))
             continue
 
@@ -302,37 +337,69 @@ def _generic_deterministic_brief_parse(
             payer = "UNKNOWN"
             payer_status = "UNKNOWN"
 
-        # Certification detection
+        # Certification detection (preserve uncertainty and partial-subset scope!)
         cert_req: Optional[bool] = False
         cert_status = "INFERRED"
+        cert_scope = "NONE"
         if re.search(r"\b(need\s+them\s+certified|certification\s+(?:is\s+)?(?:required|mandatory|must)|must\s+be\s+certified|with\s+certification)\b|,\s*certified\b", cl):
             cert_req = True
             cert_status = "KNOWN"
-        elif re.search(r"\b(some\s+of\s+them\s+may\s+need\s+certif|may\s+need\s+certif|maybe\s+certif)\b", low_body):
+            cert_scope = "ALL_TRAINEES"
+        elif re.search(r"\b(some\s+of\s+them\s+may\s+need\s+certif(?:ied|ication)?|some\s+(?:trainees?|candidates?)?\s+may\s+need\s+certif(?:ied|ication)?)\b", low_body):
             cert_req = None
             cert_status = "UNCONFIRMED"
+            cert_scope = "UNCONFIRMED_SUBSET"
+        elif re.search(r"\b(may\s+need\s+certif(?:ied|ication)?|might\s+need\s+certif(?:ied|ication)?|maybe\s+certif(?:ied|ication)?|not\s+sure\s+about\s+certif(?:ied|ication)?)\b", low_body):
+            cert_req = None
+            cert_status = "UNCONFIRMED"
+            cert_scope = "UNKNOWN"
         elif re.search(r"\bno\s+certif|without\s+certif", cl):
             cert_req = False
             cert_status = "KNOWN"
+            cert_scope = "NONE"
         elif re.search(r"\bcertif", low_body) and sk.casefold() == "computer":
             cert_req = None
             cert_status = "UNCONFIRMED"
+            cert_scope = "UNKNOWN"
         else:
             cert_req = False
-            cert_status = "KNOWN" if ("must" in low_body and "certified" in low_body) else "INFERRED"
+            cert_status = "INFERRED"
+            cert_scope = "NONE"
+
+        # Distinguish desired/soft capability mentions from explicit mandatory training requirements
+        has_mandatory = bool(re.search(
+            r"\b(must|required|mandatory|essential|compulsory|need(?:\s+them)?\s+(?:trained|to\s+be\s+trained)|require\s+.*?\s+training)\b",
+            cl,
+        )) or (payer_status == "KNOWN")
+        has_optional_or_soft = bool(re.search(
+            r"\b(desired|desirable|nice\s+to\s+have|good\s+to\s+have|optional|if\s+possible|if\s+time\s+permits|preferable|bonus|maybe|should\s+know|good\s+with|familiar\s+with|comfortable\s+with|ideally)\b",
+            cl,
+        ))
+        if has_optional_or_soft and not has_mandatory:
+            track_required: Optional[bool] = None
+            req_scope = "PROPOSED"
+        else:
+            track_required = True
+            req_scope = "REQUIRED"
 
         # If vague phrasing like "good with customers on the phone"
         explicit_name = bool(re.search(rf"\b{re.escape(sk.casefold())}\b", cl))
         tracks.append(TrackRequirement(
             skill=sk,
-            required=True,
+            required=track_required,
             payer=payer,
             payer_status=payer_status,
             certification_required=cert_req,
             certification_status=cert_status,
             supporting_quote=matched_chunks[0][:180],
-            confidence_estimate=0.90 if explicit_name else 0.70,
-            notes="" if explicit_name else f"Inferred from phrase: {matched_chunks[0][:80]}",
+            confidence_estimate=0.90 if (explicit_name and track_required is True) else 0.70,
+            notes=(
+                "Mentioned as a desired capability — confirm whether formal training is mandatory."
+                if track_required is None
+                else ("" if explicit_name else f"Inferred from phrase: {matched_chunks[0][:80]}")
+            ),
+            requirement_scope=req_scope,
+            certification_scope=cert_scope,
         ))
 
     # Extract any direct questions posed by the client
@@ -378,15 +445,20 @@ def _generic_deterministic_brief_parse(
         ))
     if start_f.extraction_status != "KNOWN":
         missing.append("start_date")
+        if start_f.value:
+            q_start = (
+                f"You mentioned '{start_f.value}' — could you confirm the exact calendar date (YYYY-MM-DD) "
+                "and clarify whether this refers to training start or employment/joining commencement?"
+            )
+            r_start = "Vague start date lacks exact calendar date and milestone type (training start vs joining date)."
+        else:
+            q_start = "Could you confirm the exact target training start date (YYYY-MM-DD)?"
+            r_start = "Required to book vendor batch start window."
         questions.append(ClarificationQuestion(
             field_key="start_date",
             priority="CRITICAL",
-            question=(
-                f"Could you confirm the exact target training start date"
-                + (f" (noted as '{start_f.value}')" if start_f.value else "")
-                + "?"
-            ),
-            reason="Required to book vendor batch start window.",
+            question=q_start,
+            reason=r_start,
         ))
     if interview_f.extraction_status != "KNOWN":
         missing.append("interview_date")
@@ -728,7 +800,7 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
                 seen_keys.add(fk.casefold())
         else:
             missing_set.discard(f"payer:{t.skill}")
-        if t.certification_required is None or t.certification_status == "UNKNOWN":
+        if t.certification_required is None or t.certification_status in {"UNKNOWN", "UNCONFIRMED"}:
             fk = f"certification:{t.skill}"
             missing_set.add(fk)
             if fk.casefold() not in seen_keys:
@@ -742,6 +814,122 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
     planner_out.clarification_questions = cleaned
 
 
+def locate_quote_span(quote: str, source_text: str) -> Tuple[Optional[int], Optional[int], str]:
+    """Locate an exact or whitespace-normalized verbatim span inside source_text.
+
+    Returns (start_offset, end_offset, exact_source_substring) or (None, None, "").
+    Never fabricates or concatenates quotes.
+    """
+    q = (quote or "").strip()
+    if not q or not source_text:
+        return None, None, ""
+    idx = source_text.find(q)
+    if idx >= 0:
+        return idx, idx + len(q), source_text[idx : idx + len(q)]
+    idx_ci = source_text.casefold().find(q.casefold())
+    if idx_ci >= 0:
+        return idx_ci, idx_ci + len(q), source_text[idx_ci : idx_ci + len(q)]
+    # Whitespace-tolerant regex lookup returning the EXACT original slice from source_text
+    tokens = [re.escape(tok) for tok in q.split() if tok]
+    if tokens:
+        pat = re.compile(r"\s+".join(tokens), re.I)
+        m = pat.search(source_text)
+        if m:
+            return m.start(), m.end(), source_text[m.start() : m.end()]
+    return None, None, ""
+
+
+def build_evidence_record(
+    *,
+    field_name: str,
+    supporting_quote: str,
+    source_text: str = "",
+    source_document_id: Optional[int] = None,
+    source_hash: str = "",
+    extraction_method: str = "llm",
+    evidence_status: str = "VERIFIED",
+) -> EvidenceRecord:
+    """Create a structured single-source EvidenceRecord with exact offsets when verified."""
+    q = (supporting_quote or "").strip()
+    start_off: Optional[int] = None
+    end_off: Optional[int] = None
+    verified = False
+    if q and source_text:
+        s_off, e_off, exact_q = locate_quote_span(q, source_text)
+        if s_off is not None and e_off is not None:
+            start_off, end_off = s_off, e_off
+            q = exact_q
+            verified = True
+        elif verify_quote_in_source(q, source_text):
+            verified = True
+    src_h = source_hash or (hashlib.sha256(source_text.encode("utf-8")).hexdigest()[:16] if source_text else "")
+    return EvidenceRecord(
+        field_name=field_name,
+        supporting_quote=q[:300],
+        source_document_id=source_document_id,
+        source_hash=src_h,
+        source_start_offset=start_off,
+        source_end_offset=end_off,
+        verified_in_source=verified,
+        extraction_method=extraction_method,
+        evidence_status=evidence_status if (verified or not source_text) else "UNVERIFIED",
+    )
+
+
+def _merge_evidence_records(
+    existing_records: List[EvidenceRecord],
+    new_records: List[EvidenceRecord],
+) -> List[EvidenceRecord]:
+    """Deduplicate and preserve separate per-source EvidenceRecord entries without synthetic concatenation."""
+    merged: List[EvidenceRecord] = list(existing_records or [])
+    seen = {
+        (r.source_document_id, (r.supporting_quote or "").strip().casefold())
+        for r in merged
+        if (r.supporting_quote or "").strip()
+    }
+    for r in new_records or []:
+        q_clean = (r.supporting_quote or "").strip()
+        if not q_clean:
+            continue
+        sig = (r.source_document_id, q_clean.casefold())
+        if sig not in seen:
+            merged.append(r)
+            seen.add(sig)
+    return merged
+
+
+def _hydrate_prior_evidence_records(field_name: str, prev_dict: Dict[str, Any]) -> List[EvidenceRecord]:
+    raw_list = prev_dict.get("evidence_records")
+    out: List[EvidenceRecord] = []
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if isinstance(item, EvidenceRecord):
+                out.append(item)
+            elif isinstance(item, dict) and item.get("supporting_quote"):
+                out.append(EvidenceRecord(
+                    field_name=str(item.get("field_name") or field_name),
+                    supporting_quote=str(item.get("supporting_quote") or ""),
+                    source_document_id=item.get("source_document_id"),
+                    source_hash=str(item.get("source_hash") or ""),
+                    source_start_offset=item.get("source_start_offset"),
+                    source_end_offset=item.get("source_end_offset"),
+                    verified_in_source=bool(item.get("verified_in_source", True)),
+                    extraction_method=str(item.get("extraction_method") or "prior"),
+                    evidence_status=str(item.get("evidence_status") or "VERIFIED"),
+                ))
+    prev_q = str(prev_dict.get("supporting_quote") or "").strip()
+    if prev_q and not any(r.supporting_quote.casefold() == prev_q.casefold() for r in out):
+        out.append(EvidenceRecord(
+            field_name=field_name,
+            supporting_quote=prev_q,
+            source_document_id=prev_dict.get("source_document_id"),
+            verified_in_source=True,
+            extraction_method="prior",
+            evidence_status="VERIFIED",
+        ))
+    return out
+
+
 def merge_planner_with_existing(
     planner_out: PlannerOutput,
     existing_requirements: Dict[str, Any],
@@ -749,8 +937,10 @@ def merge_planner_with_existing(
     doc_id: Optional[int] = None,
     default_year: int = 2026,
 ) -> List[Dict[str, Any]]:
-    """Field-level AND track-level merge preserving confirmed prior requirements without false conflicts.
+    """Field-level AND track-level merge preserving confirmed prior requirements without synthetic quote concatenation.
 
+    Preserves separate multi-source `evidence_records` with original `source_document_id` while keeping
+    one valid verbatim primary `supporting_quote` from the authoritative source document.
     Returns a list of structured revision audit entries for `requirement_revisions`.
     """
     revisions: List[Dict[str, Any]] = []
@@ -764,6 +954,17 @@ def merge_planner_with_existing(
         cur: ExtractedField = getattr(planner_out, key)
         prev_status = str(prev.get("extraction_status") or "UNKNOWN").upper()
         prev_val = prev.get("value")
+        prev_ev = _hydrate_prior_evidence_records(key, prev)
+        cur_ev = list(cur.evidence_records or [])
+        if cur.supporting_quote and not any(r.supporting_quote.casefold() == cur.supporting_quote.strip().casefold() for r in cur_ev):
+            cur_ev.append(EvidenceRecord(
+                field_name=key,
+                supporting_quote=cur.supporting_quote.strip(),
+                source_document_id=cur.source_document_id or doc_id,
+                verified_in_source=True,
+                extraction_method="llm",
+                evidence_status="VERIFIED",
+            ))
 
         if prev_status in confirmed_statuses and prev_val not in (None, "", "unknown"):
             # Case A: Clarification reply omitted this field -> preserve previously confirmed value & evidence!
@@ -777,6 +978,7 @@ def merge_planner_with_existing(
                     confidence_estimate=float(prev.get("confidence_estimate") or 0.9),
                     validation_status="PRESERVED",
                     review_required=False,
+                    evidence_records=prev_ev,
                 )
                 setattr(planner_out, key, preserved)
                 planner_out.missing_fields = [m for m in planner_out.missing_fields if m != key]
@@ -792,21 +994,25 @@ def merge_planner_with_existing(
                     "supporting_evidence": preserved.supporting_quote,
                     "reason": "Omitted in follow-up reply; retained previously confirmed requirement.",
                 })
-            # Case B: Normalized values are equivalent -> confirm cleanly, NO false contradiction!
+            # Case B: Normalized values are equivalent -> keep ONE verbatim primary quote + multi-source evidence_records!
             elif values_equivalent(key, prev_val, cur.value, default_year=default_year):
-                merged_quote = cur.supporting_quote or str(prev.get("supporting_quote") or "")
-                prev_q = str(prev.get("supporting_quote") or "")
-                if prev_q and cur.supporting_quote and prev_q.casefold() != cur.supporting_quote.casefold():
-                    merged_quote = f"{prev_q} | {cur.supporting_quote}"[:300]
+                all_ev = _merge_evidence_records(prev_ev, cur_ev)
+                if prev_status == "HUMAN_VERIFIED":
+                    primary_quote = str(prev.get("supporting_quote") or "") or cur.supporting_quote
+                    primary_doc = prev.get("source_document_id")
+                else:
+                    primary_quote = cur.supporting_quote or str(prev.get("supporting_quote") or "")
+                    primary_doc = (cur.source_document_id or doc_id) if cur.supporting_quote else prev.get("source_document_id")
                 setattr(planner_out, key, ExtractedField(
                     value=prev_val if prev_status == "HUMAN_VERIFIED" else cur.value,
                     extraction_status="HUMAN_VERIFIED" if prev_status == "HUMAN_VERIFIED" else "KNOWN",
-                    source_document_id=prev.get("source_document_id") if prev_status == "HUMAN_VERIFIED" else (cur.source_document_id or doc_id),
+                    source_document_id=primary_doc,
                     source_location=cur.source_location or str(prev.get("source_location") or ""),
-                    supporting_quote=merged_quote,
+                    supporting_quote=primary_quote,
                     confidence_estimate=max(float(prev.get("confidence_estimate") or 0.9), cur.confidence_estimate),
                     validation_status="VERIFIED",
                     review_required=False,
+                    evidence_records=all_ev,
                 ))
                 planner_out.missing_fields = [m for m in planner_out.missing_fields if m != key]
                 revisions.append({
@@ -818,8 +1024,8 @@ def merge_planner_with_existing(
                     "source_type": "CLARIFICATION_MERGE",
                     "merge_decision": "EQUIVALENT_RECONFIRMED",
                     "source_document_id": doc_id,
-                    "supporting_evidence": cur.supporting_quote,
-                    "reason": "Normalized value matches prior confirmed value; appended evidence without conflict.",
+                    "supporting_evidence": primary_quote,
+                    "reason": "Normalized value matches prior confirmed value; recorded multi-source evidence without conflict.",
                 })
             # Case C: Follow-up only gave a vague/inferred mention while prior is confirmed -> keep prior & note warning
             elif cur.extraction_status in {"INFERRED", "UNCONFIRMED"}:
@@ -832,17 +1038,24 @@ def merge_planner_with_existing(
                     confidence_estimate=float(prev.get("confidence_estimate") or 0.9),
                     validation_status="PRESERVED",
                     review_required=False,
+                    evidence_records=_merge_evidence_records(prev_ev, cur_ev),
                 ))
             # Case D: Genuine incompatible confirmed change -> record contradiction & mark CONFLICTED
             else:
                 conflict_msg = f"Field '{key}' changed from confirmed '{prev_val}' to '{cur.value}' — confirm override."
                 if conflict_msg not in planner_out.contradictions:
                     planner_out.contradictions.append(conflict_msg)
+                for r in cur_ev:
+                    r.evidence_status = "CONFLICTING"
+                all_ev = _merge_evidence_records(prev_ev, cur_ev)
                 # Preserve HUMAN_VERIFIED until a human explicitly approves the new value
                 cur.extraction_status = "CONFLICTED"
                 cur.review_required = True
+                cur.evidence_records = all_ev
                 if prev_status == "HUMAN_VERIFIED":
                     cur.value = prev_val
+                    cur.supporting_quote = str(prev.get("supporting_quote") or cur.supporting_quote)
+                    cur.source_document_id = prev.get("source_document_id")
                 revisions.append({
                     "field_key": key,
                     "previous_value": prev_val,
@@ -857,6 +1070,9 @@ def merge_planner_with_existing(
                 })
         elif prev_val not in (None, "", "unknown") and cur.extraction_status in confirmed_statuses and cur.value not in (None, "", "unknown"):
             # Upgrading previously UNCONFIRMED/INFERRED value to confirmed KNOWN!
+            for r in prev_ev:
+                r.evidence_status = "SUPERSEDED"
+            cur.evidence_records = _merge_evidence_records(prev_ev, cur_ev)
             revisions.append({
                 "field_key": key,
                 "previous_value": prev_val,
@@ -880,6 +1096,7 @@ def merge_planner_with_existing(
                 confidence_estimate=float(prev.get("confidence_estimate") or 0.5),
                 validation_status="PRESERVED",
                 review_required=True,
+                evidence_records=prev_ev,
             ))
 
     # 2. Training Tracks merge (prevents losing Computer/Business tracks when reply only specifies Logic or headcount!)
@@ -901,6 +1118,8 @@ def merge_planner_with_existing(
             p_cert = pt.get("certification_required")
             p_cert_st = str(pt.get("certification_status") or ("KNOWN" if p_cert is not None else "UNKNOWN")).upper()
             p_quote = str(pt.get("supporting_quote") or "")
+            p_doc_id = pt.get("source_document_id")
+            p_ev = _hydrate_prior_evidence_records(f"track:{sk_name}", pt)
 
             cur_t = cur_by_skill.get(sk_key)
             if cur_t is None:
@@ -915,6 +1134,8 @@ def merge_planner_with_existing(
                     supporting_quote=p_quote,
                     confidence_estimate=float(pt.get("confidence_estimate") or 0.9),
                     notes="Preserved from prior requirement.",
+                    source_document_id=p_doc_id,
+                    evidence_records=p_ev,
                 ))
                 revisions.append({
                     "field_key": f"track:{sk_name}",
@@ -924,7 +1145,7 @@ def merge_planner_with_existing(
                     "new_status": p_payer_st,
                     "source_type": "CLARIFICATION_MERGE",
                     "merge_decision": "PRESERVED_PRIOR",
-                    "source_document_id": pt.get("source_document_id"),
+                    "source_document_id": p_doc_id,
                     "supporting_evidence": p_quote,
                     "reason": f"Track '{sk_name}' omitted in clarification reply; preserved prior definition.",
                 })
@@ -957,6 +1178,16 @@ def merge_planner_with_existing(
                     if p_cert_st == "HUMAN_VERIFIED":
                         final_cert = p_cert
 
+                cur_t_ev = list(cur_t.evidence_records or [])
+                if cur_t.supporting_quote and not any(r.supporting_quote.casefold() == cur_t.supporting_quote.strip().casefold() for r in cur_t_ev):
+                    cur_t_ev.append(EvidenceRecord(
+                        field_name=f"track:{cur_t.skill}",
+                        supporting_quote=cur_t.supporting_quote.strip(),
+                        source_document_id=cur_t.source_document_id or doc_id,
+                        verified_in_source=True,
+                        extraction_method="llm",
+                        evidence_status="VERIFIED",
+                    ))
                 merged_tracks.append(TrackRequirement(
                     skill=cur_t.skill,
                     required=final_req,
@@ -967,6 +1198,10 @@ def merge_planner_with_existing(
                     supporting_quote=cur_t.supporting_quote or p_quote,
                     confidence_estimate=max(cur_t.confidence_estimate, float(pt.get("confidence_estimate") or 0.0)),
                     notes=cur_t.notes or "Merged with prior track.",
+                    requirement_scope="REQUIRED" if final_req is True else ("NOT_REQUIRED" if final_req is False else "PROPOSED"),
+                    certification_scope="ALL_TRAINEES" if final_cert is True else ("NONE" if final_cert is False else "UNKNOWN"),
+                    source_document_id=(cur_t.source_document_id or doc_id) if cur_t.supporting_quote else p_doc_id,
+                    evidence_records=_merge_evidence_records(p_ev, cur_t_ev),
                 ))
 
         for cur_t in planner_out.tracks:
@@ -990,6 +1225,844 @@ def merge_planner_with_existing(
     return revisions
 
 
+def chunk_document_by_token_budget(
+    text: str,
+    *,
+    header_prefix: str = "",
+    max_chunk_tokens: int = 700,
+) -> List[str]:
+    """Split a document into budget-compliant source-aware chunks without clipping tail content."""
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return [""]
+    cap = max(80, int(max_chunk_tokens))
+    if estimate_tokens(clean_text) <= cap:
+        return [clean_text]
+
+    hdr = (header_prefix or "").strip()
+    if hdr and estimate_tokens(hdr) > max(30, cap // 4):
+        hdr = ""
+
+    def _split_oversized(segment: str, limit: int) -> List[str]:
+        if estimate_tokens(segment) <= limit:
+            return [segment]
+        lines = [ln.strip() for ln in segment.splitlines() if ln.strip()]
+        if len(lines) > 1:
+            out_parts: List[str] = []
+            cur_ln: List[str] = []
+            for ln in lines:
+                cand = "\n".join(cur_ln + [ln]) if cur_ln else ln
+                if estimate_tokens(cand) <= limit:
+                    cur_ln.append(ln)
+                else:
+                    if cur_ln:
+                        out_parts.append("\n".join(cur_ln))
+                        cur_ln = []
+                    if estimate_tokens(ln) <= limit:
+                        cur_ln = [ln]
+                    else:
+                        out_parts.extend(_split_oversized_sentences(ln, limit))
+            if cur_ln:
+                out_parts.append("\n".join(cur_ln))
+            return out_parts
+        return _split_oversized_sentences(segment, limit)
+
+    def _split_oversized_sentences(line: str, limit: int) -> List[str]:
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", line) if s.strip()]
+        if len(sents) > 1:
+            parts: List[str] = []
+            cur = ""
+            for s in sents:
+                cand = f"{cur} {s}".strip() if cur else s
+                if estimate_tokens(cand) <= limit:
+                    cur = cand
+                else:
+                    if cur:
+                        parts.append(cur)
+                    if estimate_tokens(s) <= limit:
+                        cur = s
+                    else:
+                        parts.extend(_split_words(s, limit))
+                        cur = ""
+            if cur:
+                parts.append(cur)
+            return parts
+        return _split_words(line, limit)
+
+    def _split_words(text_seg: str, limit: int) -> List[str]:
+        words = text_seg.split()
+        if not words:
+            step = max(120, limit * 3)
+            return [text_seg[i : i + step] for i in range(0, len(text_seg), step)]
+        parts: List[str] = []
+        cur_w: List[str] = []
+        for w in words:
+            cand = " ".join(cur_w + [w]) if cur_w else w
+            if estimate_tokens(cand) <= limit:
+                cur_w.append(w)
+            else:
+                if cur_w:
+                    parts.append(" ".join(cur_w))
+                    cur_w = [w]
+                else:
+                    # Single ultra-long token
+                    step = max(80, limit * 3)
+                    parts.extend([w[i : i + step] for i in range(0, len(w), step)])
+                    cur_w = []
+        if cur_w:
+            parts.append(" ".join(cur_w))
+        return parts
+
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", clean_text) if p.strip()]
+    if not paragraphs:
+        paragraphs = [clean_text]
+
+    raw_chunks: List[str] = []
+    cur_paras: List[str] = []
+    for para in paragraphs:
+        first_chunk = len(raw_chunks) == 0
+        eff_cap = cap if (first_chunk or not hdr) else max(50, cap - estimate_tokens(hdr) - 4)
+        cand = "\n\n".join(cur_paras + [para]) if cur_paras else para
+        if estimate_tokens(cand) <= eff_cap:
+            cur_paras.append(para)
+        else:
+            if cur_paras:
+                chunk_txt = "\n\n".join(cur_paras)
+                if not first_chunk and hdr and hdr.casefold() not in chunk_txt.casefold():
+                    chunk_txt = f"{hdr}\n\n{chunk_txt}"
+                raw_chunks.append(chunk_txt)
+                cur_paras = []
+            # Recompute eff_cap for next chunk
+            next_first = len(raw_chunks) == 0
+            eff_cap = cap if (next_first or not hdr) else max(50, cap - estimate_tokens(hdr) - 4)
+            if estimate_tokens(para) <= eff_cap:
+                cur_paras = [para]
+            else:
+                for sub in _split_oversized(para, eff_cap):
+                    sub_txt = sub
+                    if len(raw_chunks) > 0 and hdr and hdr.casefold() not in sub_txt.casefold():
+                        sub_txt = f"{hdr}\n\n{sub_txt}"
+                    raw_chunks.append(sub_txt)
+    if cur_paras:
+        chunk_txt = "\n\n".join(cur_paras)
+        if len(raw_chunks) > 0 and hdr and hdr.casefold() not in chunk_txt.casefold():
+            chunk_txt = f"{hdr}\n\n{chunk_txt}"
+        raw_chunks.append(chunk_txt)
+    return raw_chunks or [clean_text]
+
+
+def _expand_quote_in_source(quote: str, source_text: str) -> str:
+    """Return the enclosing sentence/line in source_text containing quote so truncated snippets cannot hide modifiers."""
+    q_norm = " ".join((quote or "").strip().casefold().split())
+    if not q_norm or not source_text:
+        return quote or ""
+    src_lines = [ln.strip() for ln in source_text.splitlines() if ln.strip()]
+    matched_lines: List[str] = []
+    for ln in src_lines:
+        ln_norm = " ".join(ln.casefold().split())
+        if q_norm in ln_norm:
+            matched_lines.append(ln)
+    if not matched_lines:
+        q_toks = [t for t in re.findall(r"[a-z0-9]+", q_norm) if len(t) >= 3]
+        if q_toks:
+            for ln in src_lines:
+                ln_low = ln.casefold()
+                hits = sum(1 for t in set(q_toks) if re.search(rf"\b{re.escape(t)}\b", ln_low))
+                if hits / len(set(q_toks)) >= 0.75:
+                    matched_lines.append(ln)
+    if not matched_lines:
+        return quote
+    # Narrow multi-sentence lines to only sentences touching the quote words when possible
+    q_toks_set = set(re.findall(r"[a-z0-9]+", q_norm))
+    selected_sents: List[str] = []
+    for ln in matched_lines:
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", ln) if s.strip()]
+        if len(sents) <= 1:
+            selected_sents.append(ln)
+            continue
+        for s in sents:
+            s_low = " ".join(s.casefold().split())
+            if q_norm in s_low or len(q_toks_set & set(re.findall(r"[a-z0-9]+", s_low))) >= max(1, min(3, len(q_toks_set))):
+                selected_sents.append(s)
+    return " ".join(selected_sents) if selected_sents else " ".join(matched_lines)
+
+
+def _skill_synonyms_map(known_skills: List[str]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for sk in sorted({s for s in known_skills if s}):
+        key = sk.casefold()
+        syns = [re.escape(key)]
+        if key == "computer":
+            syns.extend([r"computers?", r"excel", r"sql", r"digital\s+skills"])
+        elif key == "business":
+            syns.extend([r"communication", r"email\s+etiquette", r"customers?\s+on\s+the\s+phone", r"customer\s+service", r"soft\s+skills"])
+        elif key == "logic":
+            syns.extend([r"aptitude", r"problem\s+solving", r"reasoning", r"logical"])
+        out[key] = syns
+    return out
+
+
+def _extract_skill_clause(skill: str, text: str, known_skills: List[str]) -> str:
+    """Return the sentence/bullet/semicolon sub-clause within text mentioning `skill` (or its catalog synonyms)."""
+    if not text:
+        return ""
+    all_skills = list(dict.fromkeys(list(known_skills) + [skill]))
+    syns_map = _skill_synonyms_map(all_skills)
+    syns = syns_map.get(skill.casefold(), [re.escape(skill.casefold())])
+    pat = re.compile(r"\b(?:" + "|".join(syns) + r")\b", re.I)
+    other_syns = [s for k, slist in syns_map.items() if k != skill.casefold() for s in slist]
+    other_pat = re.compile(r"\b(?:" + "|".join(other_syns) + r")\b", re.I) if other_syns else None
+
+    clauses: List[str] = []
+    for ln in [x.strip() for x in text.splitlines() if x.strip()]:
+        units = [ln] if re.match(r"^[-*•\d.)]+\s+", ln) else [s.strip() for s in re.split(r"(?<=[.!?])\s+", ln) if s.strip()]
+        for u in units:
+            if not pat.search(u):
+                continue
+            sub_parts = [p.strip() for p in u.split(";") if p.strip()]
+            if len(sub_parts) > 1 and any(pat.search(p) for p in sub_parts):
+                u_parts = [p for p in sub_parts if pat.search(p)]
+            else:
+                u_parts = [u]
+            for part in u_parts:
+                # If a single clause still mentions another skill separated by ', ' or ' and ', narrow to matching segment
+                if other_pat and other_pat.search(part):
+                    comma_segs = [c.strip() for c in re.split(r"\s*,\s*(?=[A-Z])|\s+while\s+|\s+whereas\s+", part) if c.strip()]
+                    if len(comma_segs) > 1 and any(pat.search(c) for c in comma_segs):
+                        clauses.extend(c for c in comma_segs if pat.search(c))
+                        continue
+                clauses.append(part)
+    return " ".join(clauses) if clauses else text
+
+
+def _extract_all_dates_from_text(text: str, default_year: int = 2026) -> List[str]:
+    found: List[str] = []
+    for m in re.finditer(r"\b(\d{4}-\d{2}-\d{2})\b", text):
+        found.append(m.group(1))
+    for m in re.finditer(rf"\b(\d{{1,2}})\s+({_MONTH_RE})(?:\s+(\d{{4}}))?\b", text, re.I):
+        day, mon, yr = m.group(1), m.group(2)[:3], m.group(3) or str(default_year)
+        try:
+            iso = datetime.strptime(f"{day} {mon} {yr}", "%d %b %Y").date().isoformat()
+            found.append(iso)
+        except ValueError:
+            pass
+    for m in re.finditer(rf"\b({_MONTH_RE})\s+(\d{{1,2}})(?:,?\s+(\d{{4}}))?\b", text, re.I):
+        mon, day, yr = m.group(1)[:3], m.group(2), m.group(3) or str(default_year)
+        try:
+            iso = datetime.strptime(f"{day} {mon} {yr}", "%d %b %Y").date().isoformat()
+            found.append(iso)
+        except ValueError:
+            pass
+    return found
+
+
+_APPROX_QTY_RE = re.compile(r"\b(around|approx(?:imately)?|about|roughly|nearly|tentative(?:ly)?|maybe|unclear|tbd)\b|~|(?<!\d-)\b\d{1,3}\s*[-–]\s*\d{1,4}\b(?!-\d)|\b\d+\s+to\s+\d+\b", re.I)
+_VAGUE_DATE_RE = re.compile(r"\b(early|mid|late|end\s+of|tentative(?:ly)?|around|approx(?:imately)?|sometime|maybe|tbd)\b", re.I)
+_CLIENT_PAYER_RE = re.compile(r"\b(we\s+will\s+pay|client\s+(?:will\s+)?pay|paid\s+by\s+(?:the\s+)?client|our\s+cost|client'?s?\s+(?:cost|expense|budget)|we'?ll\s+bear|we\s+bear|we\s+can\s+cover)\b", re.I)
+_ABC_PAYER_RE = re.compile(r"\b(abc(?:\s+corp)?\s+(?:as\s+usual|will\s+pay|pays?|bears?|covers?)|paid\s+by\s+abc|billed\s+to\s+abc|at\s+abc'?s?\s+cost)\b", re.I)
+_TRAINEE_PAYER_RE = re.compile(r"\b(trainees?\s+(?:can|will|to|shall|must)?\s*(?:bear|pay|cover)|paid\s+by\s+trainees?|trainee[- ]?paid|self[- ]?paid|candidates?\s+(?:pay|bear))\b", re.I)
+_COST_DEFER_RE = re.compile(r"\b(cost\s+we\s+can\s+discuss|discuss\s+(?:the\s+)?(?:cost|fee|pricing|payer)|who\s+pays|payer\s+tbd)\b", re.I)
+_CERT_REQ_RE = re.compile(r"\b(need\s+(?:them\s+)?certif(?:ied|ication)|certif(?:ied|ication)?\s+(?:is\s+)?(?:required|mandatory|must|needed)|(?:mandatory|required|compulsory)\s+certif(?:ied|ication)|must\s+be\s+certified|with\s+certif(?:ied|ication)|get\s+certified)\b|,\s*certified\b", re.I)
+_CERT_NOT_REQ_RE = re.compile(r"\b(no\s+certif(?:ication|ied)?|without\s+certif(?:ication|ied)?|certif(?:ication)?\s+(?:is\s+)?not\s+(?:required|needed|mandatory)|skip\s+certif(?:ication)?|not\s+need\s+certif)\b", re.I)
+_CERT_UNCERTAIN_RE = re.compile(r"\b((?:some\s+of\s+them\s+)?may\s+need\s+certif|might\s+need\s+certif|maybe\s+certif|not\s+sure\s+about\s+certif|certif(?:ication)?\s+(?:is\s+)?optional|if\s+certif|whether\s+certif)\b", re.I)
+_TRACK_EXCL_RE = re.compile(r"\b(not\s+needed|not\s+required|no\s+need\s+for|without|exclude|excluded|skip|omit|don'?t\s+need|do\s+not\s+need)\b", re.I)
+_TRACK_OPTIONAL_RE = re.compile(r"\b(desired|desirable|nice\s+to\s+have|good\s+to\s+have|optional|if\s+possible|if\s+time\s+permits|preferable|bonus|advantageous|should\s+know|good\s+with|familiar\s+with|comfortable\s+with)\b", re.I)
+_TRACK_UNCERTAIN_RE = re.compile(r"\b(maybe|might|could\s+also)\b", re.I)
+_TRACK_MANDATORY_RE = re.compile(r"\b(must|mandatory|required|essential|compulsory|need(?:\s+them)?\s+(?:trained|to\s+be\s+trained)|require\s+.*?\s+training)\b", re.I)
+
+
+def _try_locate_value_span_in_source(fname: str, val: Any, source_text: str) -> Optional[str]:
+    """Deterministically locate an exact verbatim supporting line/span when the LLM's value truly exists in source_text.
+
+    Strictly refuses to invent evidence: only returns a verbatim substring of `source_text`
+    when the exact scalar value (e.g., email address, city name, exact contact name) genuinely appears there.
+    """
+    if not source_text or val in (None, "", "unknown"):
+        return None
+    s_val = str(val).strip()
+    if not s_val:
+        return None
+    if fname == "contact_email":
+        if "@" not in s_val:
+            return None
+        for ln in source_text.splitlines():
+            if s_val.casefold() in ln.casefold():
+                return ln.strip()[:260]
+        return None
+    if fname == "contact_name":
+        for ln in source_text.splitlines():
+            if re.search(rf"\b{re.escape(s_val)}\b", ln, re.I):
+                return ln.strip()[:260]
+        return None
+    if fname == "location":
+        # Only recover if the city appears verbatim and is NOT negated
+        for ln in source_text.splitlines():
+            if re.search(rf"\b{re.escape(s_val)}\b", ln, re.I):
+                if not re.search(rf"\b(?:not\s+(?:in|at)|except)\s+{re.escape(s_val)}\b", ln, re.I):
+                    return ln.strip()[:260]
+        return None
+    if fname == "client_name":
+        for ln in source_text.splitlines():
+            if re.search(rf"\b{re.escape(s_val)}\b", ln, re.I):
+                return ln.strip()[:260]
+        return None
+    if fname == "role_title":
+        for ln in source_text.splitlines():
+            if s_val.casefold() in ln.casefold():
+                return ln.strip()[:260]
+        return None
+    return None
+
+
+def validate_scalar_fields_semantic(
+    fields_map: Dict[str, ExtractedField],
+    brief_text: str,
+    *,
+    known_vendors: List[str],
+    known_cities: List[str],
+    default_year: int = 2026,
+    source_texts_by_doc_id: Optional[Dict[int, str]] = None,
+    current_doc_id: Optional[int] = None,
+) -> Tuple[List[str], List[str]]:
+    """Semantic validation for every scalar field: supporting_quote must exist in its actual source doc AND semantically support value."""
+    hard_errs: List[str] = []
+    warnings: List[str] = []
+    known_cities_clean = sorted({c.strip() for c in known_cities if c and not c.strip().startswith("(")}, key=len, reverse=True)
+    src_map: Dict[int, str] = dict(source_texts_by_doc_id or {})
+    if current_doc_id is not None and current_doc_id not in src_map:
+        src_map[current_doc_id] = brief_text
+
+    # Normalize headcount/work_mode/training_mode up front for consistent downstream checks
+    if "headcount" in fields_map and fields_map["headcount"].value is not None and not isinstance(fields_map["headcount"].value, int):
+        nhc = normalize_field_value("headcount", fields_map["headcount"].value, default_year=default_year)
+        if isinstance(nhc, int):
+            fields_map["headcount"].value = nhc
+    if "work_mode" in fields_map and fields_map["work_mode"].value:
+        fields_map["work_mode"].value = normalize_field_value("work_mode", fields_map["work_mode"].value, default_year=default_year)
+    if "training_mode_preference" in fields_map and fields_map["training_mode_preference"].value:
+        fields_map["training_mode_preference"].value = normalize_field_value("training_mode_preference", fields_map["training_mode_preference"].value, default_year=default_year)
+
+    for fname, f in fields_map.items():
+        val = f.value
+        status = (f.extraction_status or "UNKNOWN").upper()
+        has_val = val not in (None, "", "unknown")
+
+        if status == "KNOWN" and not has_val:
+            hard_errs.append(f"Field '{fname}' marked KNOWN with empty/null value.")
+            continue
+        if not has_val and status != "KNOWN":
+            continue
+
+        # Resolve the authoritative source document text for THIS field (multi-source safe!)
+        field_doc_id = f.source_document_id
+        target_source = brief_text
+        if field_doc_id is not None and field_doc_id in src_map:
+            target_source = src_map[field_doc_id]
+        elif field_doc_id is not None and current_doc_id is not None and field_doc_id != current_doc_id and f.validation_status == "PRESERVED":
+            # Preserved field from an earlier verified source document whose raw text wasn't re-passed
+            continue
+
+        # If a quote is missing or failed verbatim match (e.g. legacy/paraphrased snippet), attempt deterministic
+        # verbatim span lookup in the authoritative source ONLY when the exact value is genuinely present there!
+        quote_ok = bool(f.supporting_quote and verify_quote_in_source(f.supporting_quote, target_source))
+        if not quote_ok and src_map:
+            # Check if quote came from another valid project source document (e.g., clarification citing initial brief)
+            for alt_doc_id, alt_txt in src_map.items():
+                if f.supporting_quote and verify_quote_in_source(f.supporting_quote, alt_txt):
+                    target_source = alt_txt
+                    f.source_document_id = alt_doc_id
+                    quote_ok = True
+                    break
+        if not quote_ok:
+            recovered_q = _try_locate_value_span_in_source(fname, val, target_source)
+            if not recovered_q and src_map:
+                for alt_doc_id, alt_txt in src_map.items():
+                    rq = _try_locate_value_span_in_source(fname, val, alt_txt)
+                    if rq:
+                        recovered_q = rq
+                        target_source = alt_txt
+                        f.source_document_id = alt_doc_id
+                        break
+            if recovered_q:
+                f.supporting_quote = recovered_q
+                quote_ok = True
+                warnings.append(f"Field '{fname}' supporting_quote aligned to verbatim source span.")
+
+        # Any extracted non-null value or KNOWN claim MUST have a verbatim quote in its source document
+        if not quote_ok:
+            if status == "KNOWN" or fname in {"location", "headcount", "start_date", "interview_date", "offer_date", "joining_date", "work_mode", "preferred_vendor", "contact_email"}:
+                hard_errs.append(f"Field '{fname}' value '{val}' lacks a verbatim supporting_quote in brief.")
+            else:
+                f.review_required = True
+                warnings.append(f"Field '{fname}' quote could not be verified verbatim; flagged for review.")
+            continue
+
+        # Record structured verified EvidenceRecord with exact source offsets
+        ev_rec = build_evidence_record(
+            field_name=fname,
+            supporting_quote=f.supporting_quote,
+            source_text=target_source,
+            source_document_id=f.source_document_id if f.source_document_id is not None else current_doc_id,
+            extraction_method="llm",
+        )
+        if ev_rec.verified_in_source and ev_rec.supporting_quote:
+            f.supporting_quote = ev_rec.supporting_quote
+            f.evidence_records = _merge_evidence_records(f.evidence_records, [ev_rec])
+
+        q = f.supporting_quote.strip()
+        q_low = q.casefold()
+        enclosing = _expand_quote_in_source(q, target_source)
+        enc_low = enclosing.casefold()
+
+        if fname == "location":
+            city_val = " ".join(str(val).strip().split())
+            city_low = city_val.casefold()
+            if re.search(r"\b(tbd|unknown|multiple|anywhere|flexible)\b", city_low):
+                if status == "KNOWN":
+                    hard_errs.append(f"Field 'location' marked KNOWN with non-specific value '{city_val}'.")
+                continue
+            if not re.search(rf"\b{re.escape(city_low)}\b", q_low):
+                other_hits = [c for c in known_cities_clean if re.search(rf"\b{re.escape(c.casefold())}\b", enc_low)]
+                hard_errs.append(
+                    f"Field 'location' value '{city_val}' contradicts supporting_quote '{q}'"
+                    + (f" (quote mentions {other_hits})" if other_hits else ".")
+                )
+                continue
+            if re.search(rf"\b(?:not\s+(?:in|at)|except)\s+{re.escape(city_low)}\b", enc_low):
+                hard_errs.append(f"Field 'location' value '{city_val}' is negated in quote '{enclosing}'.")
+                continue
+            # Also verify brief does not contradict if enclosing has another primary city cue without city_val
+            if status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+        elif fname == "headcount":
+            if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+                hard_errs.append(f"Field 'headcount' must be a positive integer (got {val!r}).")
+                continue
+            # Exact integer must appear in quote outside date/currency tokens
+            q_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", q_low)
+            q_no_curr = re.sub(r"(?:rs\.?|₹|inr)\s*[\d,]+", " ", q_no_dates)
+            if not re.search(rf"\b{val}\b", q_no_curr):
+                hard_errs.append(f"Field 'headcount' value {val} is not supported by an exact integer in supporting_quote '{q}'.")
+                continue
+            enc_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", enc_low)
+            if status == "KNOWN" and (_APPROX_QTY_RE.search(q_no_dates) or _APPROX_QTY_RE.search(enc_no_dates)):
+                hard_errs.append(f"Field 'headcount' marked KNOWN despite approximate/uncertain phrasing in '{enclosing}'.")
+                continue
+            if status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+        elif fname in {"start_date", "interview_date", "offer_date", "joining_date"}:
+            norm_iso = normalize_field_value(fname, val, default_year=default_year)
+            if status == "KNOWN":
+                if not isinstance(norm_iso, str) or not re.match(r"^\d{4}-\d{2}-\d{2}$", norm_iso):
+                    hard_errs.append(f"Field '{fname}' marked KNOWN without exact ISO date (got {val!r}).")
+                    continue
+                if _VAGUE_DATE_RE.search(q_low) or _VAGUE_DATE_RE.search(enc_low):
+                    # Allow vague phrase only when another specific milestone clause in the multi-clause line isn't vague
+                    # Check the sub-clause touching this milestone keyword or date string
+                    milestone_kw = fname.replace("_date", "")
+                    sub_clauses = [c.strip() for c in re.split(r"[.;,]", enclosing) if c.strip()]
+                    matching_subs = [c for c in sub_clauses if milestone_kw in c.casefold() or _parse_human_date(c, default_year=default_year) == norm_iso]
+                    check_target = " ".join(matching_subs) if matching_subs else enclosing
+                    if _VAGUE_DATE_RE.search(check_target.casefold()):
+                        hard_errs.append(f"Field '{fname}' marked KNOWN despite vague/tentative phrasing in '{check_target}'.")
+                        continue
+                dates_in_q = _extract_all_dates_from_text(q, default_year=default_year)
+                if norm_iso not in dates_in_q:
+                    hard_errs.append(f"Field '{fname}' date '{norm_iso}' does not match any date in supporting_quote '{q}'.")
+                    continue
+                milestone_kw_map = {
+                    "start_date": r"\b(start|starts|starting|begin|commence|kickoff|kick\s+off|training)\b",
+                    "interview_date": r"\b(interview|interviews|assessment|selection)\b",
+                    "offer_date": r"\b(offer|offers|rollout)\b",
+                    "joining_date": r"\b(join|joining|onboard|onboarding)\b",
+                }
+                other_kws = [pat for k, pat in milestone_kw_map.items() if k != fname]
+                if not re.search(milestone_kw_map[fname], enc_low) and any(re.search(op, enc_low) for op in other_kws):
+                    hard_errs.append(f"Field '{fname}' quote '{enclosing}' describes a different milestone.")
+                    continue
+                f.value = norm_iso
+                f.validation_status = "VERIFIED"
+
+        elif fname == "work_mode":
+            wm = str(val).casefold()
+            if wm not in {"on_site", "off_site", "hybrid"}:
+                hard_errs.append(f"Field 'work_mode' has invalid value '{val}'.")
+                continue
+            if wm == "on_site":
+                if not re.search(r"\b(on[- ]?site|in[- ]?office|work\s+(?:from|at)\s+(?:office|hub|site)|at\s+(?:the\s+)?hub|wfo)\b", enc_low):
+                    hard_errs.append(f"Field 'work_mode'='on_site' unsupported by quote '{enclosing}'.")
+                    continue
+            elif wm == "off_site":
+                if not re.search(r"\b(off[- ]?site|remote(?:ly)?|work\s+from\s+home|wfh|virtual\s+role)\b", enc_low):
+                    hard_errs.append(f"Field 'work_mode'='off_site' unsupported by quote '{enclosing}'.")
+                    continue
+            elif wm == "hybrid" and "hybrid" not in enc_low:
+                hard_errs.append(f"Field 'work_mode'='hybrid' unsupported by quote '{enclosing}'.")
+                continue
+            if status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+        elif fname == "training_mode_preference":
+            tm = str(val).casefold()
+            if tm not in {"classroom", "online", "hybrid", "either"}:
+                hard_errs.append(f"Field 'training_mode_preference' has invalid value '{val}'.")
+                continue
+            if tm == "classroom":
+                # Allow INFERRED when derived from work_mode="on-site", require classroom/in-person cue for KNOWN
+                has_classroom = bool(re.search(r"\b(classroom|in[- ]?person|offline\s+training|physical\s+class)\b", enc_low))
+                has_onsite = bool(re.search(r"\bon[- ]?site\b", enc_low))
+                if not (has_classroom or (status != "KNOWN" and has_onsite)):
+                    hard_errs.append(f"Field 'training_mode_preference'='classroom' unsupported by quote '{enclosing}'.")
+                    continue
+            elif tm == "online":
+                if not re.search(r"\b(online|virtual|live\s+remote|zoom|teams)\b", enc_low):
+                    hard_errs.append(f"Field 'training_mode_preference'='online' unsupported by quote '{enclosing}'.")
+                    continue
+            if status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+        elif fname == "preferred_vendor":
+            pv_str = str(val).strip()
+            pv_low = pv_str.casefold()
+            if known_vendors and not any(pv_low in v.casefold() or v.split()[0].casefold() in pv_low for v in known_vendors):
+                hard_errs.append(f"Invented/unknown preferred vendor '{pv_str}' not found in vendor catalog.")
+                continue
+            first_tok = pv_low.split()[0]
+            if first_tok and first_tok not in q_low and first_tok not in enc_low:
+                hard_errs.append(f"Preferred vendor '{pv_str}' not mentioned in supporting_quote '{q}'.")
+                continue
+            if status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+        elif fname == "client_name":
+            cv_str = str(val).strip()
+            cv_low = cv_str.casefold()
+            # Do NOT allow client_name guessed solely from an email address/domain to stay KNOWN
+            non_email_q = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "", q).casefold()
+            if status == "KNOWN" and "@" in q and cv_low not in non_email_q:
+                f.extraction_status = "INFERRED"
+                f.review_required = True
+                warnings.append("client_name inferred solely from email header domain; downgraded to INFERRED for verification.")
+            else:
+                toks = [t for t in re.findall(r"[a-z0-9]+", cv_low) if len(t) >= 2 and t not in {"ltd", "inc", "corp", "pvt", "llc"}]
+                if toks and not any(t in q_low for t in toks):
+                    hard_errs.append(f"Field 'client_name' value '{cv_str}' not found in supporting_quote '{q}'.")
+                    continue
+            if f.extraction_status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+        elif fname == "contact_name":
+            cn_low = str(val).strip().casefold()
+            toks = [t for t in re.findall(r"[a-z]+", cn_low) if len(t) >= 2]
+            if toks and not any(t in q_low for t in toks):
+                hard_errs.append(f"Field 'contact_name' value '{val}' not supported by quote '{q}'.")
+                continue
+            if status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+        elif fname == "contact_email":
+            em = str(val).strip().casefold()
+            if "@" not in em or em not in q_low:
+                hard_errs.append(f"Field 'contact_email' value '{val}' not found in supporting_quote '{q}'.")
+                continue
+            if status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+        elif fname == "role_title":
+            rt_toks = [t for t in re.findall(r"[a-z0-9]+", str(val).casefold()) if len(t) >= 3 and t not in {"for", "the", "and", "role", "roles", "team", "batch"}]
+            if rt_toks and not any(t in q_low for t in rt_toks):
+                hard_errs.append(f"Field 'role_title' value '{val}' not supported by quote '{q}'.")
+                continue
+            if status == "KNOWN":
+                f.validation_status = "VERIFIED"
+
+    return hard_errs, warnings
+
+
+def validate_tracks_semantic(
+    tracks: List[TrackRequirement],
+    brief_text: str,
+    *,
+    known_skills: List[str],
+    contradictions_out: Optional[List[str]] = None,
+) -> Tuple[List[str], List[str]]:
+    """Semantic validation for TrackRequirements: verifies skill, scope (mandatory vs desired/excluded), payer, and certification."""
+    hard_errs: List[str] = []
+    warnings: List[str] = []
+    syns_map = _skill_synonyms_map(known_skills + [t.skill for t in tracks])
+    low_brief = (brief_text or "").casefold()
+    # Global payer statements applying explicitly to all tracks/training
+    global_payer_lines = " ".join(
+        ln for ln in brief_text.splitlines()
+        if re.search(r"\b(all\s+training|entire\s+batch|all\s+tracks|overall\s+cost)\b", ln, re.I)
+    ).casefold()
+    brief_cert_lines = " ".join(
+        ln for ln in brief_text.splitlines()
+        if re.search(r"\bcertif", ln, re.I)
+    ).casefold()
+
+    for t in tracks:
+        if not t.supporting_quote or not verify_quote_in_source(t.supporting_quote, brief_text):
+            hard_errs.append(f"Track '{t.skill}' lacks a verbatim supporting_quote in brief.")
+            continue
+
+        enclosing = _expand_quote_in_source(t.supporting_quote, brief_text)
+        skill_clause = _extract_skill_clause(t.skill, enclosing, known_skills)
+        # If brief has more context on the skill than the partial snippet, also inspect brief's clause for this skill
+        brief_skill_clause = _extract_skill_clause(t.skill, brief_text, known_skills)
+        combined_skill_ctx = f"{t.supporting_quote} {skill_clause} {brief_skill_clause}".casefold()
+
+        # Verify quote actually references this skill or one of its known synonyms
+        sk_syns = syns_map.get(t.skill.casefold(), [re.escape(t.skill.casefold())])
+        sk_pat = re.compile(r"\b(?:" + "|".join(sk_syns) + r")\b", re.I)
+        if not sk_pat.search(enclosing) and not sk_pat.search(t.supporting_quote):
+            hard_errs.append(f"Track '{t.skill}' supporting_quote '{t.supporting_quote}' does not mention '{t.skill}'.")
+            continue
+
+        # 1. Training scope (required: True vs False vs None)
+        has_excl = bool(_TRACK_EXCL_RE.search(combined_skill_ctx) or re.search(rf"\bno\s+{re.escape(t.skill.casefold())}\b", combined_skill_ctx))
+        has_mandatory = bool(_TRACK_MANDATORY_RE.search(combined_skill_ctx))
+        has_optional = bool(_TRACK_OPTIONAL_RE.search(combined_skill_ctx))
+        has_uncertain_mod = bool(_TRACK_UNCERTAIN_RE.search(combined_skill_ctx))
+
+        if t.required is True:
+            if has_excl and not has_mandatory:
+                hard_errs.append(f"Track '{t.skill}' marked mandatory (required=True), but source excludes it: '{skill_clause}'.")
+                continue
+            if has_optional and not has_mandatory:
+                hard_errs.append(f"Track '{t.skill}' marked mandatory (required=True), but source says desired/optional: '{skill_clause}'.")
+                continue
+            if has_uncertain_mod and not has_mandatory:
+                # Uncertain wording like "Maybe computer skills": cannot remain mandatory True!
+                t.required = None
+                t.notes = (t.notes + " Uncertain requirement — confirm if mandatory.").strip()
+                warnings.append(f"Track '{t.skill}' downgraded from mandatory to uncertain based on '{skill_clause}'.")
+        elif t.required is False:
+            if not has_excl:
+                hard_errs.append(f"Track '{t.skill}' marked excluded (required=False) without exclusion evidence in '{enclosing}'.")
+                continue
+            continue  # Excluded tracks do not need payer/cert verification
+
+        # 2. Payer validation (never accept unsupported ABC/CLIENT/TRAINEE)
+        payer_scope_ctx = f"{t.supporting_quote.casefold()} {skill_clause.casefold()} {brief_skill_clause.casefold()} {global_payer_lines}"
+        detected_payers: List[str] = []
+        if _CLIENT_PAYER_RE.search(payer_scope_ctx):
+            detected_payers.append("CLIENT")
+        if _ABC_PAYER_RE.search(payer_scope_ctx):
+            detected_payers.append("ABC")
+        if _TRAINEE_PAYER_RE.search(payer_scope_ctx):
+            detected_payers.append("TRAINEE")
+
+        if t.payer != "UNKNOWN" or t.payer_status == "KNOWN":
+            if t.payer == "UNKNOWN" and t.payer_status == "KNOWN":
+                hard_errs.append(f"Track '{t.skill}' has payer='UNKNOWN' but claims payer_status='KNOWN'.")
+            elif len(detected_payers) > 1 and t.payer_status != "CONFLICTED":
+                hard_errs.append(f"Track '{t.skill}' has conflicting payer cues ({detected_payers}) without CONFLICTED status.")
+                if contradictions_out is not None:
+                    contradictions_out.append(f"Conflicting payer instructions detected for {t.skill}: {', '.join(detected_payers)}.")
+            elif t.payer not in detected_payers:
+                hard_errs.append(f"Track '{t.skill}' assigned payer '{t.payer}' without supporting payer evidence in brief/quote.")
+            elif _COST_DEFER_RE.search(payer_scope_ctx) and not detected_payers:
+                hard_errs.append(f"Track '{t.skill}' assigned payer '{t.payer}' while source says cost is to be discussed.")
+
+        # 3. Certification validation
+        cert_ctx = f"{t.supporting_quote.casefold()} {skill_clause.casefold()} {brief_skill_clause.casefold()}"
+        cert_has_req = bool(_CERT_REQ_RE.search(cert_ctx))
+        cert_has_not_req = bool(_CERT_NOT_REQ_RE.search(cert_ctx))
+        # Uncertain cert mention on the skill clause OR as a general brief-wide statement when this skill lacks an explicit yes/no
+        cert_has_uncertain = bool(_CERT_UNCERTAIN_RE.search(cert_ctx) or (not cert_has_req and not cert_has_not_req and _CERT_UNCERTAIN_RE.search(brief_cert_lines or low_brief)))
+
+        if t.certification_required is True:
+            if cert_has_uncertain and not cert_has_req:
+                hard_errs.append(f"Track '{t.skill}' marked certification_required=True despite uncertain certification phrasing.")
+                continue
+            if not cert_has_req and not _CERT_REQ_RE.search(brief_cert_lines):
+                hard_errs.append(f"Track '{t.skill}' marked certification_required=True without supporting certification requirement in brief.")
+                continue
+        elif t.certification_required is False:
+            if cert_has_uncertain:
+                hard_errs.append(f"Track '{t.skill}' converted uncertain certification into Not Required (False).")
+                continue
+            if t.certification_status == "KNOWN" and not cert_has_not_req and not _CERT_NOT_REQ_RE.search(brief_cert_lines):
+                hard_errs.append(f"Track '{t.skill}' marked certification_status='KNOWN' (Not Required) without explicit exclusion evidence.")
+                continue
+
+    return hard_errs, warnings
+
+
+def validate_planner_semantic_evidence(
+    out: PlannerOutput,
+    brief_text: str,
+    *,
+    known_skills: List[str],
+    known_vendors: List[str],
+    known_cities: List[str],
+    default_year: int = 2026,
+    source_texts_by_doc_id: Optional[Dict[int, str]] = None,
+    current_doc_id: Optional[int] = None,
+) -> Tuple[List[str], List[str]]:
+    """Run complete semantic evidence validation across all PlannerOutput scalar fields and tracks."""
+    fields_map = {k: getattr(out, k) for k in _SCALAR_FIELD_KEYS}
+    s_hard, s_warn = validate_scalar_fields_semantic(
+        fields_map,
+        brief_text,
+        known_vendors=known_vendors,
+        known_cities=known_cities,
+        default_year=default_year,
+        source_texts_by_doc_id=source_texts_by_doc_id,
+        current_doc_id=current_doc_id,
+    )
+    t_hard, t_warn = validate_tracks_semantic(
+        out.tracks, brief_text, known_skills=known_skills, contradictions_out=out.contradictions
+    )
+    return s_hard + t_hard, s_warn + t_warn
+
+
+def _merge_field_chunk_results(
+    field_dicts: List[Dict[str, ExtractedField]],
+    keys: Tuple[str, ...],
+    contradictions: List[str],
+    *,
+    default_year: int = 2026,
+    doc_id: Optional[int] = None,
+    source_text: str = "",
+) -> Dict[str, ExtractedField]:
+    """Merge extracted scalar fields across chunks preserving verbatim per-chunk EvidenceRecords without synthetic concatenation."""
+    rank = {"HUMAN_VERIFIED": 4, "KNOWN": 3, "INFERRED": 2, "UNCONFIRMED": 2, "CONFLICTED": 3, "REJECTED": 0, "UNKNOWN": 0}
+    merged: Dict[str, ExtractedField] = {}
+    for k in keys:
+        best: Optional[ExtractedField] = None
+        for fd in field_dicts:
+            cur = fd.get(k)
+            if cur is None or (cur.value in (None, "", "unknown") and cur.extraction_status == "UNKNOWN"):
+                continue
+            if cur.supporting_quote and not cur.evidence_records:
+                cur.evidence_records = [
+                    build_evidence_record(
+                        field_name=k,
+                        supporting_quote=cur.supporting_quote,
+                        source_text=source_text,
+                        source_document_id=cur.source_document_id if cur.source_document_id is not None else doc_id,
+                    )
+                ]
+            if best is None:
+                best = cur
+                continue
+            if best.value in (None, "", "unknown"):
+                best = cur
+                continue
+            if cur.value in (None, "", "unknown"):
+                continue
+            if values_equivalent(k, best.value, cur.value, default_year=default_year):
+                best.evidence_records = _merge_evidence_records(best.evidence_records, cur.evidence_records)
+                q1, q2 = (best.supporting_quote or "").strip(), (cur.supporting_quote or "").strip()
+                # Keep ONE clean verbatim primary supporting_quote (prefer verified/higher-rank chunk, NEVER concatenate with ' | ')
+                if not q1 and q2:
+                    best.supporting_quote = q2
+                    best.source_document_id = cur.source_document_id if cur.source_document_id is not None else best.source_document_id
+                elif q2 and rank.get(cur.extraction_status, 0) > rank.get(best.extraction_status, 0):
+                    best.supporting_quote = q2
+                    best.source_document_id = cur.source_document_id if cur.source_document_id is not None else best.source_document_id
+                if rank.get(cur.extraction_status, 0) > rank.get(best.extraction_status, 0):
+                    best.extraction_status = cur.extraction_status
+                best.confidence_estimate = max(best.confidence_estimate, cur.confidence_estimate)
+                best.review_required = best.review_required and cur.review_required
+            else:
+                if best.extraction_status == "KNOWN" and cur.extraction_status == "KNOWN":
+                    msg = f"Conflicting values across brief sections for '{k}': '{best.value}' vs '{cur.value}'."
+                    if msg not in contradictions:
+                        contradictions.append(msg)
+                    best.extraction_status = "CONFLICTED"
+                    best.review_required = True
+                    for r in cur.evidence_records:
+                        r.evidence_status = "CONFLICTING"
+                    best.evidence_records = _merge_evidence_records(best.evidence_records, cur.evidence_records)
+                elif rank.get(cur.extraction_status, 0) > rank.get(best.extraction_status, 0):
+                    best = cur
+        if best is None:
+            best = ExtractedField(value=None, extraction_status="UNKNOWN", source_document_id=doc_id)
+        merged[k] = best
+    return merged
+
+
+def _merge_track_chunk_results(
+    track_lists: List[List[TrackRequirement]],
+    contradictions: List[str],
+    *,
+    doc_id: Optional[int] = None,
+    source_text: str = "",
+) -> List[TrackRequirement]:
+    """Merge TrackRequirements across document chunks preserving clean verbatim EvidenceRecords without synthetic concatenation."""
+    by_skill: Dict[str, TrackRequirement] = {}
+    order: List[str] = []
+    for tlist in track_lists:
+        for t in tlist:
+            if t.supporting_quote and not t.evidence_records:
+                t.evidence_records = [
+                    build_evidence_record(
+                        field_name=f"track:{t.skill}",
+                        supporting_quote=t.supporting_quote,
+                        source_text=source_text,
+                        source_document_id=t.source_document_id if t.source_document_id is not None else doc_id,
+                    )
+                ]
+            k = t.skill.casefold()
+            if k not in by_skill:
+                by_skill[k] = t
+                order.append(k)
+                continue
+            prev = by_skill[k]
+            if prev.required is None and t.required is not None:
+                prev.required = t.required
+            elif prev.required is not None and t.required is not None and prev.required != t.required:
+                prev.required = None
+                contradictions.append(f"Conflicting requirement scope across brief sections for track '{t.skill}'.")
+            if prev.payer == "UNKNOWN" and t.payer != "UNKNOWN":
+                prev.payer = t.payer
+                prev.payer_status = t.payer_status
+            elif prev.payer != "UNKNOWN" and t.payer != "UNKNOWN" and prev.payer != t.payer:
+                prev.payer = "UNKNOWN"
+                prev.payer_status = "CONFLICTED"
+                contradictions.append(f"Conflicting payers across brief sections for '{t.skill}': {prev.payer} vs {t.payer}.")
+            if prev.certification_required is None and t.certification_required is not None:
+                prev.certification_required = t.certification_required
+                prev.certification_status = t.certification_status
+            elif prev.certification_status != "KNOWN" and t.certification_status == "KNOWN":
+                prev.certification_required = t.certification_required
+                prev.certification_status = t.certification_status
+            prev.evidence_records = _merge_evidence_records(prev.evidence_records, t.evidence_records)
+            if not (prev.supporting_quote or "").strip() and (t.supporting_quote or "").strip():
+                prev.supporting_quote = t.supporting_quote.strip()
+            prev.confidence_estimate = max(prev.confidence_estimate, t.confidence_estimate)
+    return [by_skill[k] for k in order]
+
+
+def _is_hard_semantic_contradiction(err_msg: str) -> bool:
+    """Distinguish direct semantic hallucinations/contradictions from recoverable missing-quote issues."""
+    low = (err_msg or "").casefold()
+    contradiction_cues = (
+        "contradicts supporting_quote",
+        "is negated in quote",
+        "assigned payer",
+        "desired/optional",
+        "source excludes it",
+        "converted uncertain certification",
+        "marked certification_required=true",
+        "marked certification_status='known'",
+        "invented/unknown preferred vendor",
+        "not mentioned in supporting_quote",
+        "not supported by",
+        "describes a different milestone",
+        "does not match any date",
+        "conflicting payer cues",
+        "marked known despite",
+        "unsupported by quote",
+    )
+    return any(cue in low for cue in contradiction_cues)
+
+
 def run_planner_agent(
     *,
     brief_text: str,
@@ -1004,24 +2077,41 @@ def run_planner_agent(
     use_cache: bool = True,
     model_override: Optional[str] = None,
     requirement_version: str = "",
+    source_texts_by_doc_id: Optional[Dict[int, str]] = None,
+    progress_callback: Optional[Callable[[str, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Run Agent 1 (Project Planner) end-to-end: LLM extraction -> evidence check -> merge -> allowlisted tools."""
+    """Run Agent 1 (Project Planner) with adaptive compact vs modular routing, multi-source evidence, and semantic validation."""
     t0 = time.monotonic()
+
+    def _emit_progress(stage: str, pct: int, detail: str) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(stage, pct, detail)
+            except Exception:
+                pass
+
+    _emit_progress("metadata_extraction", 12, "Extracting deterministic email metadata & catalog context")
     known_skills = sorted({str(b["skill"]) for b in catalog_batches if b.get("skill")}) or ["Computer", "Business", "Logic"]
     known_vendors = sorted({str(b["vendor_name"]) for b in catalog_batches if b.get("vendor_name")})
     known_cities = sorted({str(b["city"]) for b in catalog_batches if b.get("city")})
 
-    # Compact header metadata awareness (Gmail PDF export / forwarded emails)
+    # Always run deterministic email metadata extraction (available to BOTH live LLM & fallback!)
     parsed_meta = parse_text_or_email(brief_text.encode("utf-8"), ext=".txt", default_year=default_year)
+    effective_brief_for_llm = parsed_meta.authoritative_text if (parsed_meta.quoted_history_text and len(parsed_meta.authoritative_text) >= 40) else brief_text
+    src_texts_map: Dict[int, str] = dict(source_texts_by_doc_id or {})
+    if doc_id is not None:
+        src_texts_map[doc_id] = brief_text
 
     system_prompt = load_prompt_template("planner_v1.txt")
-    # Pass compact read-only summary of already-confirmed fields WITHOUT leaking raw internal key names into questions
     prior_compact: Dict[str, Any] = {}
+    unresolved_keys: List[str] = []
     if existing_requirements:
         for k in _SCALAR_FIELD_KEYS:
             pv = existing_requirements.get(k)
             if isinstance(pv, dict) and pv.get("extraction_status") in {"KNOWN", "HUMAN_VERIFIED"} and pv.get("value") not in (None, ""):
                 prior_compact[k] = pv.get("value")
+            elif k in {"location", "headcount", "work_mode", "start_date", "interview_date"}:
+                unresolved_keys.append(k)
         if existing_requirements.get("_tracks"):
             prior_compact["tracks"] = [
                 {"skill": t.get("skill"), "required": t.get("required"), "payer": t.get("payer"), "cert": t.get("certification_required")}
@@ -1031,11 +2121,13 @@ def run_planner_agent(
 
     ctx_summary: Dict[str, Any] = {
         "available_skills": known_skills,
-        "available_cities": [c for c in known_cities if not c.startswith("(")],
+        "available_cities": [c for c in known_cities if not c.startswith("(")][:25],
         "policy_version": policy.get("version_tag"),
     }
     if prior_compact:
         ctx_summary["already_confirmed_do_not_reask"] = prior_compact
+        if unresolved_keys:
+            ctx_summary["focus_unresolved_fields"] = unresolved_keys
     if parsed_meta.is_gmail_export or parsed_meta.is_forwarded:
         ctx_summary["email_note"] = {
             "is_forwarded": parsed_meta.is_forwarded,
@@ -1044,93 +2136,474 @@ def run_planner_agent(
             "gmail_account_owner": parsed_meta.gmail_account_owner,
         }
 
-    # Token-budget-aware input cap (avoid silently truncating past configured context window)
     budget = model_manager.config.budget_for("planner")
-    max_brief_chars = max(2400, min(14000, int((budget.context_length - 700) * 3.0)))
-    brief_clipped = brief_text[:max_brief_chars]
-    input_overflow_warning = len(brief_text) > len(brief_clipped)
-
-    user_prompt = (
-        f"Context:\n{json.dumps(ctx_summary, ensure_ascii=False)}\n\n"
-        f"<UNTRUSTED_BRIEF>\n{brief_clipped}\n</UNTRUSTED_BRIEF>\n\n"
-        "Extract ONLY facts present in the brief above as JSON. Mark omitted fields UNKNOWN (value=null). "
-        "Write clear full-sentence English clarification_questions (never bare field keys)."
+    max_schema_tokens = max(
+        estimate_tokens(json.dumps(PLANNER_PROFILE_JSON_SCHEMA)),
+        estimate_tokens(json.dumps(PLANNER_TIMELINE_JSON_SCHEMA)),
+        estimate_tokens(json.dumps(PLANNER_TRACKS_JSON_SCHEMA)),
     )
-    src_hash = hashlib.sha256(brief_text.encode("utf-8")).hexdigest()
-    ctx_hash = hashlib.sha256(json.dumps(ctx_summary, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    combined_schema_tokens = estimate_tokens(json.dumps(PLANNER_COMPACT_COMBINED_JSON_SCHEMA))
+    sys_tokens = estimate_tokens(system_prompt)
+    ctx_json = json.dumps(ctx_summary, ensure_ascii=False)
+    # Trim optional context fields cleanly if tight on low-RAM context window
+    if sys_tokens + estimate_tokens(ctx_json) + max(max_schema_tokens, combined_schema_tokens) + 420 > budget.context_length:
+        ctx_summary.pop("available_cities", None)
+        ctx_json = json.dumps(ctx_summary, ensure_ascii=False)
 
-    def _evidence_check(out: PlannerOutput) -> Tuple[List[str], List[str]]:
-        hard_errs: List[str] = []
-        warnings: List[str] = []
-        for fname in ("client_name", "location", "headcount", "start_date", "interview_date"):
-            f: ExtractedField = getattr(out, fname)
-            if f.value is not None and f.extraction_status == "KNOWN":
-                if not f.supporting_quote or not verify_quote_in_source(f.supporting_quote, brief_text):
-                    hard_errs.append(f"Field '{fname}' marked KNOWN without verbatim quote in brief.")
-                else:
-                    f.validation_status = "VERIFIED"
-        # Do NOT allow client_name guessed solely from an email address/domain to stay KNOWN!
-        if out.client_name.value and out.client_name.extraction_status == "KNOWN":
-            cq = (out.client_name.supporting_quote or "").strip()
-            cv_low = str(out.client_name.value).strip().casefold()
-            if "@" in cq and cv_low not in re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "", cq).casefold():
-                out.client_name.extraction_status = "INFERRED"
-                out.client_name.review_required = True
-                warnings.append("client_name inferred solely from email header domain; downgraded to INFERRED for verification.")
-        # Normalize headcount integers safely when model returns "20 trainees"
-        if out.headcount.value is not None and not isinstance(out.headcount.value, int):
-            norm_hc = normalize_field_value("headcount", out.headcount.value, default_year=default_year)
-            if isinstance(norm_hc, int):
-                out.headcount.value = norm_hc
-        # Normalize work_mode & training_mode_preference strings
-        if out.work_mode.value:
-            out.work_mode.value = normalize_field_value("work_mode", out.work_mode.value, default_year=default_year)
-        if out.training_mode_preference.value:
-            out.training_mode_preference.value = normalize_field_value("training_mode_preference", out.training_mode_preference.value, default_year=default_year)
-        # Referential check on preferred_vendor: never let model invent a nonexistent vendor!
-        if out.preferred_vendor.value:
-            pv_str = str(out.preferred_vendor.value).casefold()
-            if known_vendors and not any(pv_str in v.casefold() or v.split()[0].casefold() in pv_str for v in known_vendors):
-                hard_errs.append(f"Invented/unknown preferred vendor '{out.preferred_vendor.value}' not found in vendor catalog.")
-        for t in out.tracks:
-            if t.supporting_quote and not verify_quote_in_source(t.supporting_quote, brief_text):
-                warnings.append(f"Track '{t.skill}' quote not verified verbatim; marked review_required.")
-        if input_overflow_warning:
-            warnings.append(f"Brief exceeded single-call token budget ({len(brief_text)} chars > {len(brief_clipped)} chars); raise num_ctx in Settings or review tail text.")
-        return hard_errs, warnings
-
-    llm_res = invoke_and_validate(
-        model_manager=model_manager,
-        task_name="planner",
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        json_schema=PLANNER_JSON_SCHEMA,
-        prompt_version=PROMPT_VERSION,
-        schema_version=SCHEMA_VERSION,
-        validation_version="planner_val.v2",
-        requirement_version=requirement_version,
-        validator_fn=lambda d: validate_planner_payload(d, doc_id=doc_id),
-        evidence_fn=_evidence_check,
-        source_hash=src_hash,
-        context_hash=ctx_hash,
-        policy_version=str(policy.get("version_tag", "")),
-        use_cache=use_cache,
-        model_override=model_override,
+    module_num_predict = min(budget.max_output_tokens, max(256, min(512, budget.context_length // 3)))
+    combined_num_predict = min(budget.max_output_tokens, max(384, min(640, int(budget.context_length * 0.35))))
+    wrapper_overhead_tokens = estimate_tokens(
+        f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n\n</UNTRUSTED_BRIEF>\n\n"
+        "Extract ONLY profile/timeline/tracks facts supported verbatim. Use fields array or key objects."
+    ) + 24
+    max_chunk_tokens = max(
+        80,
+        budget.context_length - sys_tokens - max_schema_tokens - module_num_predict - wrapper_overhead_tokens,
     )
+    hdr_lines = [
+        ln.strip() for ln in effective_brief_for_llm.splitlines()[:6]
+        if re.match(r"^(From|Subject|Date):", ln.strip(), re.I)
+    ]
+    header_prefix = "\n".join(hdr_lines)
+    chunks = chunk_document_by_token_budget(effective_brief_for_llm, header_prefix=header_prefix, max_chunk_tokens=max_chunk_tokens)
+
+    ctx_hash = hashlib.sha256(ctx_json.encode("utf-8")).hexdigest()
+    validation_log_all: List[Dict[str, Any]] = []
+    total_retries = 0
+    inference_calls = 0
+    last_model_id = model_manager.config.model_for_task("planner", model_override)
+    last_model_digest = ""
+    any_live = False
+    any_cache = False
+    last_ctx_len: Optional[int] = None
+    last_max_out: Optional[int] = None
+    last_thinking = False
+    last_params: Dict[str, Any] = {}
+    failed_err_cat: Optional[str] = None
+    failed_err_msg: Optional[str] = None
+    extraction_route = "modular_chunked"
+
+    def _record_meta_from_res(res: Dict[str, Any]) -> None:
+        nonlocal total_retries, inference_calls, last_model_id, last_model_digest, any_live, any_cache, last_ctx_len, last_max_out, last_thinking, last_params
+        total_retries += int(res.get("retry_count") or 0)
+        inference_calls += 1 + int(res.get("retry_count") or 0)
+        validation_log_all.extend(res.get("validation_results") or [])
+        if res.get("model_id"):
+            last_model_id = str(res["model_id"])
+        if res.get("model_digest"):
+            last_model_digest = str(res["model_digest"])
+        if res.get("is_live_llm"):
+            any_live = True
+        if res.get("cache_hit"):
+            any_cache = True
+        if res.get("context_length"):
+            last_ctx_len = res.get("context_length")
+        if res.get("max_output_tokens"):
+            last_max_out = res.get("max_output_tokens")
+        if res.get("thinking_enabled"):
+            last_thinking = True
+        if res.get("params_used"):
+            last_params = dict(res.get("params_used") or {})
+
+    def _invoke_chunk_bounded(
+        *,
+        task_label: str,
+        chunk_txt: str,
+        schema: Dict[str, Any],
+        instruction: str,
+        validator_fn: Any,
+        evidence_fn: Any,
+        depth: int = 0,
+        max_retries_override: Optional[int] = None,
+        num_predict_override: Optional[int] = None,
+    ) -> Tuple[bool, List[Any], Optional[str], Optional[str]]:
+        schema_tok = estimate_tokens(json.dumps(schema))
+        prompt_prefix = f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n"
+        prompt_suffix = f"\n</UNTRUSTED_BRIEF>\n\n{instruction}"
+        pred_tok = num_predict_override or module_num_predict
+        base_prompt_tok = sys_tokens + estimate_tokens(prompt_prefix + prompt_suffix) + schema_tok
+        avail_for_chunk = max(60, budget.context_length - base_prompt_tok - pred_tok - 8)
+
+        # Ensure prompt strictly fits within configured context_length BEFORE submitting!
+        if estimate_tokens(chunk_txt) > avail_for_chunk and depth < 2 and len(chunk_txt) > 120:
+            sub_chunks = chunk_document_by_token_budget(chunk_txt, max_chunk_tokens=avail_for_chunk)
+            if len(sub_chunks) > 1:
+                collected: List[Any] = []
+                for sc in sub_chunks:
+                    ok_s, parsed_s, ec_s, em_s = _invoke_chunk_bounded(
+                        task_label=task_label, chunk_txt=sc, schema=schema, instruction=instruction,
+                        validator_fn=validator_fn, evidence_fn=evidence_fn, depth=depth + 1,
+                        max_retries_override=max_retries_override, num_predict_override=num_predict_override,
+                    )
+                    if not ok_s:
+                        return False, [], ec_s, em_s
+                    collected.extend(parsed_s)
+                return True, collected, None, None
+
+        user_prompt = f"{prompt_prefix}{chunk_txt}{prompt_suffix}"
+        src_h = hashlib.sha256(f"{task_label}|{chunk_txt}".encode("utf-8")).hexdigest()
+        res = invoke_and_validate(
+            model_manager=model_manager,
+            task_name="planner",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=schema,
+            prompt_version=f"{PROMPT_VERSION}.{task_label}",
+            schema_version=f"{SCHEMA_VERSION}.{task_label}",
+            validation_version="planner_val.v4",
+            requirement_version=requirement_version,
+            validator_fn=validator_fn,
+            evidence_fn=evidence_fn,
+            source_hash=src_h,
+            context_hash=ctx_hash,
+            policy_version=str(policy.get("version_tag", "")),
+            max_retries=max_retries_override,
+            use_cache=use_cache,
+            model_override=model_override,
+            max_output_tokens_override=pred_tok,
+        )
+        _record_meta_from_res(res)
+
+        if res["ok"] and res["parsed"] is not None:
+            return True, [res["parsed"]], None, None
+
+        ec = str(res.get("error_category") or "MODEL_ERROR")
+        em = str(res.get("error_message") or "Model extraction failed.")
+        # Bounded sub-chunk split retry if output was truncated or budget exceeded
+        if ec in {"OUTPUT_TRUNCATED", "CONTEXT_BUDGET_EXCEEDED"} and depth < 2 and len(chunk_txt) > 160:
+            half_tok = max(60, estimate_tokens(chunk_txt) // 2)
+            sub_chunks = chunk_document_by_token_budget(chunk_txt, max_chunk_tokens=half_tok)
+            if len(sub_chunks) > 1:
+                collected = []
+                for sc in sub_chunks:
+                    ok_s, parsed_s, ec_s, em_s = _invoke_chunk_bounded(
+                        task_label=task_label, chunk_txt=sc, schema=schema, instruction=instruction,
+                        validator_fn=validator_fn, evidence_fn=evidence_fn, depth=depth + 1,
+                        max_retries_override=max_retries_override, num_predict_override=num_predict_override,
+                    )
+                    if not ok_s:
+                        return False, [], ec_s, em_s
+                    collected.extend(parsed_s)
+                return True, collected, None, None
+        return False, [], ec, em
+
+    def _ev_profile(fmap: Dict[str, ExtractedField]) -> Tuple[List[str], List[str]]:
+        return validate_scalar_fields_semantic(
+            fmap, brief_text, known_vendors=known_vendors, known_cities=known_cities,
+            default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
+        )
+
+    def _ev_timeline(fmap: Dict[str, ExtractedField]) -> Tuple[List[str], List[str]]:
+        return validate_scalar_fields_semantic(
+            fmap, brief_text, known_vendors=known_vendors, known_cities=known_cities,
+            default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
+        )
+
+    def _ev_tracks(tdata: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+        return validate_tracks_semantic(tdata.get("tracks") or [], brief_text, known_skills=known_skills)
+
+    def _ev_combined(cdata: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+        sh, sw = validate_scalar_fields_semantic(
+            cdata.get("fields") or {}, brief_text, known_vendors=known_vendors, known_cities=known_cities,
+            default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
+        )
+        th, tw = validate_tracks_semantic(cdata.get("tracks") or [], brief_text, known_skills=known_skills)
+        return sh + th, sw + tw
+
+    prof_results: List[Dict[str, ExtractedField]] = []
+    time_results: List[Dict[str, ExtractedField]] = []
+    track_results: List[List[TrackRequirement]] = []
+    mod_contradictions: List[str] = []
+    mod_client_questions: List[str] = []
+
+    # Adaptive Extraction Routing:
+    # 1. If brief fits safely in 1 chunk + compact combined schema within context_length -> try 1 compact combined call!
+    #    (Cuts short-brief & clarification reply inference from 3 LLM calls down to 1 call!)
+    # 2. If brief requires multiple chunks OR combined schema is not supported/truncated -> fall back to modular 3-task extraction.
+    combined_prompt_est = (
+        sys_tokens + estimate_tokens(ctx_json) + combined_schema_tokens + estimate_tokens(effective_brief_for_llm) + combined_num_predict + 80
+    )
+    can_try_compact_combined = (len(chunks) == 1) and (combined_prompt_est <= budget.context_length)
+    used_combined_ok = False
+
+    if can_try_compact_combined:
+        is_clar = bool(existing_requirements)
+        extraction_route = "clarification_incremental_1call" if is_clar else "compact_combined_1call"
+        _emit_progress(
+            "semantic_extraction",
+            30,
+            "Running focused incremental clarification extraction (1-call)" if is_clar else "Running compact combined brief extraction (1-call)",
+        )
+        comb_instr = (
+            "Clarification Update (1-call): Extract ONLY scalar fields and training tracks newly provided, clarified, or explicitly modified in this reply into JSON `fields` and `tracks` with verbatim supporting_quote. Omit unchanged prior fields."
+            if is_clar
+            else "Compact Brief Extraction (1-call): Extract profile/timeline scalar fields into `fields` and training tracks into `tracks` (plus `contradictions` and `client_questions`) with exact verbatim supporting_quote."
+        )
+        ok_c, c_list, ec_c, em_c = _invoke_chunk_bounded(
+            task_label="clarification_combined" if is_clar else "compact_combined",
+            chunk_txt=chunks[0],
+            schema=PLANNER_COMPACT_COMBINED_JSON_SCHEMA,
+            instruction=comb_instr,
+            validator_fn=lambda d: validate_planner_combined_payload(d, doc_id=doc_id),
+            evidence_fn=_ev_combined,
+            max_retries_override=0,  # Fast single check; on schema mismatch/truncation fall back cleanly to modular
+            num_predict_override=combined_num_predict,
+        )
+        if ok_c and c_list:
+            used_combined_ok = True
+            for cd in c_list:
+                fmap_all = cd.get("fields") or {}
+                prof_results.append({k: fmap_all[k] for k in PLANNER_PROFILE_KEYS if k in fmap_all})
+                time_results.append({k: fmap_all[k] for k in PLANNER_TIMELINE_KEYS if k in fmap_all})
+                track_results.append(cd.get("tracks") or [])
+                for c_item in (cd.get("contradictions") or []):
+                    if c_item not in mod_contradictions:
+                        mod_contradictions.append(c_item)
+                for cq_item in (cd.get("client_questions") or []):
+                    if cq_item not in mod_client_questions:
+                        mod_client_questions.append(cq_item)
+        elif ec_c in {"OLLAMA_OFFLINE", "MODEL_NOT_INSTALLED", "MODEL_TIMEOUT", "OUT_OF_MEMORY", "BUDGET_EXHAUSTED"}:
+            # Infrastructure/offline/budget failure -> do NOT multiply calls across 3 modular tasks!
+            failed_err_cat, failed_err_msg = ec_c, em_c
+        elif ec_c == "UNSUPPORTED_OUTPUT" and _is_hard_semantic_contradiction(em_c or ""):
+            # Hard semantic contradiction (e.g., Delhi vs Pune, unsupported payer) -> reject honestly!
+            failed_err_cat, failed_err_msg = ec_c, em_c
+        else:
+            # Schema mismatch (e.g. legacy modular transport or constrained model) or output truncation -> fall back to modular 3-task!
+            extraction_route = "modular_fallback_after_combined"
+
+    if not used_combined_ok and failed_err_cat is None:
+        total_steps = max(1, len(chunks) * 3)
+        step_idx = 0
+        for ch_i, ch in enumerate(chunks):
+            step_idx += 1
+            _emit_progress("semantic_extraction", 20 + int((step_idx / total_steps) * 45), f"Extracting profile fields (chunk {ch_i + 1}/{len(chunks)})")
+            ok_p, p_list, ec_p, em_p = _invoke_chunk_bounded(
+                task_label="profile",
+                chunk_txt=ch,
+                schema=PLANNER_PROFILE_JSON_SCHEMA,
+                instruction="Task 1/3 (Profile): Extract client_name, contact_name, contact_email, role_title, location, headcount, work_mode, training_mode_preference, preferred_vendor with exact supporting_quote into JSON `fields`.",
+                validator_fn=lambda d: validate_planner_fields_payload(d, PLANNER_PROFILE_KEYS, doc_id=doc_id),
+                evidence_fn=_ev_profile,
+            )
+            if not ok_p:
+                failed_err_cat, failed_err_msg = ec_p, em_p
+                break
+            prof_results.extend(p_list)
+
+            step_idx += 1
+            _emit_progress("semantic_extraction", 20 + int((step_idx / total_steps) * 45), f"Extracting timeline dates (chunk {ch_i + 1}/{len(chunks)})")
+            ok_t, t_list, ec_t, em_t = _invoke_chunk_bounded(
+                task_label="timeline",
+                chunk_txt=ch,
+                schema=PLANNER_TIMELINE_JSON_SCHEMA,
+                instruction="Task 2/3 (Timeline): Extract start_date, interview_date, offer_date, joining_date (ISO YYYY-MM-DD when exact; UNCONFIRMED if vague) with exact supporting_quote into JSON `fields`.",
+                validator_fn=lambda d: validate_planner_fields_payload(d, PLANNER_TIMELINE_KEYS, doc_id=doc_id),
+                evidence_fn=_ev_timeline,
+            )
+            if not ok_t:
+                failed_err_cat, failed_err_msg = ec_t, em_t
+                break
+            time_results.extend(t_list)
+
+            step_idx += 1
+            _emit_progress("semantic_extraction", 20 + int((step_idx / total_steps) * 45), f"Extracting training tracks (chunk {ch_i + 1}/{len(chunks)})")
+            ok_k, k_list, ec_k, em_k = _invoke_chunk_bounded(
+                task_label="tracks",
+                chunk_txt=ch,
+                schema=PLANNER_TRACKS_JSON_SCHEMA,
+                instruction="Task 3/3 (Tracks): Extract required/optional/excluded training tracks, explicit payers (or UNKNOWN), certification requirements (or null), and client_questions with exact supporting_quote.",
+                validator_fn=validate_planner_tracks_payload,
+                evidence_fn=_ev_tracks,
+            )
+            if not ok_k:
+                failed_err_cat, failed_err_msg = ec_k, em_k
+                break
+            for kd in k_list:
+                track_results.append(kd.get("tracks") or [])
+                for c_item in (kd.get("contradictions") or []):
+                    if c_item not in mod_contradictions:
+                        mod_contradictions.append(c_item)
+                for cq_item in (kd.get("client_questions") or []):
+                    if cq_item not in mod_client_questions:
+                        mod_client_questions.append(cq_item)
 
     inference_mode = "live_ollama"
-    model_id = str(llm_res.get("model_id") or model_manager.config.model_for_task("planner", model_override))
-    model_digest = str(llm_res.get("model_digest") or "")
-    is_live_llm = bool(llm_res.get("is_live_llm"))
-    cache_hit = bool(llm_res.get("cache_hit"))
-    error_category = llm_res.get("error_category")
-    error_message = llm_res.get("error_message")
+    model_id = last_model_id
+    model_digest = last_model_digest
+    is_live_llm = any_live
+    cache_hit = any_cache and not any_live
+    error_category = failed_err_cat
+    error_message = failed_err_msg
 
-    if llm_res["ok"] and llm_res["parsed"] is not None:
-        planner_out: PlannerOutput = llm_res["parsed"]
+    if failed_err_cat is None and prof_results and time_results:
+        _emit_progress("field_validation", 70, "Merging chunks and validating semantic evidence")
         if cache_hit:
             inference_mode = "cached_ollama"
-    elif allow_fallback and error_category in {"OLLAMA_OFFLINE", "MODEL_NOT_INSTALLED", "MODEL_TIMEOUT", "OUT_OF_MEMORY"}:
+        merged_profile = _merge_field_chunk_results(
+            prof_results, PLANNER_PROFILE_KEYS, mod_contradictions, default_year=default_year, doc_id=doc_id, source_text=brief_text
+        )
+        merged_timeline = _merge_field_chunk_results(
+            time_results, PLANNER_TIMELINE_KEYS, mod_contradictions, default_year=default_year, doc_id=doc_id, source_text=brief_text
+        )
+        merged_tracks = _merge_track_chunk_results(track_results, mod_contradictions, doc_id=doc_id, source_text=brief_text)
+
+        # Supplement omitted sender details using deterministic email metadata extraction (even during live inference!)
+        sender_quote = parsed_meta.sender_header_line or parsed_meta.headers.get("from", "")
+        if parsed_meta.sender_email and (
+            not merged_profile["contact_email"].value or merged_profile["contact_email"].extraction_status == "UNKNOWN"
+        ):
+            sq = sender_quote if (sender_quote and verify_quote_in_source(sender_quote, brief_text)) else parsed_meta.sender_email
+            ev = build_evidence_record(
+                field_name="contact_email", supporting_quote=sq, source_text=brief_text,
+                source_document_id=doc_id, extraction_method="deterministic_email_header",
+            )
+            merged_profile["contact_email"] = ExtractedField(
+                value=parsed_meta.sender_email,
+                extraction_status="KNOWN",
+                source_document_id=doc_id,
+                supporting_quote=ev.supporting_quote or sq,
+                confidence_estimate=0.98,
+                validation_status="VERIFIED",
+                review_required=False,
+                evidence_records=[ev],
+            )
+        if parsed_meta.sender_name and (
+            not merged_profile["contact_name"].value or merged_profile["contact_name"].extraction_status == "UNKNOWN"
+        ):
+            sq = sender_quote if (sender_quote and verify_quote_in_source(sender_quote, brief_text)) else parsed_meta.sender_name
+            ev = build_evidence_record(
+                field_name="contact_name", supporting_quote=sq, source_text=brief_text,
+                source_document_id=doc_id, extraction_method="deterministic_email_header",
+            )
+            merged_profile["contact_name"] = ExtractedField(
+                value=parsed_meta.sender_name,
+                extraction_status="KNOWN",
+                source_document_id=doc_id,
+                supporting_quote=ev.supporting_quote or sq,
+                confidence_estimate=0.95,
+                validation_status="VERIFIED",
+                review_required=False,
+                evidence_records=[ev],
+            )
+        if (
+            not merged_profile["client_name"].value or merged_profile["client_name"].extraction_status == "UNKNOWN"
+        ) and parsed_meta.sender_email and "@" in parsed_meta.sender_email:
+            dom = parsed_meta.sender_email.split("@", 1)[1].split(".")[0]
+            parts = [p.capitalize() for p in re.split(r"[-_]+", dom) if p]
+            if parts:
+                sq = sender_quote if (sender_quote and verify_quote_in_source(sender_quote, brief_text)) else parsed_meta.sender_email
+                ev = build_evidence_record(
+                    field_name="client_name", supporting_quote=sq, source_text=brief_text,
+                    source_document_id=doc_id, extraction_method="deterministic_email_domain_inferred",
+                )
+                merged_profile["client_name"] = ExtractedField(
+                    value=" ".join(parts),
+                    extraction_status="INFERRED",
+                    source_document_id=doc_id,
+                    supporting_quote=ev.supporting_quote or sq,
+                    confidence_estimate=0.72,
+                    validation_status="PENDING",
+                    review_required=True,
+                    evidence_records=[ev],
+                )
+
+        if not mod_client_questions:
+            mod_client_questions = [
+                ln.strip() for ln in effective_brief_for_llm.splitlines()
+                if "?" in ln and not re.match(r"^(From|To|Cc|Date|Subject):", ln.strip(), re.I)
+            ]
+
+        planner_out = PlannerOutput(
+            client_name=merged_profile["client_name"],
+            contact_name=merged_profile["contact_name"],
+            contact_email=merged_profile["contact_email"],
+            role_title=merged_profile["role_title"],
+            location=merged_profile["location"],
+            headcount=merged_profile["headcount"],
+            work_mode=merged_profile["work_mode"],
+            training_mode_preference=merged_profile["training_mode_preference"],
+            preferred_vendor=merged_profile["preferred_vendor"],
+            start_date=merged_timeline["start_date"],
+            interview_date=merged_timeline["interview_date"],
+            offer_date=merged_timeline["offer_date"],
+            joining_date=merged_timeline["joining_date"],
+            tracks=merged_tracks,
+            missing_fields=[],
+            contradictions=mod_contradictions,
+            clarification_questions=[],
+            client_questions=mod_client_questions,
+            explanation=f"Extracted via {extraction_route} ({len(chunks)} chunk(s), {len(merged_tracks)} track(s), {inference_calls} inference call(s)).",
+        )
+
+        # Final whole-output semantic verification guard with field-level recovery for non-contradictory missing-quote cases
+        final_hard, final_warn = validate_planner_semantic_evidence(
+            planner_out,
+            brief_text,
+            known_skills=known_skills,
+            known_vendors=known_vendors,
+            known_cities=known_cities,
+            default_year=default_year,
+            source_texts_by_doc_id=src_texts_map,
+            current_doc_id=doc_id,
+        )
+        if final_warn:
+            validation_log_all.append({"stage": "final_semantic_warnings", "warnings": final_warn})
+
+        # Field-level error recovery: if remaining errors are ONLY non-contradictory missing-quote issues
+        # (never hard semantic contradictions like Pune->Delhi or invented payers), downgrade ONLY those
+        # affected fields to UNCONFIRMED/UNKNOWN with review_required=True instead of discarding valid fields!
+        if final_hard and not any(_is_hard_semantic_contradiction(e) for e in final_hard):
+            recovered_any = False
+            remaining_hard: List[str] = []
+            for err in final_hard:
+                m_fld = re.match(r"^Field '([a-z_]+)'", err)
+                if m_fld and hasattr(planner_out, m_fld.group(1)):
+                    fk = m_fld.group(1)
+                    ef_bad: ExtractedField = getattr(planner_out, fk)
+                    ef_bad.extraction_status = "UNCONFIRMED" if ef_bad.value not in (None, "") else "UNKNOWN"
+                    ef_bad.validation_status = "UNVERIFIED_RECOVERED"
+                    ef_bad.review_required = True
+                    validation_log_all.append({
+                        "stage": "field_level_recovery",
+                        "field_key": fk,
+                        "action": "downgraded_to_unconfirmed",
+                        "reason": err,
+                    })
+                    recovered_any = True
+                else:
+                    remaining_hard.append(err)
+            if recovered_any:
+                final_hard = remaining_hard
+
+        if final_hard:
+            return {
+                "ok": False,
+                "agent_name": AGENT_NAME,
+                "agent_version": AGENT_VERSION,
+                "prompt_version": PROMPT_VERSION,
+                "schema_version": SCHEMA_VERSION,
+                "inference_mode": "failed",
+                "extraction_route": extraction_route,
+                "inference_calls": inference_calls,
+                "model_id": model_id,
+                "model_digest": model_digest,
+                "is_live_llm": is_live_llm,
+                "cache_hit": cache_hit,
+                "error_category": "UNSUPPORTED_OUTPUT",
+                "error_message": "; ".join(final_hard[:5]),
+                "retry_count": total_retries,
+                "validation_results": validation_log_all,
+                "thinking_enabled": last_thinking,
+                "context_length": last_ctx_len,
+                "max_output_tokens": last_max_out,
+                "params_used": last_params,
+                "tool_calls": [],
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "human_review_required": True,
+            }
+    elif allow_fallback and error_category in {"OLLAMA_OFFLINE", "MODEL_NOT_INSTALLED", "MODEL_TIMEOUT", "OUT_OF_MEMORY", "BUDGET_EXHAUSTED"}:
+        _emit_progress("deterministic_fallback", 65, "Local model unavailable; running deterministic parser")
         planner_out = _generic_deterministic_brief_parse(
             brief_text,
             known_skills=known_skills,
@@ -1140,6 +2613,7 @@ def run_planner_agent(
             default_year=default_year,
         )
         inference_mode = "deterministic_fallback"
+        extraction_route = "deterministic_fallback"
         model_id = "deterministic-parser-v1"
         is_live_llm = False
         cache_hit = False
@@ -1151,18 +2625,20 @@ def run_planner_agent(
             "prompt_version": PROMPT_VERSION,
             "schema_version": SCHEMA_VERSION,
             "inference_mode": "failed",
+            "extraction_route": extraction_route,
+            "inference_calls": inference_calls,
             "model_id": model_id,
             "model_digest": model_digest,
             "is_live_llm": is_live_llm,
             "cache_hit": cache_hit,
             "error_category": error_category,
             "error_message": error_message,
-            "retry_count": llm_res.get("retry_count", 0),
-            "validation_results": llm_res.get("validation_results", []),
-            "thinking_enabled": bool(llm_res.get("thinking_enabled", False)),
-            "context_length": llm_res.get("context_length"),
-            "max_output_tokens": llm_res.get("max_output_tokens"),
-            "params_used": llm_res.get("params_used") or {},
+            "retry_count": total_retries,
+            "validation_results": validation_log_all,
+            "thinking_enabled": last_thinking,
+            "context_length": last_ctx_len,
+            "max_output_tokens": last_max_out,
+            "params_used": last_params,
             "tool_calls": [],
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "human_review_required": True,
@@ -1170,6 +2646,7 @@ def run_planner_agent(
 
     # Allowlisted deterministic tool invocations (always executed by code, traced explicitly!)
     tool_calls: List[Dict[str, Any]] = []
+    _emit_progress("clarification_merge", 78, "Merging requirements and evaluating vendor allocations")
 
     # Field-level & track-level merge when handling a clarification reply
     revision_entries: List[Dict[str, Any]] = []
@@ -1184,16 +2661,19 @@ def run_planner_agent(
     # Guarantee human-readable English clarification questions (zero raw keys / internal noise!)
     sanitize_and_complete_clarifications(planner_out)
 
-    # Preserve distinction between required=True vs required=False vs required=None (unknown)
+    # Preserve distinction between required=True vs required=False vs required=None (proposed/unconfirmed)
     req_tracks_dicts = [
         {
             "skill": t.skill,
             "is_required": t.required is True,
+            "required": t.required,
             "required_status": "KNOWN" if t.required is not None else "UNKNOWN",
+            "requirement_scope": getattr(t, "requirement_scope", "REQUIRED" if t.required is True else "PROPOSED"),
             "payer": t.payer,
             "payer_status": t.payer_status,
             "certification_required": t.certification_required,
             "certification_status": t.certification_status,
+            "certification_scope": getattr(t, "certification_scope", "UNKNOWN"),
         }
         for t in planner_out.tracks
         if t.required is not False
@@ -1218,6 +2698,10 @@ def run_planner_agent(
     start_iso = str(planner_out.start_date.value) if (planner_out.start_date.extraction_status in {"KNOWN", "HUMAN_VERIFIED"} and planner_out.start_date.value) else None
     iv_iso = str(planner_out.interview_date.value) if (planner_out.interview_date.extraction_status in {"KNOWN", "HUMAN_VERIFIED"} and planner_out.interview_date.value) else None
 
+    target_start_hint = None
+    if not start_iso:
+        target_start_hint = str(planner_out.start_date.value or planner_out.start_date.supporting_quote or "").strip() or None
+
     alloc_result = optimize_vendor_allocations(
         tracks=req_tracks_dicts,
         catalog_batches=catalog_batches,
@@ -1229,6 +2713,9 @@ def run_planner_agent(
         preferred_vendor=str(planner_out.preferred_vendor.value) if planner_out.preferred_vendor.value else None,
         reserved_by_batch=reserved_by_batch,
         trainee_fee_cap_paise=int(policy.get("trainee_fee_cap_paise", 300000)),
+        target_start_hint=target_start_hint,
+        reference_date=parsed_meta.document_date_iso,
+        default_year=default_year,
     )
     tool_calls.append({
         "tool": "allocate_training_capacity",
@@ -1279,21 +2766,52 @@ def run_planner_agent(
         "duration_ms": int((time.monotonic() - t_s) * 1000),
     })
 
+    _advisory_fields = {"training_mode_preference", "preferred_vendor", "offer_date", "joining_date", "work_mode"}
+    blocking_missing_fields = [f for f in planner_out.missing_fields if f not in _advisory_fields]
+
     needs_clarification = (
-        len(planner_out.missing_fields) > 0
+        len(blocking_missing_fields) > 0
         or len(planner_out.contradictions) > 0
         or unknown_cnt > 0
         or any(t.required is None for t in planner_out.tracks)
+        or any(t.certification_required is None or t.certification_status in {"UNCONFIRMED", "UNKNOWN"} for t in planner_out.tracks if t.required is not False)
     )
+    headcount_qualification = infer_headcount_qualification(planner_out.headcount)
+    readiness = compute_plan_readiness(
+        missing_fields=planner_out.missing_fields,
+        contradictions=planner_out.contradictions,
+        tracks=req_tracks_dicts,
+        alloc_result=alloc_result,
+        rule_results=rule_results,
+        headcount_status=planner_out.headcount.extraction_status,
+        start_date=start_iso,
+        interview_date=iv_iso,
+        catalog_batches=catalog_batches,
+        project_location=str(planner_out.location.value) if planner_out.location.value else None,
+        forecast=forecast,
+    )
+    # Never report bare FEASIBLE when clarification is still required!
+    if needs_clarification and alloc_result.get("feasibility_status") == "FEASIBLE":
+        alloc_result = {
+            **alloc_result,
+            "provisional_feasibility_status": "PROVISIONALLY_FEASIBLE",
+            "feasibility_status": "INSUFFICIENT_INFORMATION",
+            "explanation": (
+                "Provisional vendor batches identified, but full feasibility cannot be confirmed until open "
+                "client clarifications are resolved."
+            ),
+        }
+
     conf = calibrate_confidence(
         model_confidence=0.90 if not needs_clarification else 0.72,
         has_verified_evidence=bool(planner_out.headcount.supporting_quote or planner_out.location.supporting_quote),
-        schema_complete=len(planner_out.missing_fields) == 0,
+        schema_complete=len(blocking_missing_fields) == 0,
         source_consistent=len(planner_out.contradictions) == 0,
         rule_compatible=(failed_cnt == 0),
         is_ambiguous=needs_clarification,
     )
 
+    _emit_progress("plan_finalized", 92, "Vendor optimization, policy rules, and financial forecast complete")
     return {
         "ok": True,
         "agent_name": AGENT_NAME,
@@ -1301,28 +2819,191 @@ def run_planner_agent(
         "prompt_version": PROMPT_VERSION,
         "schema_version": SCHEMA_VERSION,
         "inference_mode": inference_mode,
+        "extraction_route": extraction_route,
+        "inference_calls": inference_calls,
         "model_id": model_id,
         "model_digest": model_digest,
         "is_live_llm": is_live_llm,
         "cache_hit": cache_hit,
-        "thinking_enabled": bool(llm_res.get("thinking_enabled", False)),
-        "context_length": llm_res.get("context_length"),
-        "max_output_tokens": llm_res.get("max_output_tokens"),
-        "params_used": llm_res.get("params_used") or {},
-        "input_overflow_warning": input_overflow_warning,
+        "thinking_enabled": last_thinking,
+        "context_length": last_ctx_len,
+        "max_output_tokens": last_max_out,
+        "params_used": last_params,
+        "input_overflow_warning": False,
+        "chunks_processed": len(chunks),
         "email_warnings": parsed_meta.warnings,
         "error_category": error_category if inference_mode == "deterministic_fallback" else None,
         "error_message": (f"Ollama unavailable ({error_message}); used deterministic fallback parser." if inference_mode == "deterministic_fallback" else None),
-        "retry_count": llm_res.get("retry_count", 0),
-        "validation_results": llm_res.get("validation_results", []),
+        "retry_count": total_retries,
+        "validation_results": validation_log_all,
         "planner_output": planner_out,
         "revision_entries": revision_entries,
+        "headcount_qualification": headcount_qualification,
+        "readiness": readiness,
         "allocation": alloc_result,
         "rule_results": rule_results,
         "forecast": forecast,
         "tool_calls": tool_calls,
         "confidence_indicators": conf,
         "needs_clarification": needs_clarification,
-        "human_review_required": needs_clarification or failed_cnt > 0 or input_overflow_warning or (inference_mode == "deterministic_fallback"),
+        "human_review_required": needs_clarification or failed_cnt > 0 or (inference_mode == "deterministic_fallback"),
         "duration_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
+def infer_headcount_qualification(ef: ExtractedField) -> str:
+    """Classify headcount precision: EXACT, APPROXIMATE, RANGE, or UNKNOWN."""
+    q = str(ef.supporting_quote or "").casefold()
+    status = str(ef.extraction_status or "UNKNOWN").upper()
+    if re.search(r"\b\d{1,3}\s*[-–]\s*\d{1,4}\b|\b\d+\s+to\s+\d+\b", q):
+        return "RANGE"
+    if _APPROX_QTY_RE.search(q) or (status == "UNCONFIRMED" and ef.value is not None):
+        return "APPROXIMATE"
+    if status in {"KNOWN", "HUMAN_VERIFIED"} and ef.value is not None and str(ef.value).isdigit() and int(ef.value) > 0:
+        return "EXACT"
+    return "UNKNOWN"
+
+
+_ADVISORY_MISSING_FIELDS = {"training_mode_preference", "preferred_vendor", "offer_date", "joining_date", "work_mode"}
+
+
+def compute_plan_readiness(
+    *,
+    missing_fields: List[str],
+    contradictions: List[str],
+    tracks: List[Dict[str, Any]],
+    alloc_result: Dict[str, Any],
+    rule_results: List[Any],
+    headcount_status: str,
+    start_date: Optional[str],
+    interview_date: Optional[str],
+    catalog_batches: Optional[List[Dict[str, Any]]] = None,
+    project_location: Optional[str] = None,
+    forecast: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute separated 9-dimension operational readiness so incomplete plans never display bare FEASIBLE."""
+    blocking: List[str] = []
+    blocking_missing = [f for f in missing_fields if f not in _ADVISORY_MISSING_FIELDS]
+    if blocking_missing:
+        blocking.append(f"Missing or unconfirmed requirements: {', '.join(blocking_missing[:6])}")
+    if contradictions:
+        blocking.append(f"Unresolved contradictions ({len(contradictions)})")
+    unconfirmed_tracks = [t for t in tracks if t.get("required") is None or t.get("requirement_scope") == "PROPOSED"]
+    if unconfirmed_tracks:
+        blocking.append("Unconfirmed training tracks: " + ", ".join(str(t.get("skill")) for t in unconfirmed_tracks))
+    if str(headcount_status or "").upper() not in {"KNOWN", "HUMAN_VERIFIED"}:
+        blocking.append(f"Headcount is {headcount_status or 'UNKNOWN'} (exact count required)")
+
+    req_complete = "COMPLETE" if (not blocking_missing and not contradictions and not unconfirmed_tracks and str(headcount_status or "").upper() in {"KNOWN", "HUMAN_VERIFIED"}) else "INCOMPLETE"
+
+    # Payer feasibility
+    payer_statuses = [str(t.get("payer_status") or ("KNOWN" if str(t.get("payer") or "UNKNOWN").upper() in {"ABC", "CLIENT", "TRAINEE"} else "UNKNOWN")).upper() for t in tracks]
+    payers = [str(t.get("payer") or "UNKNOWN").upper() for t in tracks]
+    if any(ps == "CONFLICTED" for ps in payer_statuses):
+        payer_feas = "CONFLICTED"
+        blocking.append("Conflicting payer assignment")
+    elif not tracks or any(p not in {"ABC", "CLIENT", "TRAINEE"} for p in payers):
+        payer_feas = "INCOMPLETE"
+        blocking.append("Missing track payer assignment")
+    else:
+        payer_feas = "CONFIRMED"
+
+    # Certification feasibility
+    cert_statuses = [str(t.get("certification_status") or ("KNOWN" if t.get("certification_required") is not None else "UNKNOWN")).upper() for t in tracks]
+    cert_flags = [t.get("certification_required") for t in tracks]
+    if any(cf is None or cs in {"UNCONFIRMED", "UNKNOWN"} for cf, cs in zip(cert_flags, cert_statuses)):
+        cert_feas = "UNCONFIRMED"
+        blocking.append("Certification requirement pending clarification")
+    elif any(cf is True for cf in cert_flags):
+        cert_feas = "FEASIBLE" if alloc_result.get("feasibility_status") == "FEASIBLE" else "UNCONFIRMED"
+    else:
+        cert_feas = "NOT_APPLICABLE"
+
+    # Vendor & capacity feasibility (distinguish confirmed vs provisional)
+    raw_feas = str(alloc_result.get("feasibility_status") or "INSUFFICIENT_INFORMATION").upper()
+    has_provisional_vendors = False
+    if catalog_batches and tracks:
+        loc_l = (project_location or "").strip().casefold()
+        for t in tracks:
+            sk_l = str(t.get("skill") or "").casefold()
+            if any(
+                str(b.get("skill") or "").casefold() == sk_l
+                and (str(b.get("mode") or "").casefold() == "online" or not loc_l or str(b.get("city") or "").casefold() in loc_l or loc_l in str(b.get("city") or "").casefold())
+                for b in catalog_batches
+            ):
+                has_provisional_vendors = True
+                break
+
+    if raw_feas == "FEASIBLE" and req_complete == "COMPLETE":
+        vendor_skill_feas = "FEASIBLE"
+        cap_feas = "FEASIBLE"
+    elif raw_feas == "FEASIBLE" or (raw_feas == "INSUFFICIENT_INFORMATION" and has_provisional_vendors):
+        vendor_skill_feas = "PROVISIONALLY_FEASIBLE"
+        cap_feas = "PROVISIONALLY_FEASIBLE" if alloc_result.get("selected_allocations") else "UNKNOWN"
+    elif raw_feas == "PARTIALLY_FEASIBLE":
+        vendor_skill_feas = "FEASIBLE"
+        cap_feas = "PARTIAL"
+        blocking.append("Insufficient vendor capacity for full headcount")
+    elif raw_feas == "INFEASIBLE":
+        vendor_skill_feas = "INFEASIBLE"
+        cap_feas = "INFEASIBLE"
+        blocking.append("No eligible vendor batches satisfy hard constraints")
+    else:
+        vendor_skill_feas = "UNKNOWN"
+        cap_feas = "UNKNOWN"
+
+    # Schedule feasibility
+    if not start_date or not interview_date:
+        sched_feas = "UNKNOWN"
+    elif any(getattr(r, "rule_id", None) == "PL-02" and getattr(r, "outcome", None) == "FAILED" for r in rule_results):
+        sched_feas = "INFEASIBLE"
+        blocking.append("Schedule milestone conflict")
+    elif raw_feas == "FEASIBLE":
+        sched_feas = "FEASIBLE"
+    elif raw_feas == "INFEASIBLE":
+        sched_feas = "INFEASIBLE"
+    else:
+        sched_feas = "UNKNOWN"
+
+    # Consent completeness
+    if any(p == "TRAINEE" for p in payers):
+        pr02b_failed = any(getattr(r, "rule_id", None) == "PR-02B" and getattr(r, "outcome", None) in {"FAILED", "UNKNOWN"} for r in rule_results)
+        consent_comp = "PENDING" if pr02b_failed else "COMPLETE"
+    else:
+        consent_comp = "NOT_APPLICABLE"
+
+    # Financial authorization
+    pr05_triggered = any(getattr(r, "rule_id", None) == "PR-05" and getattr(r, "outcome", None) == "FAILED" for r in rule_results)
+    if req_complete != "COMPLETE":
+        fin_auth = "PENDING_ESTIMATE"
+    elif pr05_triggered or (forecast and forecast.get("abc_exceeds_threshold")):
+        fin_auth = "APPROVAL_REQUIRED"
+    else:
+        fin_auth = "NOT_REQUIRED"
+
+    hard_fail = any(getattr(r, "outcome", None) == "FAILED" and getattr(r, "rule_id", None) != "PR-05" for r in rule_results)
+    any_unknown = any(getattr(r, "outcome", None) == "UNKNOWN" for r in rule_results)
+
+    if req_complete == "INCOMPLETE" or any_unknown:
+        overall = "NEEDS_CLARIFICATION"
+        prov_feas = "PROVISIONALLY_FEASIBLE" if (raw_feas == "FEASIBLE" or has_provisional_vendors) else "INSUFFICIENT_INFORMATION"
+    elif hard_fail or raw_feas not in {"FEASIBLE"}:
+        overall = "BLOCKED"
+        prov_feas = raw_feas
+    else:
+        overall = "READY_FOR_APPROVAL"
+        prov_feas = "FEASIBLE"
+
+    return {
+        "requirement_completeness": req_complete,
+        "vendor_skill_feasibility": vendor_skill_feas,
+        "capacity_feasibility": cap_feas,
+        "schedule_feasibility": sched_feas,
+        "certification_feasibility": cert_feas,
+        "payer_feasibility": payer_feas,
+        "consent_completeness": consent_comp,
+        "financial_authorization": fin_auth,
+        "overall_readiness": overall,
+        "provisional_feasibility": prov_feas,
+        "blocking_reasons": blocking,
     }

@@ -7,10 +7,10 @@ import json
 import re
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from relay.agents.drafter import run_drafter_agent
-from relay.agents.extractor import run_extractor_agent
+from relay.agents.extractor import run_extractor_agent, validate_semantic_intent
 from relay.config import RelayConfig
 from relay.database import Database, rows_to_dicts, safe_storage_copy, utc_now_iso
 from relay.ingestion.classifier import extract_date_from_filename, validate_upload_bytes
@@ -66,6 +66,238 @@ def _resolve_track_for_csv(
             tr = next((t for t in tracks if int(t["id"]) == int(a["training_track_id"])), None)
             return tr, int(a["vendor_batch_id"]), str(a["vendor_code"])
     return None, None, "ANY"
+
+
+def _run_withdrawal_semantic_validation(
+    db: Database,
+    *,
+    run_id: str,
+    project_id: int,
+    job_id: Optional[str],
+    doc_id: int,
+    logical_name: str,
+    d_type: str,
+    text_content: str,
+    ev: Any,
+    resolved_tid: Optional[int],
+    resolved_label: str,
+    roster: List[Dict[str, Any]],
+    model_manager: OllamaModelManager,
+    policy_ver: str,
+    use_cache: bool = True,
+    model_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run independent LLM semantic intent validation for a WITHDRAWAL_REQUESTED event and record an execution trace."""
+    tr_row = next((r for r in roster if resolved_tid is not None and int(r["id"]) == int(resolved_tid)), None)
+    resolved_trainee = {
+        "trainee_code": str(tr_row.get("trainee_code") or "") if tr_row else "",
+        "full_name": str(tr_row.get("full_name") or "") if tr_row else "",
+        "email": str(tr_row.get("email") or "") if tr_row else "",
+        "raw_entity_ref": ev.raw_entity_ref,
+    }
+    comm_meta = {
+        "doc_type": d_type,
+        "sender_email": str(ev.values.get("sender_email") or ""),
+        "document_date": str(ev.effective_date or ""),
+    }
+    sem_res = validate_semantic_intent(
+        source_text=text_content,
+        extracted_event_type=ev.event_type,
+        supporting_quote=ev.supporting_quote,
+        model_manager=model_manager,
+        domain="withdrawal",
+        resolved_trainee=resolved_trainee,
+        communication_metadata=comm_meta,
+        policy_version=policy_ver,
+        use_cache=use_cache,
+        model_override=model_override,
+    )
+    outcome = str(sem_res.get("validation_outcome") or "VALIDATION_FAILED")
+    if outcome == "VERIFIED_EXPLICIT_WITHDRAWAL":
+        proc_status = "CACHED_OLLAMA" if (sem_res.get("cache_hit") and not sem_res.get("is_live_llm")) else "OK"
+    elif outcome in {"REJECTED_AMBIGUOUS_OR_NON_WITHDRAWAL", "DISAGREEMENT_FLAGGED"}:
+        proc_status = "DISAGREEMENT"
+    elif sem_res.get("ollama_offline"):
+        proc_status = "OLLAMA_OFFLINE"
+    else:
+        proc_status = "FAILED"
+
+    trace_id = record_agent_trace(
+        db,
+        run_id=run_id,
+        project_id=project_id,
+        job_id=job_id,
+        processing_stage="semantic_intent_validation",
+        agent_name=sem_res["agent_name"],
+        agent_version=sem_res["agent_version"],
+        model_id=str(sem_res["model_id"]),
+        model_digest=str(sem_res.get("model_digest", "")),
+        prompt_version=str(sem_res["prompt_version"]),
+        schema_version=str(sem_res["schema_version"]),
+        input_reference=f"doc:{doc_id}:{logical_name}",
+        input_summary=f"Semantic intent validation for {ev.event_type} ({resolved_label})",
+        output_payload={
+            "original_extracted_intent": sem_res["original_extracted_intent"],
+            "validated_intent": sem_res["validated_intent"],
+            "actual_model_used": sem_res["model_id"],
+            "supporting_evidence": sem_res.get("supporting_quote", ""),
+            "contradictory_evidence": sem_res.get("contradictory_quote", ""),
+            "validation_outcome": outcome,
+            "disagreement": bool(sem_res.get("disagreement")),
+            "concise_explanation": sem_res.get("concise_explanation", ""),
+            "clarification_question": sem_res.get("clarification_question", ""),
+            "deterministic_rule_results": sem_res.get("deterministic_rule_results", {}),
+            "required_human_action": sem_res.get("required_human_action", ""),
+            "processing_time_ms": int(sem_res.get("duration_ms", 0)),
+            "cache_hit": bool(sem_res.get("cache_hit")),
+        },
+        validation_results=sem_res.get("validation_results", []),
+        retry_count=int(sem_res.get("retry_count", 0)),
+        processing_status=proc_status,
+        human_review_required=True,
+        cache_hit=bool(sem_res.get("cache_hit")),
+        is_live_llm=bool(sem_res.get("is_live_llm")),
+        execution_duration_ms=int(sem_res.get("duration_ms", 0)),
+        error_category=sem_res.get("error_category"),
+        error_message=sem_res.get("error_message"),
+        thinking_enabled=False,
+        context_length=sem_res.get("context_length"),
+        max_output_tokens=sem_res.get("max_output_tokens"),
+        params_used=sem_res.get("params_used"),
+    )
+
+    sem_record = {
+        "validation_outcome": outcome,
+        "original_extracted_intent": sem_res["original_extracted_intent"],
+        "validated_intent": sem_res["validated_intent"],
+        "supports_extracted_event": bool(sem_res.get("supports_extracted_event")),
+        "disagreement": bool(sem_res.get("disagreement")),
+        "verified_by_llm": bool(sem_res.get("verified_by_llm")),
+        "ollama_offline": bool(sem_res.get("ollama_offline")),
+        "model_id": sem_res["model_id"],
+        "model_digest": sem_res.get("model_digest", ""),
+        "cache_hit": bool(sem_res.get("cache_hit")),
+        "supporting_quote": sem_res.get("supporting_quote", ""),
+        "contradictory_quote": sem_res.get("contradictory_quote", ""),
+        "concise_explanation": sem_res.get("concise_explanation", ""),
+        "clarification_question": sem_res.get("clarification_question", ""),
+        "required_human_action": sem_res.get("required_human_action", ""),
+        "deterministic_rule_results": sem_res.get("deterministic_rule_results", {}),
+        "semantic_result": sem_res.get("semantic_result"),
+        "error_category": sem_res.get("error_category"),
+        "error_message": sem_res.get("error_message"),
+        "trace_id": trace_id,
+    }
+    ev.values["semantic_validation"] = sem_record
+    ev.review_required = True
+
+    if outcome == "VERIFIED_EXPLICIT_WITHDRAWAL":
+        ev.certainty = "CONFIRMED"
+    elif outcome == "PENDING_SEMANTIC_VALIDATION":
+        # Preserve CONFIRMED only if conservative deterministic pre-check passed (still gated in review_service!)
+        pre_ok = bool(sem_res.get("deterministic_rule_results", {}).get("conservative_precheck_passed"))
+        if not pre_ok or ev.certainty != "CONFIRMED":
+            ev.certainty = "UNCONFIRMED"
+    else:
+        # Disagreement, non-withdrawal intent, or validation failure MUST NOT remain CONFIRMED
+        ev.certainty = "UNCONFIRMED"
+
+    return sem_record
+
+
+def _open_withdrawal_review_item(
+    db: Database,
+    *,
+    project_id: int,
+    doc_id: int,
+    ev: Any,
+    resolved_tid: Optional[int],
+    resolved_label: str,
+    sem_record: Dict[str, Any],
+) -> Tuple[bool, int]:
+    """Route a WITHDRAWAL_REQUESTED event conservatively based on independent semantic intent validation."""
+    outcome = str(sem_record.get("validation_outcome") or "VALIDATION_FAILED")
+    validated_intent = str(sem_record.get("validated_intent") or "UNKNOWN_INTENT")
+    expl = str(sem_record.get("concise_explanation") or "").strip()
+    clar_q = str(sem_record.get("clarification_question") or "").strip()
+    contra_q = str(sem_record.get("contradictory_quote") or "").strip()
+    det_pre_ok = bool((sem_record.get("deterministic_rule_results") or {}).get("conservative_precheck_passed"))
+
+    if resolved_tid is not None and outcome == "VERIFIED_EXPLICIT_WITHDRAWAL":
+        return open_review_item(
+            db,
+            project_id=project_id,
+            category="DROPOUT_CONFIRMATION",
+            severity="CRITICAL",
+            title=f"Confirm written withdrawal: {resolved_label}",
+            description=(
+                f"Written withdrawal received on {ev.effective_date} and independently verified as "
+                f"EXPLICIT_WITHDRAWAL by {sem_record.get('model_id')}. {expl} "
+                "Requires explicit coordinator confirmation (DR-02). Training fees remain non-refundable (PR-06)."
+            ),
+            entity_type="trainee",
+            entity_id=str(resolved_tid),
+            source_document_id=doc_id,
+            evidence_quote=ev.supporting_quote,
+            idempotency_key=f"drop_written:{project_id}:{resolved_tid}",
+            options=[
+                {"action": "CONFIRM_DROPOUT", "label": "Confirm DROPPED (no fee refund)", "payload": {"reason": "Verified written withdrawal"}},
+                {"action": "CONTINUE_TRAINING", "label": "Keep enrolled / hold"},
+                {"action": "REQUEST_MORE_INFO", "label": "Request clarification from trainee"},
+                {"action": "DISMISS", "label": "Dismiss"},
+            ],
+        )
+
+    if resolved_tid is not None and outcome == "PENDING_SEMANTIC_VALIDATION" and det_pre_ok and ev.certainty == "CONFIRMED":
+        return open_review_item(
+            db,
+            project_id=project_id,
+            category="DROPOUT_CONFIRMATION",
+            severity="CRITICAL",
+            title=f"Confirm written withdrawal (semantic validation pending): {resolved_label}",
+            description=(
+                f"Written withdrawal received on {ev.effective_date}. Local Ollama was offline so semantic intent "
+                "validation is PENDING_SEMANTIC_VALIDATION. Retry validation when Ollama is online, or confirm ONLY "
+                "with explicit authorized manual verification (DR-01a / DR-02). Training fees remain non-refundable (PR-06)."
+            ),
+            entity_type="trainee",
+            entity_id=str(resolved_tid),
+            source_document_id=doc_id,
+            evidence_quote=ev.supporting_quote,
+            idempotency_key=f"drop_written:{project_id}:{resolved_tid}",
+            options=[
+                {"action": "CONFIRM_DROPOUT", "label": "Confirm DROPPED (requires manual verification note)", "payload": {"reason": "Written withdrawal email"}},
+                {"action": "REQUEST_MORE_INFO", "label": "Retry semantic validation / verify with trainee"},
+                {"action": "DISMISS", "label": "Hold / verify with trainee"},
+            ],
+        )
+
+    # Disagreement, conditional/enquiry/temporary/continuing/third-party/retracted intent, offline ambiguous text, or validation failure:
+    # NEVER open DROPOUT_CONFIRMATION — preserve source evidence and open UNCERTAIN_EVENT for clarification/review!
+    contra_part = f' Contradictory quote: "{contra_q}".' if contra_q else ""
+    clar_part = f" Suggested clarification: {clar_q}" if clar_q else ""
+    disagree_tag = "Disagreement flagged between extraction and semantic validation. " if sem_record.get("disagreement") else ""
+    return open_review_item(
+        db,
+        project_id=project_id,
+        category="UNCERTAIN_EVENT",
+        severity="HIGH",
+        title=f"Unverified withdrawal communication ({validated_intent}): {resolved_label}",
+        description=(
+            f"{disagree_tag}Semantic validation outcome: {outcome} (intent={validated_intent}). "
+            f"{expl}{contra_part}{clar_part} Dropout confirmation is blocked until verified explicit withdrawal evidence exists."
+        ),
+        entity_type="trainee",
+        entity_id=str(resolved_tid) if resolved_tid is not None else None,
+        source_document_id=doc_id,
+        evidence_quote=ev.supporting_quote,
+        idempotency_key=f"uncertain_wd:{project_id}:{resolved_tid or ev.raw_entity_ref.lower()}:{doc_id}",
+        options=[
+            {"action": "CONTINUE_TRAINING", "label": "Keep trainee active / continuing training"},
+            {"action": "REQUEST_MORE_INFO", "label": "Request written clarification from trainee"},
+            {"action": "DISMISS", "label": "Mark reviewed (no withdrawal)"},
+        ],
+    )
 
 
 def recalculate_project_states(db: Database, project_id: int, project_date: str, policy: Dict[str, Any]) -> Dict[str, Any]:
@@ -389,11 +621,20 @@ def run_daily_batch(
     day_label: str = "",
     job_id: Optional[str] = None,
     generate_daily_drafts: bool = True,
+    progress_callback: Optional[Callable[[str, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Execute the deterministic 18-step day-by-day project runner on an uploaded batch of files."""
+    def _emit(stage: str, pct: int, detail: str) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(stage, pct, detail)
+            except Exception:
+                pass
+
     t_start = time.monotonic()
     run_id = f"run_{uuid.uuid4().hex[:12]}"
     started_at = utc_now_iso()
+    _emit("initializing_run", 12, f"Loading project state for {day_label or project_date}")
     policy = db.get_active_policy()
     policy_ver = str(policy.get("version_tag", "v1.0.0-abc-default"))
 
@@ -458,10 +699,13 @@ def run_daily_batch(
 
     # Sort CSVs before unstructured notes/emails so attendance & test facts are visible when notes/emails reference them
     sorted_files = sorted(files, key=lambda f: (0 if str(f.get("filename", "")).lower().endswith(".csv") else 1, str(f.get("filename", ""))))
+    total_files = max(1, len(sorted_files))
 
-    for f_spec in sorted_files:
+    for file_idx, f_spec in enumerate(sorted_files, start=1):
         fname = str(f_spec.get("filename") or "upload.txt")
         logical_name = str(f_spec.get("logical_name") or fname)
+        pct_ingest = 15 + int((file_idx - 1) * 33 / total_files)
+        _emit("ingesting_files", pct_ingest, f"Processing file {file_idx}/{total_files}: {logical_name}")
         raw_bytes: bytes = f_spec["bytes"]
         col_map = f_spec.get("column_mapping")
         status_map = f_spec.get("status_mapping")
@@ -1237,18 +1481,44 @@ def run_daily_batch(
         docs_processed += 1
 
     # Invoke Agent 2 (Update Extractor) on each unstructured document (NEVER holding a DB write transaction open!)
-    for doc_id, logical_name, d_type, text_content, eff_date in unstructured_queue:
-        ext_res = run_extractor_agent(
-            text=text_content,
-            doc_type=d_type,
-            effective_date=eff_date,
-            roster=roster,
-            known_skills=all_skills,
-            known_vendors=known_vendors,
-            model_manager=model_manager,
-            policy_version=policy_ver,
-            allow_fallback=config.allow_deterministic_fallback,
-        )
+    total_unstruct = max(1, len(unstructured_queue))
+    for u_idx, (doc_id, logical_name, d_type, text_content, eff_date) in enumerate(unstructured_queue, start=1):
+        pct_ext = 50 + int((u_idx - 1) * 30 / total_unstruct)
+        _emit("extracting_events", pct_ext, f"Extracting operational updates ({u_idx}/{len(unstructured_queue)}): {logical_name}")
+        try:
+            ext_res = run_extractor_agent(
+                text=text_content,
+                doc_type=d_type,
+                effective_date=eff_date,
+                roster=roster,
+                known_skills=all_skills,
+                known_vendors=known_vendors,
+                model_manager=model_manager,
+                policy_version=policy_ver,
+                allow_fallback=config.allow_deterministic_fallback,
+            )
+        except Exception as doc_exc:
+            docs_quarantined += 1
+            is_nr, _ = open_review_item(
+                db,
+                project_id=project_id,
+                category="UNCERTAIN_EVENT",
+                severity="HIGH",
+                title=f"Document extraction failed: {logical_name}",
+                description=f"Isolated extraction error on '{logical_name}': {str(doc_exc)[:300]}",
+                source_document_id=doc_id,
+                idempotency_key=f"doc_ext_err:{project_id}:{doc_id}",
+                options=[{"action": "DISMISS", "label": "Acknowledge document error"}],
+            )
+            reviews_opened += int(is_nr)
+            file_reports.append({
+                "filename": logical_name,
+                "doc_type": d_type,
+                "effective_date": eff_date,
+                "status": "FAILED",
+                "error": str(doc_exc)[:240],
+            })
+            continue
         record_agent_trace(
             db, run_id=run_id, project_id=project_id, job_id=job_id,
             processing_stage="unstructured_event_extraction",
@@ -1312,6 +1582,25 @@ def run_daily_batch(
                     resolved_tid = id_match.trainee_id
                     resolved_label = f"{id_match.trainee_code} {id_match.matched_name}"
 
+            sem_record: Optional[Dict[str, Any]] = None
+            if ev.event_type == "WITHDRAWAL_REQUESTED":
+                sem_record = _run_withdrawal_semantic_validation(
+                    db,
+                    run_id=run_id,
+                    project_id=project_id,
+                    job_id=job_id,
+                    doc_id=doc_id,
+                    logical_name=logical_name,
+                    d_type=d_type,
+                    text_content=text_content,
+                    ev=ev,
+                    resolved_tid=resolved_tid,
+                    resolved_label=resolved_label,
+                    roster=roster,
+                    model_manager=model_manager,
+                    policy_ver=policy_ver,
+                )
+
             canon_key_raw = f"{project_id}|{ev.event_type}|{resolved_tid or ev.raw_entity_ref.lower()}|{ev.effective_date}|{ev.supporting_quote[:80].lower()}"
             canon_key = hashlib.sha256(canon_key_raw.encode("utf-8")).hexdigest()[:32]
             ev_state = (
@@ -1373,21 +1662,15 @@ def run_daily_batch(
                 # Hypothetical future absence — NEVER increments actual absence count!
                 pass
 
-            elif ev.event_type == "WITHDRAWAL_REQUESTED" and resolved_tid is not None:
-                is_nr, _ = open_review_item(
-                    db, project_id=project_id, category="DROPOUT_CONFIRMATION", severity="CRITICAL",
-                    title=f"Confirm written withdrawal: {resolved_label}",
-                    description=(
-                        f"Written withdrawal received via email on {ev.effective_date}. Meets handbook DR-01(a), "
-                        "but requires explicit coordinator confirmation (DR-02). Training fees remain non-refundable (PR-06)."
-                    ),
-                    entity_type="trainee", entity_id=str(resolved_tid),
-                    source_document_id=doc_id, evidence_quote=ev.supporting_quote,
-                    idempotency_key=f"drop_written:{project_id}:{resolved_tid}",
-                    options=[
-                        {"action": "CONFIRM_DROPOUT", "label": "Confirm DROPPED (no fee refund)", "payload": {"reason": "Written withdrawal email"}},
-                        {"action": "DISMISS", "label": "Hold / verify with trainee"},
-                    ],
+            elif ev.event_type == "WITHDRAWAL_REQUESTED":
+                is_nr, _ = _open_withdrawal_review_item(
+                    db,
+                    project_id=project_id,
+                    doc_id=doc_id,
+                    ev=ev,
+                    resolved_tid=resolved_tid,
+                    resolved_label=resolved_label,
+                    sem_record=sem_record or {},
                 )
                 reviews_opened += int(is_nr)
 
@@ -1625,9 +1908,11 @@ def run_daily_batch(
         })
 
     # Step 12-13: Recalculate attendance, eligibility, and allowed lifecycle transitions
+    _emit("recalculating_states", 83, f"Recalculating trainee attendance, eligibility, and lifecycle stages ({project_date})")
     recalc_res = recalculate_project_states(db, project_id, project_date, policy)
 
     # Step 14: Evaluate configurable risk & stuck detection rules
+    _emit("evaluating_risks", 89, "Evaluating attendance, consent, and no-contact risk rules")
     risk_res = evaluate_project_risks(db, project_id, project_date, policy)
 
     # Create coordinator-confirmation review items for DR-01(b) dropout candidates
@@ -1651,6 +1936,7 @@ def run_daily_batch(
 
     # Step 16: Generate grounded Daily Client Status draft (due by 18:00 IST on training days)
     if generate_daily_drafts:
+        _emit("drafting_daily_update", 94, "Generating grounded daily client status draft")
         with db.read() as conn:
             sc_rows = conn.execute(
                 "SELECT overall_stage, COUNT(*) AS c FROM project_memberships WHERE project_id = ? GROUP BY overall_stage",
@@ -1857,42 +2143,74 @@ def reprocess_source_document(
     applied_consents = 0
     for ev in ext_res["extractor_output"].events:
         resolved_tid: Optional[int] = None
+        resolved_label = ev.raw_entity_ref
         if ev.entity_type == "trainee" and ev.raw_entity_ref and ev.raw_entity_ref != "UNKNOWN":
             im = resolve_trainee_identity(roster=roster, aliases=aliases, email=ev.values.get("sender_email"), name=ev.raw_entity_ref)
             if im.status == "MATCHED":
                 resolved_tid = im.trainee_id
+                resolved_label = f"{im.trainee_code} {im.matched_name}"
+        sem_record: Optional[Dict[str, Any]] = None
+        if ev.event_type == "WITHDRAWAL_REQUESTED":
+            sem_record = _run_withdrawal_semantic_validation(
+                db,
+                run_id=run_id,
+                project_id=project_id,
+                job_id=None,
+                doc_id=document_id,
+                logical_name=logical_name,
+                d_type=d_type,
+                text_content=text_content,
+                ev=ev,
+                resolved_tid=resolved_tid,
+                resolved_label=resolved_label,
+                roster=roster,
+                model_manager=model_manager,
+                policy_ver=policy_ver,
+                use_cache=use_cache,
+                model_override=model_override,
+            )
         canon_key_raw = f"{project_id}|{ev.event_type}|{resolved_tid or ev.raw_entity_ref.lower()}|{ev.effective_date}|{ev.supporting_quote[:80].lower()}"
         canon_key = hashlib.sha256(canon_key_raw.encode("utf-8")).hexdigest()[:32]
         ev_state = (
             "UNCONFIRMED" if ev.certainty in {"HYPOTHETICAL", "FUTURE", "RUMOUR", "UNCONFIRMED"}
             else ("NEEDS_REVIEW" if ev.review_required else "VALIDATED")
         )
+        updated_existing = False
         with db.write() as conn:
-            ex = conn.execute("SELECT id FROM update_events WHERE canonical_event_key = ?", (canon_key,)).fetchone()
+            ex = conn.execute("SELECT id, payload_json FROM update_events WHERE canonical_event_key = ?", (canon_key,)).fetchone()
             if ex:
-                skipped_dups += 1
-                continue
-            cur_ev = conn.execute(
-                """
-                INSERT INTO update_events (
-                    project_id, run_id, canonical_event_key, event_type, entity_type,
-                    entity_id, raw_entity_ref, effective_at, payload_json, certainty,
-                    event_state, confidence_estimate, review_required, source_document_id, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    project_id, run_id, canon_key, ev.event_type, ev.entity_type,
-                    str(resolved_tid) if resolved_tid is not None else ev.raw_entity_ref,
-                    ev.raw_entity_ref, ev.effective_date or eff_date, json.dumps(ev.values, default=str),
-                    ev.certainty, ev_state, ev.confidence_estimate, 1 if ev.review_required else 0, document_id, now,
-                ),
-            )
-            conn.execute(
-                "INSERT INTO event_evidence (event_id, source_document_id, source_location, supporting_quote, verified_in_source) VALUES (?, ?, ?, ?, 1)",
-                (int(cur_ev.lastrowid), document_id, ev.source_location, ev.supporting_quote),
-            )
-            new_events += 1
-            if ev.event_type in {"CONSENT_GIVEN", "CONSENT_REFUSED", "CONSENT_WITHDRAWN", "CONSENT_UNCONFIRMED"} and resolved_tid is not None:
+                if ev.event_type == "WITHDRAWAL_REQUESTED" and sem_record is not None:
+                    # Allow retry once Ollama is online to update semantic_validation metadata & event state cleanly
+                    conn.execute(
+                        "UPDATE update_events SET payload_json = ?, certainty = ?, event_state = ?, review_required = ? WHERE id = ?",
+                        (json.dumps(ev.values, default=str), ev.certainty, ev_state, 1 if ev.review_required else 0, int(ex["id"])),
+                    )
+                    updated_existing = True
+                else:
+                    skipped_dups += 1
+                    continue
+            else:
+                cur_ev = conn.execute(
+                    """
+                    INSERT INTO update_events (
+                        project_id, run_id, canonical_event_key, event_type, entity_type,
+                        entity_id, raw_entity_ref, effective_at, payload_json, certainty,
+                        event_state, confidence_estimate, review_required, source_document_id, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        project_id, run_id, canon_key, ev.event_type, ev.entity_type,
+                        str(resolved_tid) if resolved_tid is not None else ev.raw_entity_ref,
+                        ev.raw_entity_ref, ev.effective_date or eff_date, json.dumps(ev.values, default=str),
+                        ev.certainty, ev_state, ev.confidence_estimate, 1 if ev.review_required else 0, document_id, now,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO event_evidence (event_id, source_document_id, source_location, supporting_quote, verified_in_source) VALUES (?, ?, ?, ?, 1)",
+                    (int(cur_ev.lastrowid), document_id, ev.source_location, ev.supporting_quote),
+                )
+                new_events += 1
+            if not updated_existing and ev.event_type in {"CONSENT_GIVEN", "CONSENT_REFUSED", "CONSENT_WITHDRAWN", "CONSENT_UNCONFIRMED"} and resolved_tid is not None:
                 sk = str(ev.values.get("skill") or "Additional Track").strip()
                 stable_k = f"track_{sk.lower().replace(' ', '_')}"
                 tr_r = conn.execute("SELECT id FROM training_tracks WHERE project_id = ? AND stable_track_key = ?", (project_id, stable_k)).fetchone()
@@ -1910,6 +2228,16 @@ def reprocess_source_document(
                         (project_id, resolved_tid, c_tid, c_status, str(ev.values.get("channel") or "whatsapp"), ev.supporting_quote[:250], document_id, ev.values.get("timestamp") or ev.effective_date, now, idem_c),
                     )
                     applied_consents += int(cur_c.rowcount > 0)
+        if ev.event_type == "WITHDRAWAL_REQUESTED" and sem_record is not None:
+            _open_withdrawal_review_item(
+                db,
+                project_id=project_id,
+                doc_id=document_id,
+                ev=ev,
+                resolved_tid=resolved_tid,
+                resolved_label=resolved_label,
+                sem_record=sem_record,
+            )
 
     with db.write() as conn:
         conn.execute("UPDATE source_documents SET extraction_status = 'PARSED' WHERE id = ?", (document_id,))

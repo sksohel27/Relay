@@ -30,14 +30,89 @@ class ParsedTextDocument:
     document_date_iso: Optional[str] = None
     sender_name: Optional[str] = None
     sender_email: Optional[str] = None
+    recipient_name: Optional[str] = None
+    recipient_email: Optional[str] = None
+    cc: Optional[str] = None
+    sender_header_line: str = ""
     original_sender_name: Optional[str] = None
     original_sender_email: Optional[str] = None
     gmail_account_owner: Optional[str] = None
     is_forwarded: bool = False
+    is_reply: bool = False
     is_gmail_export: bool = False
     subject: Optional[str] = None
+    authoritative_text: str = ""
+    quoted_history_text: str = ""
+    signature_text: str = ""
     injection_flags: List[Dict[str, str]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+
+
+_EMAIL_PARSE_CACHE: Dict[Tuple[str, str, int], ParsedTextDocument] = {}
+_EMAIL_PARSE_CACHE_MAX = 256
+
+
+def _split_email_body_sections(raw_text: str) -> Tuple[str, str, str]:
+    """Separate current authoritative message body from quoted reply history and trailing signature."""
+    if not raw_text:
+        return "", "", ""
+    lines = raw_text.splitlines()
+    # Skip leading RFC-822 header block if present
+    body_start = 0
+    if lines and re.match(r"^(From|To|Cc|Bcc|Date|Subject|Reply-To):", lines[0].strip(), re.I):
+        idx = 0
+        while idx < len(lines) and (
+            re.match(r"^(From|To|Cc|Bcc|Date|Subject|Reply-To|Message-ID|In-Reply-To):", lines[idx].strip(), re.I)
+            or (idx > 0 and lines[idx].startswith((" ", "\t")))
+        ):
+            idx += 1
+        while idx < len(lines) and not lines[idx].strip():
+            idx += 1
+        body_start = idx
+
+    header_block = "\n".join(lines[:body_start]).strip()
+    body_lines = lines[body_start:]
+
+    # Find start of quoted reply/forwarded history
+    quote_idx: Optional[int] = None
+    for i, ln in enumerate(body_lines):
+        s = ln.strip()
+        if (
+            re.match(r"^On\s+.+\s+wrote:\s*$", s, re.I)
+            or re.match(r"^-{2,}\s*(?:Original Message|Forwarded message)\s*-{2,}", s, re.I)
+            or (s.startswith(">") and i > 0)
+            or (i > 0 and re.match(r"^From:\s+.+@.+", s, re.I) and i + 1 < len(body_lines) and re.match(r"^(?:Sent|Date|To|Subject):", body_lines[i + 1].strip(), re.I))
+        ):
+            quote_idx = i
+            break
+
+    if quote_idx is not None:
+        current_lines = body_lines[:quote_idx]
+        quoted_lines = body_lines[quote_idx:]
+    else:
+        current_lines = body_lines
+        quoted_lines = []
+
+    # Detect trailing signature block inside current message (keep short sign-offs safely separated)
+    sig_idx: Optional[int] = None
+    for i in range(max(0, len(current_lines) - 8), len(current_lines)):
+        s = current_lines[i].strip()
+        if s in {"--", "-- ", "---"} or re.match(r"^(?:Best\s+regards|Warm\s+regards|Kind\s+regards|Regards|Thanks\s*&?\s*regards|Thanks|Sincerely|Cheers)[,!.]?$", s, re.I):
+            sig_idx = i
+            break
+
+    if sig_idx is not None:
+        main_lines = current_lines[:sig_idx]
+        sig_lines = current_lines[sig_idx:]
+    else:
+        main_lines = current_lines
+        sig_lines = []
+
+    auth_parts = [p for p in [header_block, "\n".join(main_lines).strip()] if p]
+    authoritative = "\n\n".join(auth_parts).strip() or raw_text.strip()
+    quoted = "\n".join(quoted_lines).strip()
+    signature = "\n".join(sig_lines).strip()
+    return authoritative, quoted, signature
 
 
 def scan_prompt_injection(text: str) -> List[Dict[str, str]]:
@@ -127,13 +202,24 @@ def _split_sender_addr(from_val: str) -> Tuple[Optional[str], Optional[str]]:
 
 
 def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026) -> ParsedTextDocument:
+    import hashlib
+    cache_key = (hashlib.sha256(data).hexdigest(), (ext or ".txt").lower(), int(default_year))
+    cached = _EMAIL_PARSE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     if ext == ".docx":
         text, warnings = parse_docx_bytes(data)
-        return ParsedTextDocument(
+        doc = ParsedTextDocument(
             text=text,
+            authoritative_text=text,
             injection_flags=scan_prompt_injection(text),
             warnings=warnings,
         )
+        if len(_EMAIL_PARSE_CACHE) >= _EMAIL_PARSE_CACHE_MAX:
+            _EMAIL_PARSE_CACHE.pop(next(iter(_EMAIL_PARSE_CACHE)))
+        _EMAIL_PARSE_CACHE[cache_key] = doc
+        return doc
 
     try:
         raw_text = data.decode("utf-8-sig")
@@ -143,10 +229,15 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
     headers: Dict[str, str] = {}
     sender_name: Optional[str] = None
     sender_email: Optional[str] = None
+    recipient_name: Optional[str] = None
+    recipient_email: Optional[str] = None
+    cc_val: Optional[str] = None
+    sender_header_line = ""
     orig_sender_name: Optional[str] = None
     orig_sender_email: Optional[str] = None
     gmail_owner: Optional[str] = None
     is_forwarded = False
+    is_reply = False
     is_gmail_export = False
     subject: Optional[str] = None
     doc_date: Optional[str] = None
@@ -163,6 +254,12 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
                 warnings.append(f"Gmail PDF export detected (account header: {gmail_owner}); verify original sender before assuming client identity.")
                 break
 
+    # Capture exact raw From: line verbatim from source for guaranteed verbatim evidence quotes
+    for ln in raw_text.splitlines()[:12]:
+        if re.match(r"^\s*From:\s*", ln, re.I):
+            sender_header_line = ln.strip()
+            break
+
     if ext == ".eml" or re.match(r"^(From|To|Date|Subject):", raw_text.lstrip(), re.I):
         # Parse simple RFC-822 header block safely
         try:
@@ -171,10 +268,16 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
                 if msg.get(h):
                     headers[h.lower()] = str(msg.get(h)).strip()
             sender_name, sender_email = _split_sender_addr(headers.get("from", ""))
+            recipient_name, recipient_email = _split_sender_addr(headers.get("to", ""))
+            cc_val = headers.get("cc")
             subject = headers.get("subject")
             doc_date = _parse_email_date(headers.get("date", ""))
         except Exception:
             pass
+
+    # Detect reply headers ("Re:")
+    if subject and re.match(r"^\s*Re:", subject, re.I):
+        is_reply = True
 
     # Detect forwarded block ("---------- Forwarded message ---------") and extract original sender
     fwd_m = re.search(r"-{3,}\s*Forwarded message\s*-{3,}(.+)", raw_text, flags=re.I | re.S)
@@ -184,28 +287,44 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
         ff = re.search(r"^\s*From:\s*(.+)$", fwd_block, flags=re.I | re.M)
         if ff:
             orig_sender_name, orig_sender_email = _split_sender_addr(ff.group(1).strip())
-            warnings.append(f"Forwarded message detected; original sender differs from envelope forwarder.")
+            warnings.append("Forwarded message detected; original sender differs from envelope forwarder.")
     elif re.search(r"^Subject:\s*Fwd?:", raw_text, flags=re.I | re.M):
         is_forwarded = True
 
     if not doc_date:
         doc_date = _parse_note_date(raw_text, default_year=default_year)
 
-    return ParsedTextDocument(
+    authoritative_text, quoted_history_text, signature_text = _split_email_body_sections(raw_text)
+    if quoted_history_text:
+        is_reply = True
+
+    doc = ParsedTextDocument(
         text=raw_text,
         headers=headers,
         document_date_iso=doc_date,
         sender_name=sender_name,
         sender_email=sender_email,
+        recipient_name=recipient_name,
+        recipient_email=recipient_email,
+        cc=cc_val,
+        sender_header_line=sender_header_line,
         original_sender_name=orig_sender_name,
         original_sender_email=orig_sender_email,
         gmail_account_owner=gmail_owner,
         is_forwarded=is_forwarded,
+        is_reply=is_reply,
         is_gmail_export=is_gmail_export,
         subject=subject,
+        authoritative_text=authoritative_text,
+        quoted_history_text=quoted_history_text,
+        signature_text=signature_text,
         injection_flags=scan_prompt_injection(raw_text),
         warnings=warnings,
     )
+    if len(_EMAIL_PARSE_CACHE) >= _EMAIL_PARSE_CACHE_MAX:
+        _EMAIL_PARSE_CACHE.pop(next(iter(_EMAIL_PARSE_CACHE)))
+    _EMAIL_PARSE_CACHE[cache_key] = doc
+    return doc
 
 
 def parse_whatsapp_lines(text: str) -> List[Dict[str, str]]:

@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from relay.agents.llm import invoke_and_validate, load_prompt_template
 from relay.schemas import DRAFTER_JSON_SCHEMA, DraftOutput, validate_drafter_payload
-from relay.services.model_manager import OllamaModelManager
+from relay.services.model_manager import OllamaModelManager, estimate_tokens
 
 
 AGENT_NAME = "CommunicationDrafterAgent"
@@ -155,17 +155,35 @@ def run_drafter_agent(
     """Run Agent 3 (Communication Drafter) grounded strictly in verified backend facts."""
     t0 = time.monotonic()
     system_prompt = load_prompt_template("drafter_v1.txt")
+    budget = model_manager.config.budget_for("drafter")
+    schema_tokens = estimate_tokens(json.dumps(DRAFTER_JSON_SCHEMA))
+    sys_tokens = estimate_tokens(system_prompt)
+    drafter_num_predict = min(budget.max_output_tokens, max(256, min(640, budget.context_length // 3)))
+    compact_facts = dict(verified_facts)
+    compact_unresolved = list(unresolved_items)
     payload_ctx = {
         "purpose": purpose,
         "recipient_role": recipient_role,
         "recipient_name": recipient_name,
         "project_code": project_code,
         "project_title": project_title,
-        "verified_facts": verified_facts,
+        "verified_facts": compact_facts,
         "fact_ids": fact_ids,
-        "unresolved_items": unresolved_items,
+        "unresolved_items": compact_unresolved,
     }
     user_prompt = f"Verified Input:\n{json.dumps(payload_ctx, ensure_ascii=False)}\n\nDraft the message as JSON."
+    # Compact verbose descriptive fields if input exceeds context window, preserving all fact_ids
+    avail_in_tokens = max(120, budget.context_length - sys_tokens - schema_tokens - drafter_num_predict - 16)
+    if estimate_tokens(user_prompt) > avail_in_tokens:
+        for txt_key in ("findings_text", "highlights", "cost_summary_text", "summary", "details"):
+            if isinstance(compact_facts.get(txt_key), str) and len(compact_facts[txt_key]) > 240:
+                compact_facts[txt_key] = compact_facts[txt_key][:240] + "..."
+        if len(compact_unresolved) > 8:
+            compact_unresolved = compact_unresolved[:8]
+        payload_ctx["verified_facts"] = compact_facts
+        payload_ctx["unresolved_items"] = compact_unresolved
+        user_prompt = f"Verified Input:\n{json.dumps(payload_ctx, ensure_ascii=False)}\n\nDraft the message as JSON."
+
     src_hash = hashlib.sha256(user_prompt.encode("utf-8")).hexdigest()
 
     def _evidence_check(out: DraftOutput) -> Tuple[List[str], List[str]]:
@@ -191,6 +209,7 @@ def run_drafter_agent(
         policy_version=policy_version,
         use_cache=use_cache,
         model_override=model_override,
+        max_output_tokens_override=drafter_num_predict,
     )
 
     if llm_res["ok"] and llm_res["parsed"] is not None:

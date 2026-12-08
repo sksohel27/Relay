@@ -340,6 +340,90 @@ def _build_deterministic_eval_cases() -> List[Dict[str, Any]]:
         assert err is None and "AG-99" in pages[0].extracted_text
         return f"Extracted {len(pages[0].extracted_text)} chars natively from synthetic PDF (pages={meta['page_count']})"
 
+    def c17() -> str:
+        with tempfile.TemporaryDirectory() as d:
+            o = _offline_orch(Path(d))
+            p = o.create_project(client_name="Helios Unseen", project_code="HU-17", title="Multi-source Merge", simulated_date="2027-04-01")
+            pid = int(p["id"])
+            r1 = o.ingest_brief_and_plan(
+                project_id=pid, filename="b1.txt",
+                raw_bytes=b"From: Priya Nair <priya@helios.example.com>\nSubject: Batch\n\nNeed around 14 freshers in Jaipur early May. Some may need certification.",
+            )
+            r2 = o.ingest_brief_and_plan(
+                project_id=pid, filename="b2.txt",
+                raw_bytes=b"From: Priya Nair <priya@helios.example.com>\nSubject: Re: Batch\n\nConfirmed 14 trainees on-site in Jaipur starting 2027-05-03. Computer paid by client, certification required. Interview 2027-05-14.",
+            )
+            with o.db.read() as conn:
+                reqs = conn.execute("SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ?", (pid, r2["plan_version_id"])).fetchall()
+            assert all(" | " not in str(r["supporting_quote"] or "") for r in reqs), "Synthetic pipe quote found"
+            assert any(r["field_name"] == "location" and int(r["source_document_id"]) in {r1["source_document_id"], r2["source_document_id"]} for r in reqs)
+            return f"Merged v1->v2 across {len(reqs)} fields with 0 synthetic pipe concatenations and preserved source_document_id lineage"
+
+    def c18() -> str:
+        catalog = [
+            {
+                "vendor_batch_id": 201, "vendor_id": 20, "vendor_code": "V-EARLY", "vendor_name": "Remote Cheap Co",
+                "city": "Online", "mode": "online", "skill": "Computer", "batch_code": "RC-JAN-01",
+                "start_date": "2028-01-05", "end_date": "2028-01-09", "sessions_schedule": "Mon-Fri 10:00-12:00",
+                "seats_left": 25, "seats_total": 25, "fee_per_trainee_paise": 180000,
+                "certification_offered": 0, "certification_fee_paise": 0,
+            },
+            {
+                "vendor_batch_id": 202, "vendor_id": 21, "vendor_code": "V-LOCAL", "vendor_name": "Jaipur Tech Lab",
+                "city": "Jaipur", "mode": "classroom", "skill": "Computer", "batch_code": "JT-MAR-02",
+                "start_date": "2028-03-13", "end_date": "2028-03-17", "sessions_schedule": "Mon-Fri 10:00-13:00",
+                "seats_left": 20, "seats_total": 20, "fee_per_trainee_paise": 260000,
+                "certification_offered": 1, "certification_fee_paise": 80000,
+            },
+        ]
+        res = optimize_vendor_allocations(
+            tracks=[{"skill": "Computer", "is_required": True, "payer": "UNKNOWN", "certification_required": None, "certification_status": "UNCONFIRMED"}],
+            catalog_batches=catalog, headcount=15, project_location="Jaipur",
+            required_start=None, interview_date=None,
+            target_start_hint="mid Mar", reference_date="2028-01-01", default_year=2028,
+        )
+        chosen = res["selected_allocations"][0]["batch_code"]
+        assert chosen == "JT-MAR-02", f"Expected JT-MAR-02, got {chosen}"
+        return f"Provisional optimizer ranked timeline-aligned cert-capable local batch {chosen} #1 on unseen Jaipur cohort"
+
+    def c19() -> str:
+        from relay.tools.identity_resolver import RosterIndex
+
+        with tempfile.TemporaryDirectory() as d:
+            db = Database(Path(d) / "idx_eval.db")
+            db.migrate()
+            with db.read() as conn:
+                ev_plan = [dict(r)["detail"] for r in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM event_evidence WHERE event_id = ? AND verified_in_source = 1", (1,)).fetchall()]
+                tr_plan = [dict(r)["detail"] for r in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM agent_traces WHERE project_id = ? ORDER BY id DESC LIMIT 25", (1,)).fetchall()]
+            assert any("idx_event_evidence_event_ver" in s for s in ev_plan) and not any("SCAN event_evidence" in s for s in ev_plan)
+            assert any("idx_agent_traces_proj_id_desc" in s for s in tr_plan) and not any("TEMP B-TREE" in s.upper() for s in tr_plan)
+
+        roster = [
+            {"id": i, "trainee_code": f"EV{i:04d}", "full_name": f"Dev{i} Kulkarni{i % 29}", "email": f"dev{i}@eval.example.com", "phone": f"97000{i:05d}"}
+            for i in range(1, 501)
+        ]
+        idx = RosterIndex.from_roster(roster)
+        t0 = time.perf_counter()
+        for i in range(1, 201):
+            r = resolve_trainee_identity(raw_ref=f"Dev{i} Kulkarni{i % 29}", email=f"dev{i}@eval.example.com", roster=roster, roster_index=idx)
+            assert r.status == "RESOLVED" and r.trainee_id == i
+        for i in range(1, 51):
+            r = resolve_trainee_identity(raw_ref=f"Devv{i} Kulkarni{i % 29}", roster=roster, roster_index=idx)
+            assert r.status == "RESOLVED" and r.trainee_id == i
+        ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return f"Verified 006 index query plans (0 table scans/temp sorts) and N=500 RosterIndex (200 exact + 50 fuzzy in {ms}ms)"
+
+    def c20() -> str:
+        from relay.services.model_manager import JobInferenceBudget
+
+        b = JobInferenceBudget(max_calls=2, max_repairs=1)
+        ok1, _ = b.consume_call()
+        ok2, _ = b.consume_call()
+        ok3, reason3 = b.consume_call()
+        rep1, _ = b.consume_repair()
+        assert ok1 and ok2 and (not ok3) and (not rep1) and "exhausted" in reason3.lower()
+        return f"JobInferenceBudget enforced hard cap ({b.calls_used}/{b.max_calls} calls; blocked 3rd call & excess repair)"
+
     specs = [
         ("EV-01", "Brief Extraction", "Clear brief extraction & allocation (fallback parser)", "deterministic_fallback", c01),
         ("EV-02", "Missing Fields", "Vague brief emits clarifications & blocks activation", "deterministic_fallback", c02),
@@ -356,6 +440,10 @@ def _build_deterministic_eval_cases() -> List[Dict[str, Any]]:
         ("EV-13", "Plan Versioning", "Account Lead & PR-05 enforcement + no double charge", "deterministic", c13),
         ("EV-14", "Security", "Prompt injection scanner & PDF magic-byte check", "deterministic", c14),
         ("EV-15", "Document OCR", "Synthetic native PDF page extraction", "deterministic", c15),
+        ("EV-17", "Evidence Integrity", "Multi-source clarification merge without synthetic quotes", "deterministic_fallback", c17),
+        ("EV-18", "Vendor Optimizer", "Generic provisional ranking on unseen city & tentative dates", "deterministic", c18),
+        ("EV-19", "Performance", "SQLite 006 index query plans & indexed N=500 identity resolution", "deterministic", c19),
+        ("EV-20", "Inference Budget", "Coordinated per-job LLM call & repair budget enforcement", "deterministic", c20),
     ]
     for cid, cat, title, mode, fn in specs:
         cases.append(_run_case(cid, cat, title, mode, fn))

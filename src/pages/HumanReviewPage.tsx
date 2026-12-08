@@ -37,6 +37,7 @@ export function HumanReviewPage({ projectId, reviewer, onRefreshGlobal, onNotify
   const [items, setItems] = useState<ReviewItem[]>([]);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [notesById, setNotesById] = useState<Record<number, string>>({});
+  const [manualVerifyById, setManualVerifyById] = useState<Record<number, boolean>>({});
   const [errorById, setErrorById] = useState<Record<number, string>>({});
 
   const load = useCallback(async () => {
@@ -82,6 +83,30 @@ export function HumanReviewPage({ projectId, reviewer, onRefreshGlobal, onNotify
   const categories = Array.from(new Set(items.map((i) => i.category))).sort();
   const filtered = categoryFilter === 'ALL' ? items : items.filter((i) => i.category === categoryFilter);
 
+  const buildDropoutPayload = (item: ReviewItem, base: Record<string, unknown> = {}): Record<string, unknown> => {
+    const note = (notesById[item.id] || '').trim();
+    const manualChecked = Boolean(manualVerifyById[item.id]);
+    return {
+      ...base,
+      reason: note || item.title,
+      ...(manualChecked
+        ? { manual_verification: true, manual_verification_note: note }
+        : {}),
+    };
+  };
+
+  const needsOfflineManualVerify = (item: ReviewItem): boolean => {
+    if (item.category !== 'DROPOUT_CONFIRMATION') return false;
+    const hay = `${item.title || ''} ${item.description || ''}`.toLowerCase();
+    return (
+      hay.includes('pending_semantic_validation') ||
+      hay.includes('semantic validation is pending') ||
+      hay.includes('semantic validation pending') ||
+      hay.includes('ollama was offline') ||
+      hay.includes('manual verification')
+    );
+  };
+
   const renderActions = (item: ReviewItem) => {
     const busy = busyId === item.id;
     const p = item.payload || {};
@@ -97,12 +122,13 @@ export function HumanReviewPage({ projectId, reviewer, onRefreshGlobal, onNotify
               disabled={busy}
               title={opt.description || undefined}
               onClick={() =>
-                void resolve(item, opt.action, {
-                  ...(opt.payload || {}),
-                  ...(opt.action === 'CONFIRM_DROPOUT'
-                    ? { reason: notesById[item.id] || item.title }
-                    : {}),
-                })
+                void resolve(
+                  item,
+                  opt.action,
+                  opt.action === 'CONFIRM_DROPOUT'
+                    ? buildDropoutPayload(item, opt.payload || {})
+                    : { ...(opt.payload || {}) },
+                )
               }
               className={actionButtonClass(opt.action)}
             >
@@ -119,7 +145,7 @@ export function HumanReviewPage({ projectId, reviewer, onRefreshGlobal, onNotify
           <button
             type="button"
             disabled={busy}
-            onClick={() => void resolve(item, 'CONFIRM_DROPOUT', { reason: notesById[item.id] || item.title })}
+            onClick={() => void resolve(item, 'CONFIRM_DROPOUT', buildDropoutPayload(item))}
             className={actionButtonClass('CONFIRM_DROPOUT')}
           >
             Confirm Dropout (No Refund)
@@ -415,15 +441,35 @@ export function HumanReviewPage({ projectId, reviewer, onRefreshGlobal, onNotify
               )}
 
               {item.status === 'OPEN' ? (
-                <div className="pt-1 flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={notesById[item.id] || ''}
-                    onChange={(e) => setNotesById((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                    placeholder={`Reviewer rationale (${reviewer.name})...`}
-                    className="relay-input flex-1 min-w-[210px] h-8 text-[12px]"
-                  />
-                  {renderActions(item)}
+                <div className="pt-1 space-y-2">
+                  {needsOfflineManualVerify(item) && (
+                    <label className="flex items-center gap-2 text-[12px] text-[#303030] bg-[#FFFBEB] border border-[#FDE68A] rounded px-3 py-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(manualVerifyById[item.id])}
+                        onChange={(e) =>
+                          setManualVerifyById((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                        }
+                      />
+                      <span>
+                        <strong>Offline manual verification completed</strong> (required with &ge;10-character verification note below if Ollama was offline)
+                      </span>
+                    </label>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={notesById[item.id] || ''}
+                      onChange={(e) => setNotesById((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                      placeholder={
+                        manualVerifyById[item.id]
+                          ? `Documented manual verification note (min 10 chars, ${reviewer.name})...`
+                          : `Reviewer rationale (${reviewer.name})...`
+                      }
+                      className="relay-input flex-1 min-w-[210px] h-8 text-[12px]"
+                    />
+                    {renderActions(item)}
+                  </div>
                 </div>
               ) : (
                 <div className="text-[12px] text-[#666666] font-mono">

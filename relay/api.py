@@ -12,11 +12,13 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
+import inspect
 import json
 import os
 import re
 import sqlite3
 import sys
+import time
 import traceback
 import urllib.parse
 import uuid
@@ -27,6 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from relay.agents.planner import humanize_clarification_question
 from relay.approvals import list_approvals
 from relay.config import (
+    MODEL_SLOT_KEYS,
     PARAMETER_METADATA,
     RESOURCE_PRESETS,
     ROOT_DIR,
@@ -55,12 +58,14 @@ from relay.services.communication_service import (
     list_drafts,
     update_draft_content,
 )
+from relay.services.model_manager import JobInferenceBudget
 from relay.services.review_service import list_review_items, resolve_review_item
 from relay.services.risk_service import list_alerts
 from relay.tracing import list_traces
 from relay.ingestion.classifier import validate_upload_bytes
 from relay.ingestion.ocr import enrich_pdf_pages_with_selective_ocr, ocr_single_image
 from relay.ingestion.pdf_parser import extract_pdf_pages
+from relay.tools.vendor_optimizer import evaluate_single_batch_eligibility
 from relay.versioning import (
     approve_and_activate_plan_version,
     compare_plan_versions,
@@ -79,7 +84,7 @@ ALLOWED_LOOPBACK_ORIGINS = {
 }
 
 
-def is_allowed_mutation_origin(origin: str, host_header: str = "") -> bool:
+def is_allowed_mutation_origin(origin: str, host_header: str = "", forwarded_host: str = "") -> bool:
     """Allow requests without Origin (same-origin server/curl) or matching loopback/same-host Origin."""
     if not origin:
         return True
@@ -92,8 +97,13 @@ def is_allowed_mutation_origin(origin: str, host_header: str = "") -> bool:
         ohost = (parsed.hostname or "").lower()
         if ohost in {"127.0.0.1", "localhost", "::1"}:
             return True
-        if host_header and parsed.netloc.lower() == host_header.strip().lower():
+        origin_netloc = parsed.netloc.lower()
+        if host_header and origin_netloc == host_header.strip().lower():
             return True
+        if forwarded_host:
+            first_fwd = forwarded_host.split(",")[0].strip().lower()
+            if first_fwd and origin_netloc == first_fwd:
+                return True
     except Exception:
         return False
     return False
@@ -223,7 +233,13 @@ class RelayRouter:
     def _serialize_job(self, row: Any) -> Dict[str, Any]:
         d = dict(row)
         raw_res = d.pop("result_json", None)
-        d["result"] = json.loads(raw_res) if raw_res else None
+        parsed = json.loads(raw_res) if raw_res else None
+        if isinstance(parsed, dict) and "_progress" in parsed:
+            d["progress"] = parsed.get("_progress")
+            d["result"] = None if set(parsed.keys()) == {"_progress"} else {k: v for k, v in parsed.items() if k != "_progress"}
+        else:
+            d["progress"] = None
+            d["result"] = parsed
         return d
 
     def _submit_async_job(
@@ -234,7 +250,7 @@ class RelayRouter:
         step_label: str,
         idempotency_key: str,
         payload_hash: str,
-        work_fn: Callable[[], Dict[str, Any]],
+        work_fn: Callable[..., Dict[str, Any]],
     ) -> Tuple[int, Dict[str, Any]]:
         clean_key = idempotency_key.strip()[:120] if idempotency_key else ""
         if clean_key and not re.match(r"^[A-Za-z0-9._:/-]{1,120}$", clean_key):
@@ -361,17 +377,79 @@ class RelayRouter:
 
             created_row = conn.execute("SELECT * FROM processing_jobs WHERE id = ?", (job_id,)).fetchone()
 
+        job_cfg_snapshot = self.config.snapshot()
+        budget_max_calls = 20 if job_type in {"DAILY_RUN", "SAMPLE_DAY_RUN", "EVALUATION_RUN"} else 12
+        job_budget = JobInferenceBudget(max_calls=budget_max_calls, max_repairs=4, max_chunk_depth=2, max_duration_sec=300.0)
+
         def _run() -> None:
+            t_job0 = time.monotonic()
+            completed_stages: List[str] = []
+            progress_state: Dict[str, Any] = {
+                "stage": "starting",
+                "detail": f"Starting {step_label}",
+                "pct": 10,
+                "completed_stages": [],
+                "elapsed_ms": 0,
+                "model_id": job_cfg_snapshot.text_model,
+                "budget": job_budget.snapshot(),
+            }
+            last_key: Tuple[str, int, str] = ("", -1, "")
+
+            def _progress_cb(stage: str, pct: int, detail: str) -> None:
+                nonlocal last_key
+                pct_c = max(8, min(99, int(pct)))
+                detail_s = str(detail or stage)[:200]
+                if (stage, pct_c, detail_s) == last_key:
+                    return
+                last_key = (stage, pct_c, detail_s)
+                prev_stage = progress_state.get("stage")
+                if prev_stage and prev_stage != stage and prev_stage not in completed_stages:
+                    completed_stages.append(str(prev_stage))
+                progress_state.update({
+                    "stage": stage,
+                    "detail": detail_s,
+                    "pct": pct_c,
+                    "completed_stages": list(completed_stages),
+                    "elapsed_ms": int((time.monotonic() - t_job0) * 1000),
+                    "model_id": (self.mm.in_flight_status or {}).get("model") or job_cfg_snapshot.text_model,
+                    "budget": job_budget.snapshot(),
+                })
+                try:
+                    with self.db.write() as conn:
+                        conn.execute(
+                            "UPDATE processing_jobs SET status = 'IN_PROGRESS', progress_pct = ?, current_step = ?, result_json = ?, updated_at = ? WHERE id = ?",
+                            (pct_c, detail_s, json.dumps({"_progress": progress_state}, default=str), utc_now_iso(), job_id),
+                        )
+                except Exception:
+                    pass
+
             try:
-                with self.db.write() as conn:
-                    conn.execute(
-                        "UPDATE processing_jobs SET status = 'IN_PROGRESS', progress_pct = 25, current_step = ?, updated_at = ? WHERE id = ?",
-                        (f"Running {step_label}", utc_now_iso(), job_id),
-                    )
-                res = work_fn()
+                _progress_cb("starting", 10, f"Starting {step_label}")
+                with self.mm.use_job_config_snapshot(job_cfg_snapshot, job_id=job_id, budget=job_budget):
+                    try:
+                        n_params = len(inspect.signature(work_fn).parameters)
+                    except (TypeError, ValueError):
+                        n_params = 0
+                    res = work_fn(_progress_cb) if n_params >= 1 else work_fn()
                 ok_res = res.get("ok", True) if isinstance(res, dict) else True
                 final_status = "COMPLETED" if ok_res else "FAILED_PERMANENT"
                 err_msg = None if ok_res else str(res.get("error") or res.get("message") or "Job returned ok=false")
+                final_stage = "completed" if ok_res else "failed"
+                if progress_state.get("stage") and progress_state["stage"] not in completed_stages:
+                    completed_stages.append(str(progress_state["stage"]))
+                progress_state.update({
+                    "stage": final_stage,
+                    "detail": "Completed" if ok_res else (err_msg or "Failed")[:200],
+                    "pct": 100,
+                    "completed_stages": list(completed_stages),
+                    "elapsed_ms": int((time.monotonic() - t_job0) * 1000),
+                    "model_id": (res.get("model_id") if isinstance(res, dict) else None) or job_cfg_snapshot.text_model,
+                    "cache_hit": bool(res.get("cache_hit")) if isinstance(res, dict) else False,
+                    "inference_mode": res.get("inference_mode") if isinstance(res, dict) else None,
+                    "budget": job_budget.snapshot(),
+                })
+                stored_payload = dict(res) if isinstance(res, dict) else {"value": res}
+                stored_payload["_progress"] = progress_state
                 with self.db.write() as conn:
                     conn.execute(
                         """
@@ -383,22 +461,35 @@ class RelayRouter:
                         (
                             final_status,
                             "Completed" if ok_res else "Failed",
-                            json.dumps(res, ensure_ascii=False, default=str),
+                            json.dumps(stored_payload, ensure_ascii=False, default=str),
                             err_msg,
                             utc_now_iso(),
                             job_id,
                         ),
                     )
             except Exception as exc:
+                progress_state.update({
+                    "stage": "error",
+                    "detail": str(exc)[:200],
+                    "pct": 100,
+                    "elapsed_ms": int((time.monotonic() - t_job0) * 1000),
+                    "budget": job_budget.snapshot(),
+                })
                 with self.db.write() as conn:
                     conn.execute(
                         """
                         UPDATE processing_jobs
                         SET status = 'FAILED_RETRYABLE', progress_pct = 100, current_step = 'Error',
-                            error_category = ?, error_message = ?, updated_at = ?
+                            result_json = ?, error_category = ?, error_message = ?, updated_at = ?
                         WHERE id = ?
                         """,
-                        (type(exc).__name__, str(exc)[:500], utc_now_iso(), job_id),
+                        (
+                            json.dumps({"_progress": progress_state}, default=str),
+                            type(exc).__name__,
+                            str(exc)[:500],
+                            utc_now_iso(),
+                            job_id,
+                        ),
                     )
 
         self._executor.submit(_run)
@@ -436,9 +527,19 @@ class RelayRouter:
                     "text_model": self.config.text_model,
                     "fallback_model": self.config.fallback_model,
                     "ocr_model": self.config.ocr_model,
+                    "planner_model": self.config.planner_model,
+                    "extractor_model": self.config.extractor_model,
+                    "drafter_model": self.config.drafter_model,
                     "text_model_ready": health["text_model_ready"],
                     "fallback_model_ready": health.get("fallback_model_ready", False),
                     "ocr_model_ready": health["ocr_model_ready"],
+                    "planner_model_ready": health.get("planner_model_ready", False),
+                    "extractor_model_ready": health.get("extractor_model_ready", False),
+                    "drafter_model_ready": health.get("drafter_model_ready", False),
+                    "model_verification_status": health.get("model_verification_status"),
+                    "applied_models": health.get("applied_models") or self.config.applied_models_dict(),
+                    "unverified_preferences": health.get("unverified_preferences") or dict(self.config.unverified_model_preferences or {}),
+                    "model_validation_errors": health.get("model_validation_errors", []),
                     "think_mode": self.config.think_mode,
                     "cloud_enabled": self.config.cloud_enabled,
                     "auto_send_enabled": self.config.auto_send_enabled,
@@ -519,6 +620,8 @@ class RelayRouter:
                 if task_type not in {"text", "ocr"}:
                     return 400, {"ok": False, "error": "Field 'task_type' must be 'text' or 'ocr'."}, "application/json"
                 res = self.mm.test_model_inference(model_name, task_type=task_type)
+                if res.get("status") == "ACTIVE_JOB_IN_PROGRESS":
+                    return 409, {"ok": False, "error": res.get("error"), "data": res}, "application/json"
                 return 200, {"ok": bool(res.get("ok")), "data": res}, "application/json"
 
             if method == "GET" and path == "/api/hardware":
@@ -546,6 +649,26 @@ class RelayRouter:
                 }, "application/json"
 
             if method == "POST" and path == "/api/models/unload":
+                active_jobs = self.mm.active_job_configurations
+                in_flight = (
+                    self.mm.in_flight_status
+                    or (
+                        {"model": getattr(self.mm, "_loaded_model", None) or "active job", "active_inferences": getattr(self.mm, "_active_inferences", 0)}
+                        if getattr(self.mm, "_active_inferences", 0) > 0
+                        else None
+                    )
+                    or ({"model": "active job", "active_jobs": list(active_jobs.keys())} if active_jobs else None)
+                )
+                if in_flight:
+                    return 409, {
+                        "ok": False,
+                        "unloaded": False,
+                        "error": (
+                            "Cannot unload local model while inference is actively running "
+                            f"({in_flight.get('model') or 'active job'}). Wait for completion first."
+                        ),
+                        "in_flight": in_flight,
+                    }, "application/json"
                 model_name = _parse_optional_str(body, "model", "", max_len=160) or None
                 unloaded = self.mm.unload_model(model_name)
                 return 200, {"ok": True, "unloaded": unloaded}, "application/json"
@@ -568,6 +691,7 @@ class RelayRouter:
                         "resource_presets": RESOURCE_PRESETS,
                         "env_overridden_keys": self.config.env_overridden_keys(),
                         "in_flight": self.mm.in_flight_status,
+                        "active_job_configuration": self.mm.active_job_configurations,
                         "active_jobs": active_jobs,
                         "sample_days": [
                             {"day": d["day"], "date": d["date"], "label": d["label"], "file_count": len(d["files"])}
@@ -582,19 +706,45 @@ class RelayRouter:
                 updated_by = _parse_optional_str(body, "updated_by", "coordinator", max_len=80) or "coordinator"
                 changed_keys: List[str] = []
                 warnings: List[str] = []
-                if preset_name:
-                    applied = self.config.apply_preset(preset_name)
-                    changed_keys.extend(list(applied.keys()))
-                    if "resource_preset" not in changed_keys:
-                        changed_keys.append("resource_preset")
+
                 raw_patch = {
                     k: v
                     for k, v in body.items()
                     if k not in {"preset", "apply_only", "updated_by", "async", "idempotency_key"}
                 }
+                cleaned: Dict[str, Any] = {}
                 if raw_patch:
                     cleaned, patch_warnings = validate_setting_patch(raw_patch)
                     warnings.extend(patch_warnings)
+
+                submitted_models: Dict[str, str] = {
+                    k: str(cleaned[k]) for k in MODEL_SLOT_KEYS if k in cleaned
+                }
+                model_val_res: Optional[Dict[str, Any]] = None
+                if submitted_models:
+                    model_val_res = self.mm.validate_model_selection(submitted_models)
+                    if not model_val_res["ok"]:
+                        disc_models = ((model_val_res.get("discovery") or {}).get("models") or [])
+                        return 400, {
+                            "ok": False,
+                            "error": "; ".join(model_val_res["errors"]),
+                            "errors": model_val_res["errors"],
+                            "rejected_models": submitted_models,
+                            "installed_models": [m.get("name") for m in disc_models if isinstance(m, dict) and m.get("name")],
+                            "data": self.config.to_safe_dict(),
+                        }, "application/json"
+                    warnings.extend(model_val_res.get("warnings") or [])
+                    for slot, canonical in (model_val_res.get("resolved") or {}).items():
+                        cleaned[slot] = canonical
+
+                pre_applied = self.config.applied_models_dict()
+                if preset_name:
+                    applied = self.config.apply_preset(preset_name)
+                    changed_keys.extend(list(applied.keys()))
+                    if "resource_preset" not in changed_keys:
+                        changed_keys.append("resource_preset")
+
+                if cleaned:
                     for k, v in cleaned.items():
                         setattr(self.config, k, v)
                         if k not in changed_keys:
@@ -616,8 +766,31 @@ class RelayRouter:
                         self.config.resource_preset = "custom"
                         if "resource_preset" not in changed_keys:
                             changed_keys.append("resource_preset")
+
+                if submitted_models and model_val_res is not None:
+                    unverified = dict(getattr(self.config, "unverified_model_preferences", {}) or {})
+                    if model_val_res.get("online"):
+                        verified_map = dict(pre_applied)
+                        for slot, val in submitted_models.items():
+                            verified_map[slot] = str(cleaned.get(slot, val) or "")
+                            unverified.pop(slot, None)
+                        self.config.applied_verified_models = verified_map
+                    else:
+                        # Preserve the pre-existing verified/applied configuration when Ollama is offline
+                        self.config.applied_verified_models = pre_applied
+                        for slot, val in submitted_models.items():
+                            clean_val = str(cleaned.get(slot, val) or "")
+                            if not clean_val or clean_val == pre_applied.get(slot, ""):
+                                unverified.pop(slot, None)
+                            else:
+                                unverified[slot] = clean_val
+                    self.config.unverified_model_preferences = unverified
+                    self.mm._last_health = None
+
                 if not apply_only and changed_keys:
                     self.config.save_persisted_settings(self.db, keys=changed_keys, updated_by=updated_by)
+                    if submitted_models:
+                        self.config.save_model_verification_state(self.db, updated_by=updated_by)
                 restart_required_keys = [
                     k
                     for k in changed_keys
@@ -642,12 +815,23 @@ class RelayRouter:
                     if active_jobs > 0
                     else None
                 )
+                safe_cfg = self.config.to_safe_dict()
+                if model_val_res is not None and model_val_res.get("online") and not self.config.unverified_model_preferences:
+                    safe_cfg["model_verification_status"] = "VERIFIED_ONLINE"
+                elif self.config.unverified_model_preferences:
+                    safe_cfg["model_verification_status"] = "UNVERIFIED_OLLAMA_OFFLINE"
                 return 200, {
                     "ok": True,
-                    "data": self.config.to_safe_dict(),
+                    "data": safe_cfg,
                     "persisted": not apply_only,
                     "changed_keys": changed_keys,
                     "warnings": warnings,
+                    "model_verification_status": safe_cfg.get("model_verification_status"),
+                    "applied_models": safe_cfg.get("applied_models"),
+                    "effective_configuration": safe_cfg.get("effective_configuration"),
+                    "pending_configuration": safe_cfg.get("pending_configuration"),
+                    "active_job_configuration": self.mm.active_job_configurations,
+                    "unverified_preferences": safe_cfg.get("unverified_preferences"),
                     "restart_required_keys": restart_required_keys,
                     "active_jobs_warning": active_warn,
                     "env_overridden_keys": env_over,
@@ -656,6 +840,10 @@ class RelayRouter:
             if method == "POST" and path == "/api/settings/reset":
                 preserve_models = _parse_strict_bool(body, "preserve_models", True)
                 applied = self.config.reset_to_recommended(preserve_models=preserve_models)
+                if not preserve_models:
+                    self.config.applied_verified_models = self.config.model_slots_dict()
+                    self.config.unverified_model_preferences = {}
+                    self.config.save_model_verification_state(self.db, updated_by="reset")
                 self.config.save_persisted_settings(self.db, keys=list(applied.keys()), updated_by="reset")
                 return 200, {
                     "ok": True,
@@ -798,13 +986,14 @@ class RelayRouter:
                             step_label=f"brief planning ({fname})",
                             idempotency_key=idem_key,
                             payload_hash=p_hash,
-                            work_fn=lambda: self.orch.ingest_brief_and_plan(
+                            work_fn=lambda cb: self.orch.ingest_brief_and_plan(
                                 project_id=pid,
                                 filename=fname,
                                 raw_bytes=raw_b,
                                 is_clarification_reply=is_clar,
                                 use_cache=use_cache,
                                 model_override=model_ov,
+                                progress_callback=cb,
                             ),
                         )
                         return code, payload, "application/json"
@@ -853,24 +1042,67 @@ class RelayRouter:
                         for pg in pages:
                             pg["quality_indicators"] = json.loads(pg.pop("quality_indicators_json") or "{}")
                             pg["warnings"] = json.loads(pg.pop("warnings_json") or "[]")
+                        proj_meta = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+                        proj_dict = dict(proj_meta) if proj_meta else {}
                         cat_rows = rows_to_dicts(conn.execute(
                             """
                             SELECT vb.id AS vendor_batch_id, vb.batch_code, vb.skill, vb.start_date, vb.end_date,
-                                   vb.sessions_schedule, vb.test_day, vb.seats_total, vb.seats_left, vb.notes,
+                                   vb.sessions_schedule, vb.test_day, vb.cert_exam_date, vb.seats_total, vb.seats_left, vb.notes,
                                    v.id AS vendor_id, v.vendor_code, v.vendor_name, v.city, v.mode,
                                    vs.fee_per_trainee_paise, vs.certification_offered, vs.certification_fee_paise,
                                    COALESCE((SELECT SUM(cr.seats_reserved) FROM capacity_reservations cr WHERE cr.vendor_batch_id = vb.id AND cr.status = 'CONFIRMED'), 0) AS seats_reserved
                             FROM vendor_batches vb
                             JOIN vendors v ON v.id = vb.vendor_id
                             LEFT JOIN vendor_skills vs ON vs.vendor_id = v.id AND LOWER(vs.skill) = LOWER(vb.skill)
+                            WHERE v.project_scope IN ('GLOBAL', ?)
                             ORDER BY vb.skill, vs.fee_per_trainee_paise ASC, vb.start_date ASC
-                            """
+                            """,
+                            (str(proj_dict.get("project_code") or "GLOBAL"),),
                         ).fetchall())
+                        latest_pv = (cmp_data.get("versions") or [None])[-1]
+                        pv_tracks_map = {
+                            str(t.get("skill") or "").casefold(): t
+                            for t in ((latest_pv or {}).get("tracks") or [])
+                        }
+                        pv_allocs = [
+                            a for a in ((latest_pv or {}).get("allocations") or [])
+                            if a.get("allocation_status") in {"ACTIVE", "PROPOSED", "RESERVED"}
+                        ]
+                        policy_now = self.db.get_active_policy()
+                        elig_rank = {"ELIGIBLE": 0, "CONDITIONAL": 1, "REQUIRES_CLARIFICATION": 2, "ELIGIBLE_WITH_SPLIT": 3, "INELIGIBLE": 4}
                         avail_by_skill: Dict[str, List[Dict[str, Any]]] = {}
                         for cb in cat_rows:
                             sk_k = str(cb.get("skill") or "Unknown")
                             cb["seats_remaining"] = max(0, int(cb.get("seats_left") or 0) - int(cb.get("seats_reserved") or 0))
+                            tr_info = pv_tracks_map.get(sk_k.casefold()) or {}
+                            other_al = [a for a in pv_allocs if str(a.get("skill") or "").casefold() != sk_k.casefold()]
+                            elig = evaluate_single_batch_eligibility(
+                                batch=cb,
+                                skill=sk_k,
+                                payer=str(tr_info.get("payer") or "UNKNOWN"),
+                                certification_required=tr_info.get("certification_required"),
+                                headcount=(int(latest_pv["headcount"]) if (latest_pv and latest_pv.get("headcount")) else None),
+                                project_location=proj_dict.get("location"),
+                                required_start=(latest_pv.get("start_date") if latest_pv else None),
+                                interview_date=(latest_pv.get("interview_date") if latest_pv else None),
+                                reserved_seats=int(cb.get("seats_reserved") or 0),
+                                other_allocations=other_al,
+                                training_mode_preference=proj_dict.get("training_mode_preference"),
+                                trainee_fee_cap_paise=int(policy_now.get("trainee_fee_cap_paise", 300000)),
+                            )
+                            cb["eligibility_status"] = elig["eligibility_status"]
+                            cb["eligible_for_single_switch"] = elig["eligible_for_single_switch"]
+                            cb["eligibility_reasons"] = elig["reasons"]
+                            cb["soft_warnings"] = elig["soft_warnings"]
                             avail_by_skill.setdefault(sk_k, []).append(cb)
+                        for sk_k in avail_by_skill:
+                            avail_by_skill[sk_k].sort(
+                                key=lambda x: (
+                                    elig_rank.get(str(x.get("eligibility_status") or "INELIGIBLE"), 5),
+                                    int(x.get("fee_per_trainee_paise") or 0),
+                                    str(x.get("start_date") or ""),
+                                )
+                            )
                     return 200, {
                         "ok": True,
                         "data": {
@@ -958,7 +1190,9 @@ class RelayRouter:
                                 step_label=f"re-extract brief (plan #{pvid})",
                                 idempotency_key=idem_key,
                                 payload_hash=p_hash,
-                                work_fn=lambda: self.orch.reextract_brief_plan(pid, pvid, model_override=model_ov),
+                                work_fn=lambda cb: self.orch.reextract_brief_plan(
+                                    pid, pvid, model_override=model_ov, progress_callback=cb
+                                ),
                             )
                             return code, payload, "application/json"
                         res = self.orch.reextract_brief_plan(pid, pvid, model_override=model_ov)
@@ -1100,10 +1334,10 @@ class RelayRouter:
                             step_label=f"daily batch {p_date} ({len(parsed_files)} files)",
                             idempotency_key=idem_key,
                             payload_hash=p_hash,
-                            work_fn=lambda: run_daily_batch(
+                            work_fn=lambda cb: run_daily_batch(
                                 db=self.db, config=self.config, model_manager=self.mm,
                                 project_id=pid, project_date=p_date, files=parsed_files,
-                                day_label=day_lbl,
+                                day_label=day_lbl, progress_callback=cb,
                             ),
                         )
                         return code, payload, "application/json"
@@ -1127,7 +1361,7 @@ class RelayRouter:
                             step_label=f"sample day {day_no}",
                             idempotency_key=idem_key,
                             payload_hash=p_hash,
-                            work_fn=lambda: self.orch.run_sample_day(pid, day_no),
+                            work_fn=lambda cb: self.orch.run_sample_day(pid, day_no, progress_callback=cb),
                         )
                         return code, payload, "application/json"
                     res = self.orch.run_sample_day(pid, day_no)
@@ -1440,7 +1674,8 @@ try:
         if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
             origin = request.headers.get("origin", "")
             host_hdr = request.headers.get("host", "")
-            if not is_allowed_mutation_origin(origin, host_hdr):
+            fwd_hdr = request.headers.get("x-forwarded-host", "")
+            if not is_allowed_mutation_origin(origin, host_hdr, fwd_hdr):
                 return Response(
                     content=json.dumps({"ok": False, "error": "Blocked cross-origin state-changing request."}),
                     status_code=403,
@@ -1509,7 +1744,8 @@ def serve_stdlib(host: str = "127.0.0.1", port: int = 8000, router: Optional[Rel
             if method in {"POST", "PATCH", "PUT", "DELETE"}:
                 origin = self.headers.get("Origin", "")
                 host_hdr = self.headers.get("Host", "")
-                if not is_allowed_mutation_origin(origin, host_hdr):
+                fwd_hdr = self.headers.get("X-Forwarded-Host", "")
+                if not is_allowed_mutation_origin(origin, host_hdr, fwd_hdr):
                     self._send(403, {"ok": False, "error": "Blocked cross-origin state-changing request."}, "application/json")
                     return
                 try:

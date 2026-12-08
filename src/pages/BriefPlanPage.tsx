@@ -636,9 +636,24 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
                 {formatStageLabel(selectedPlan.status)}
               </span>
               <span className="text-[#DDDDDD]">|</span>
-              <span className={`text-[12px] font-mono font-semibold ${stageToneClass(selectedPlan.feasibility_status)}`}>
-                {selectedPlan.feasibility_status}
-              </span>
+              {(() => {
+                const provFeas = selectedPlan.readiness?.provisional_feasibility;
+                const displayFeas =
+                  selectedPlan.status === 'NEEDS_CLARIFICATION' && provFeas === 'PROVISIONALLY_FEASIBLE'
+                    ? 'PROVISIONALLY FEASIBLE (PENDING CLARIFICATION)'
+                    : selectedPlan.status === 'NEEDS_CLARIFICATION' && selectedPlan.feasibility_status === 'FEASIBLE'
+                      ? 'INSUFFICIENT INFORMATION'
+                      : selectedPlan.feasibility_status;
+                const feasTone =
+                  displayFeas.includes('PROVISIONALLY') || displayFeas.includes('INSUFFICIENT')
+                    ? 'text-[#B45309]'
+                    : stageToneClass(selectedPlan.feasibility_status);
+                return (
+                  <span className={`text-[12px] font-mono font-semibold ${feasTone}`}>
+                    {displayFeas}
+                  </span>
+                );
+              })()}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -666,11 +681,31 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
             </div>
           </div>
 
+          {selectedPlan.readiness && selectedPlan.readiness.overall_readiness && selectedPlan.readiness.overall_readiness !== 'READY_FOR_APPROVAL' && (
+            <div className="bg-[#FFF8EB] border border-[#F59E0B] rounded px-3 py-2 text-[12px] text-[#92400E] space-y-1">
+              <div className="font-semibold">
+                Readiness: {formatStageLabel(selectedPlan.readiness.overall_readiness)}
+                {selectedPlan.readiness.provisional_feasibility ? ` · Vendor check: ${formatStageLabel(selectedPlan.readiness.provisional_feasibility)}` : ''}
+              </div>
+              {selectedPlan.readiness.blocking_reasons && selectedPlan.readiness.blocking_reasons.length > 0 && (
+                <div className="text-[11px] text-[#78350F]">
+                  Blockers: {selectedPlan.readiness.blocking_reasons.join(' · ')}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 text-[13px]">
             <div>
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#666666]">Headcount</div>
               <div className="font-mono font-semibold tabular-nums text-[#303030] mt-0.5">
-                {selectedPlan.headcount ?? 'Missing'}
+                {selectedPlan.headcount !== null && selectedPlan.headcount !== undefined
+                  ? (selectedPlan.headcount_qualification === 'APPROXIMATE' || selectedPlan.headcount_status === 'UNCONFIRMED')
+                    ? `Approximately ${selectedPlan.headcount} — confirmation required`
+                    : selectedPlan.headcount_qualification === 'RANGE'
+                      ? `Range (~${selectedPlan.headcount}) — confirmation required`
+                      : selectedPlan.headcount
+                  : 'Missing'}
               </div>
             </div>
             <div>
@@ -730,9 +765,20 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
                       const schedStart = tr.start_date || firstAlloc?.start_date;
                       const schedEnd = tr.end_date || firstAlloc?.end_date;
                       const schedText = tr.sessions_schedule || firstAlloc?.sessions_schedule;
+                      const certUncertain =
+                        tr.certification_required === null ||
+                        tr.certification_status === 'UNCONFIRMED' ||
+                        tr.certification_status === 'UNKNOWN';
                       return (
                         <tr key={`${tr.skill}-${i}`}>
-                          <td className="px-3 py-2.5 font-semibold text-[#303030]">{tr.skill}</td>
+                          <td className="px-3 py-2.5 font-semibold text-[#303030]">
+                            <div>{tr.skill}</div>
+                            {tr.requirement_scope === 'PROPOSED' && (
+                              <div className="text-[10px] font-normal text-[#B45309]">
+                                Proposed — confirm mandatory
+                              </div>
+                            )}
+                          </td>
                           <td className={`px-3 py-2.5 font-mono font-semibold ${stageToneClass(tr.payer)}`}>
                             {tr.payer}
                           </td>
@@ -750,7 +796,16 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
                             )}
                           </td>
                           <td className="px-3 py-2.5 text-right font-mono tabular-nums text-[#666666]">
-                            {tr.certification_required ? formatInrPaise(certPaise) : 'Not req.'}
+                            {certUncertain ? (
+                              <span className="text-[#B45309] font-sans text-[11px] font-medium">
+                                Certification pending clarification
+                                {tr.certification_scope === 'UNCONFIRMED_SUBSET' ? ' (subset)' : ''}
+                              </span>
+                            ) : tr.certification_required ? (
+                              formatInrPaise(certPaise)
+                            ) : (
+                              'Not req.'
+                            )}
                           </td>
                           {selectedPlan.status !== 'ACTIVE' && (
                             <td className="px-3 py-2.5">
@@ -763,14 +818,24 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
                                     const id = Number(e.target.value);
                                     if (id) void handleSelectAltBatch(selectedPlan.id, tr.skill, id);
                                   }}
-                                  className="relay-input h-7 text-[11px] py-0 max-w-[200px] cursor-pointer"
+                                  className="relay-input h-7 text-[11px] py-0 max-w-[260px] cursor-pointer"
                                 >
                                   <option value="">Switch batch…</option>
-                                  {altBatches.map((ab) => (
-                                    <option key={ab.vendor_batch_id} value={ab.vendor_batch_id}>
-                                      {ab.vendor_name} · {ab.batch_code} ({formatInrPaise(ab.fee_per_trainee_paise)}, {ab.seats_left} left)
-                                    </option>
-                                  ))}
+                                  {altBatches.map((ab) => {
+                                    const st = ab.eligibility_status || 'ELIGIBLE';
+                                    const isBlocked = ab.eligible_for_single_switch === false || st === 'INELIGIBLE';
+                                    const firstReason = ab.eligibility_reasons?.[0];
+                                    return (
+                                      <option
+                                        key={ab.vendor_batch_id}
+                                        value={ab.vendor_batch_id}
+                                        disabled={isBlocked}
+                                      >
+                                        [{st}] {ab.vendor_name} · {ab.batch_code} ({ab.mode}/{ab.city}, {ab.start_date}→{ab.end_date}, {formatInrPaise(ab.fee_per_trainee_paise)}, {ab.seats_remaining ?? ab.seats_left} seats)
+                                        {firstReason ? ` — ${firstReason}` : ''}
+                                      </option>
+                                    );
+                                  })}
                                 </select>
                               ) : (
                                 <span className="text-[11px] text-[#666666]">No alternatives</span>

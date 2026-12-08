@@ -167,27 +167,21 @@ def _token_pair_score(qt: str, ct: str) -> float:
     return min(0.96, base)
 
 
-def score_name_similarity(query: str, candidate: str) -> Tuple[float, str]:
-    """Compute generic similarity score between normalized query and candidate names."""
-    nq = normalize_name(query)
-    nc = normalize_name(candidate)
+def _score_name_similarity_precomputed(
+    nq: str,
+    q_toks: List[str],
+    nc: str,
+    c_toks: List[str],
+) -> Tuple[float, str]:
+    """Fast similarity scoring using already-normalized & expanded token lists."""
     if not nq or not nc:
         return 0.0, "empty"
     if nq == nc:
         return 1.0, "exact_normalized"
-
-    q_toks = expand_tokens(nq)
-    c_toks = expand_tokens(nc)
-
-    # Exact match after generic token expansion (e.g., abbreviated given name prefix of full multi-token name)
     if q_toks == c_toks:
         return 0.98, "expanded_exact"
-
-    # Exact swapped name order ("Roy Aditya" vs "Aditya Roy")
     if len(q_toks) >= 2 and sorted(q_toks) == sorted(c_toks):
         return 0.96, "reordered_exact"
-
-    # Single-token query (e.g., bare first name "Riya") -> cap score lower and let collision check decide!
     if len(q_toks) == 1:
         qt = q_toks[0]
         if qt == c_toks[0]:
@@ -197,7 +191,6 @@ def score_name_similarity(query: str, candidate: str) -> Tuple[float, str]:
         best_tok = max(_token_pair_score(qt, ct) for ct in c_toks)
         return best_tok * 0.68, "single_token_fuzzy"
 
-    # Multi-token query: match each query token greedily to best distinct candidate token
     used: set[int] = set()
     token_scores: List[float] = []
     exact_initials = 0
@@ -220,17 +213,27 @@ def score_name_similarity(query: str, candidate: str) -> Tuple[float, str]:
             token_scores.append(0.0)
 
     avg_q = sum(token_scores) / len(q_toks)
-    # Small coverage bonus if all tokens in query matched candidate tokens in subset (e.g. "Mohammed Arif" in "Mohammed Arif Khan")
     if len(q_toks) < len(c_toks) and all(s >= 0.90 for s in token_scores):
         return min(0.95, avg_q * 0.96), "subset_tokens"
-
     if exact_initials > 0 and all(s >= 0.88 for s in token_scores):
         return min(0.94, avg_q), "initial_match"
 
-    # Full-string similarity blend
     full_sim = 0.5 * jaro_winkler(" ".join(q_toks), " ".join(c_toks)) + 0.5 * levenshtein_ratio(" ".join(q_toks), " ".join(c_toks))
     blended = 0.65 * avg_q + 0.35 * full_sim
     return round(min(0.95, blended), 4), "fuzzy_tokens"
+
+
+def score_name_similarity(query: str, candidate: str) -> Tuple[float, str]:
+    """Compute generic similarity score between normalized query and candidate names."""
+    nq = normalize_name(query)
+    nc = normalize_name(candidate)
+    if not nq or not nc:
+        return 0.0, "empty"
+    if nq == nc:
+        return 1.0, "exact_normalized"
+    return _score_name_similarity_precomputed(nq, expand_tokens(nq), nc, expand_tokens(nc))
+
+# (Body moved into _score_name_similarity_precomputed above.)
 
 
 @dataclass
@@ -261,6 +264,104 @@ class IdentityMatch:
         }
 
 
+def _char_trigrams(token: str) -> List[str]:
+    if len(token) < 3:
+        return [token] if token else []
+    return [token[i : i + 3] for i in range(len(token) - 2)]
+
+
+class RosterIndex:
+    """Pre-indexed roster lookup structure for O(1) exact resolution and prefiltered fuzzy matching."""
+
+    def __init__(self, roster: List[Dict[str, Any]]):
+        self.size = len(roster)
+        self.by_code: Dict[str, Dict[str, Any]] = {}
+        self.by_id: Dict[int, Dict[str, Any]] = {}
+        self.by_email: Dict[str, List[Dict[str, Any]]] = {}
+        self.by_phone: Dict[str, List[Dict[str, Any]]] = {}
+        self.by_norm_name: Dict[str, List[Dict[str, Any]]] = {}
+        self.by_first_token: Dict[str, List[Dict[str, Any]]] = {}
+        self.by_token: Dict[str, List[int]] = {}
+        self.by_phonetic: Dict[str, List[int]] = {}
+        self.by_trigram: Dict[str, List[int]] = {}
+        self.rows_meta: List[Tuple[Dict[str, Any], str, List[str]]] = []
+
+        for idx, r in enumerate(roster):
+            code_u = str(r.get("trainee_code") or "").strip().upper()
+            if code_u:
+                self.by_code[code_u] = r
+            self.by_id[int(r["id"])] = r
+
+            em = normalize_email(r.get("email"))
+            if em:
+                self.by_email.setdefault(em, []).append(r)
+
+            ph = normalize_phone(r.get("phone"))
+            if ph and len(ph) >= 7:
+                self.by_phone.setdefault(ph, []).append(r)
+
+            nn = normalize_name(str(r.get("full_name") or ""))
+            toks = expand_tokens(nn)
+            self.rows_meta.append((r, nn, toks))
+            if nn:
+                self.by_norm_name.setdefault(nn, []).append(r)
+            if toks:
+                self.by_first_token.setdefault(toks[0], []).append(r)
+                seen_tri: set[str] = set()
+                for t in toks:
+                    self.by_token.setdefault(t, []).append(idx)
+                    pk = _phonetic_key(t)
+                    if pk:
+                        self.by_phonetic.setdefault(pk, []).append(idx)
+                    for tg in _char_trigrams(t):
+                        if tg not in seen_tri:
+                            seen_tri.add(tg)
+                            self.by_trigram.setdefault(tg, []).append(idx)
+
+    def candidate_indices_for_fuzzy(self, q_toks: List[str]) -> List[int]:
+        """Return prefiltered candidate indices for large rosters, preserving high recall."""
+        if self.size <= 40:
+            return list(range(self.size))
+        hits: Dict[int, int] = {}
+        for qt in q_toks:
+            for idx in self.by_token.get(qt, ()):
+                hits[idx] = hits.get(idx, 0) + 4
+            pk = _phonetic_key(qt)
+            if pk:
+                for idx in self.by_phonetic.get(pk, ()):
+                    hits[idx] = hits.get(idx, 0) + 3
+            for tg in _char_trigrams(qt):
+                for idx in self.by_trigram.get(tg, ()):
+                    hits[idx] = hits.get(idx, 0) + 1
+        if len(hits) < 3:
+            return list(range(self.size))
+        ranked = sorted(hits.items(), key=lambda kv: kv[1], reverse=True)
+        return [idx for idx, _ in ranked[:64]]
+
+
+_ROSTER_INDEX_CACHE: Dict[int, Tuple[Tuple[Any, ...], RosterIndex]] = {}
+_ROSTER_INDEX_MAX = 24
+
+
+def _get_or_build_roster_index(roster: List[Dict[str, Any]]) -> RosterIndex:
+    sig = (
+        len(roster),
+        tuple(
+            (r.get("id"), r.get("trainee_code"), r.get("full_name"), r.get("email"), r.get("phone"))
+            for r in roster
+        ),
+    )
+    h = hash(sig)
+    cached = _ROSTER_INDEX_CACHE.get(h)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    idx = RosterIndex(roster)
+    if len(_ROSTER_INDEX_CACHE) >= _ROSTER_INDEX_MAX:
+        _ROSTER_INDEX_CACHE.pop(next(iter(_ROSTER_INDEX_CACHE)))
+    _ROSTER_INDEX_CACHE[h] = (sig, idx)
+    return idx
+
+
 def resolve_trainee_identity(
     *,
     roster: List[Dict[str, Any]],
@@ -272,6 +373,7 @@ def resolve_trainee_identity(
     vendor_scope: str = "ANY",
     auto_accept_threshold: float = 0.86,
     min_margin: float = 0.08,
+    roster_index: Optional[RosterIndex] = None,
 ) -> IdentityMatch:
     """Resolve an entity reference strictly along the 7-tier evidence hierarchy.
 
@@ -289,12 +391,11 @@ def resolve_trainee_identity(
     phone_clean = normalize_phone(phone)
     name_clean = normalize_name(name or "")
 
-    by_code = {str(r["trainee_code"]).strip().upper(): r for r in roster}
-    by_id = {int(r["id"]): r for r in roster}
+    ridx = roster_index if roster_index is not None else _get_or_build_roster_index(roster)
 
     # Tier 1: Exact project-scoped trainee ID
     if code_clean:
-        rec = by_code.get(code_clean)
+        rec = ridx.by_code.get(code_clean)
         if not rec:
             return IdentityMatch(
                 status="UNMATCHED",
@@ -303,7 +404,6 @@ def resolve_trainee_identity(
                 review_required=True,
                 reason=f"Supplied trainee ID '{code_clean}' does not exist in this project roster.",
             )
-        # Check for conflicting strong identity evidence (e.g. wrong email or completely different name)
         if email_clean and rec.get("email") and normalize_email(rec["email"]) != email_clean:
             return IdentityMatch(
                 status="CONFLICTING_ID",
@@ -342,9 +442,9 @@ def resolve_trainee_identity(
             reason=f"Exact project-scoped trainee ID match ({code_clean}).",
         )
 
-    # Tier 2: Verified email
+    # Tier 2: Verified email (O(1))
     if email_clean:
-        matches = [r for r in roster if normalize_email(r.get("email")) == email_clean]
+        matches = ridx.by_email.get(email_clean, [])
         if len(matches) == 1:
             rec = matches[0]
             return IdentityMatch(
@@ -368,9 +468,9 @@ def resolve_trainee_identity(
                 candidates=[{"trainee_id": int(m["id"]), "trainee_code": m["trainee_code"], "full_name": m["full_name"], "score": 0.99} for m in matches],
             )
 
-    # Tier 3: Verified phone
+    # Tier 3: Verified phone (O(1))
     if phone_clean and len(phone_clean) >= 7:
-        matches = [r for r in roster if normalize_phone(r.get("phone")) == phone_clean]
+        matches = ridx.by_phone.get(phone_clean, [])
         if len(matches) == 1:
             rec = matches[0]
             return IdentityMatch(
@@ -394,8 +494,8 @@ def resolve_trainee_identity(
             reason="No trainee identifier, email, phone, or name supplied.",
         )
 
-    # Tier 4: Exact normalized full name
-    exact_matches = [r for r in roster if normalize_name(r["full_name"]) == name_clean]
+    # Tier 4: Exact normalized full name (O(1))
+    exact_matches = ridx.by_norm_name.get(name_clean, [])
     if len(exact_matches) == 1:
         rec = exact_matches[0]
         return IdentityMatch(
@@ -426,8 +526,8 @@ def resolve_trainee_identity(
         if normalize_name(a.get("normalized_alias") or a.get("alias_text") or "") == name_clean
         and a.get("vendor_scope") in {vendor_scope, "ANY"}
     ]
-    if len(alias_hits) == 1 and int(alias_hits[0]["trainee_id"]) in by_id:
-        rec = by_id[int(alias_hits[0]["trainee_id"])]
+    if len(alias_hits) == 1 and int(alias_hits[0]["trainee_id"]) in ridx.by_id:
+        rec = ridx.by_id[int(alias_hits[0]["trainee_id"])]
         return IdentityMatch(
             status="MATCHED",
             trainee_id=int(rec["id"]),
@@ -440,10 +540,13 @@ def resolve_trainee_identity(
             reason=f"Matched approved alias '{name}' -> '{rec['full_name']}' (scope={alias_hits[0].get('vendor_scope')}).",
         )
 
-    # Tier 6: Generic fuzzy & contextual token matching with margin check
+    # Tier 6: Generic fuzzy & contextual token matching with candidate prefiltering and margin check
+    q_toks = expand_tokens(name_clean)
+    cand_indices = ridx.candidate_indices_for_fuzzy(q_toks)
     scored: List[Tuple[float, str, Dict[str, Any]]] = []
-    for r in roster:
-        sim, kind = score_name_similarity(name or "", r["full_name"])
+    for idx in cand_indices:
+        r, nc, c_toks = ridx.rows_meta[idx]
+        sim, kind = _score_name_similarity_precomputed(name_clean, q_toks, nc, c_toks)
         scored.append((sim, kind, r))
     scored.sort(key=lambda x: x[0], reverse=True)
 
@@ -474,9 +577,8 @@ def resolve_trainee_identity(
     margin = best_score - second_score
 
     # Special safety rule: bare single-token first name with >=2 matching first names is ALWAYS ambiguous
-    q_toks = expand_tokens(name_clean)
     if len(q_toks) == 1:
-        first_hits = [r for r in roster if expand_tokens(normalize_name(r["full_name"]))[:1] == q_toks]
+        first_hits = ridx.by_first_token.get(q_toks[0], [])
         if len(first_hits) > 1:
             return IdentityMatch(
                 status="AMBIGUOUS",
@@ -488,7 +590,6 @@ def resolve_trainee_identity(
                 candidates=[{"trainee_id": int(h["id"]), "trainee_code": h["trainee_code"], "full_name": h["full_name"], "score": 0.78, "kind": "single_first_name_exact"} for h in first_hits],
             )
         if len(first_hits) == 1 and second_score < 0.65:
-            # Unique bare first name in an informal note — match with review flag for transparency if confidence < threshold
             rec = first_hits[0]
             return IdentityMatch(
                 status="MATCHED",

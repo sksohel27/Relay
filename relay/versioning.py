@@ -16,7 +16,7 @@ from relay.ledger import append_ledger_entry, charge_enrolment_fees_for_track
 from relay.rules import evaluate_plan_rules
 from relay.states import compute_derived_overall_stage
 from relay.tools.cost_calculator import calculate_plan_forecast, format_inr
-from relay.tools.vendor_optimizer import optimize_vendor_allocations
+from relay.tools.vendor_optimizer import evaluate_single_batch_eligibility, optimize_vendor_allocations
 from relay.tracing import record_rule_evaluations
 
 
@@ -167,9 +167,22 @@ def propose_add_track_version(
             """,
             (project_id, active_pv["version_number"]),
         ).fetchone()
+        pvt_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_version_tracks)").fetchall()}
+        has_pvt_m5 = "certification_status" in pvt_cols and "certification_scope" in pvt_cols and "requirement_scope" in pvt_cols
         existing_tracks = rows_to_dicts(conn.execute(
             """
-            SELECT tt.*, pvt.payer AS version_payer, pvt.certification_required AS version_cert
+            SELECT tt.*, pvt.payer AS version_payer, pvt.certification_required AS version_cert,
+                   COALESCE(pvt.certification_status, 'KNOWN') AS version_cert_status,
+                   COALESCE(pvt.certification_scope, CASE WHEN pvt.certification_required = 1 THEN 'ALL_TRAINEES' ELSE 'NONE' END) AS version_cert_scope,
+                   COALESCE(pvt.requirement_scope, 'REQUIRED') AS version_req_scope
+            FROM plan_version_tracks pvt
+            JOIN training_tracks tt ON tt.id = pvt.training_track_id
+            WHERE pvt.plan_version_id = ?
+            """ if has_pvt_m5 else """
+            SELECT tt.*, pvt.payer AS version_payer, pvt.certification_required AS version_cert,
+                   'KNOWN' AS version_cert_status,
+                   CASE WHEN pvt.certification_required = 1 THEN 'ALL_TRAINEES' ELSE 'NONE' END AS version_cert_scope,
+                   'REQUIRED' AS version_req_scope
             FROM plan_version_tracks pvt
             JOIN training_tracks tt ON tt.id = pvt.training_track_id
             WHERE pvt.plan_version_id = ?
@@ -236,13 +249,23 @@ def propose_add_track_version(
             # on plan_version_tracks and synced to training_tracks ONLY upon approval & activation.
             new_track_id = int(tr_row["id"])
         else:
-            cur = conn.execute(
-                """
-                INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, created_at)
-                VALUES (?, ?, ?, 0, ?, ?, ?)
-                """,
-                (project_id, stable_key, new_skill.strip().title(), payer_u, 1 if certification_required else 0, now),
-            )
+            tt_cols = {r[1] for r in conn.execute("PRAGMA table_info(training_tracks)").fetchall()}
+            if "certification_status" in tt_cols and "certification_scope" in tt_cols and "requirement_scope" in tt_cols:
+                cur = conn.execute(
+                    """
+                    INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, certification_status, certification_scope, requirement_scope, created_at)
+                    VALUES (?, ?, ?, 0, ?, ?, 'KNOWN', ?, 'REQUIRED', ?)
+                    """,
+                    (project_id, stable_key, new_skill.strip().title(), payer_u, 1 if certification_required else 0, "ALL_TRAINEES" if certification_required else "NONE", now),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, created_at)
+                    VALUES (?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (project_id, stable_key, new_skill.strip().title(), payer_u, 1 if certification_required else 0, now),
+                )
             new_track_id = int(cur.lastrowid)
 
         max_v = int(conn.execute("SELECT COALESCE(MAX(version_number), 0) AS m FROM plan_versions WHERE project_id = ?", (project_id,)).fetchone()["m"])
@@ -435,15 +458,29 @@ def propose_add_track_version(
         new_pv_id = int(cur.lastrowid)
 
         # Link unchanged existing tracks using their STABLE training_track_id (zero duplicates!)
+        pvt_cols_w = {r[1] for r in conn.execute("PRAGMA table_info(plan_version_tracks)").fetchall()}
+        has_pvt_m5_w = "certification_status" in pvt_cols_w and "certification_scope" in pvt_cols_w and "requirement_scope" in pvt_cols_w
         for et in existing_tracks:
+            if has_pvt_m5_w:
+                conn.execute(
+                    "INSERT OR IGNORE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, certification_status, certification_scope, requirement_scope, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'CARRIED_FORWARD')",
+                    (new_pv_id, et["id"], et["version_payer"], et["version_cert"], et.get("version_cert_status") or "KNOWN", et.get("version_cert_scope") or ("ALL_TRAINEES" if et["version_cert"] else "NONE"), et.get("version_req_scope") or "REQUIRED"),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'CARRIED_FORWARD')",
+                    (new_pv_id, et["id"], et["version_payer"], et["version_cert"]),
+                )
+        if has_pvt_m5_w:
             conn.execute(
-                "INSERT OR IGNORE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'CARRIED_FORWARD')",
-                (new_pv_id, et["id"], et["version_payer"], et["version_cert"]),
+                "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, certification_status, certification_scope, requirement_scope, status) VALUES (?, ?, ?, ?, 'KNOWN', ?, 'REQUIRED', 'ADDED')",
+                (new_pv_id, new_track_id, payer_u, 1 if certification_required else 0, "ALL_TRAINEES" if certification_required else "NONE"),
             )
-        conn.execute(
-            "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'ADDED')",
-            (new_pv_id, new_track_id, payer_u, 1 if certification_required else 0),
-        )
+        else:
+            conn.execute(
+                "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'ADDED')",
+                (new_pv_id, new_track_id, payer_u, 1 if certification_required else 0),
+            )
 
         # Carry forward existing allocations without recharging them
         for ea in existing_allocs:
@@ -723,11 +760,35 @@ def approve_and_activate_plan_version(
             (plan_version_id,),
         ).fetchall())
 
-    # Block activation on unresolved clarification or failed hard rules (except PR-05 which triggers extra threshold sign-off!)
+        pvt_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_version_tracks)").fetchall()}
+        has_pvt_m5 = "certification_status" in pvt_cols and "requirement_scope" in pvt_cols
+        pv_tracks_check = rows_to_dicts(conn.execute(
+            f"""
+            SELECT tt.skill, pvt.payer, pvt.certification_required, pvt.status AS link_status
+                   {", pvt.certification_status, pvt.requirement_scope" if has_pvt_m5 else ""}
+            FROM plan_version_tracks pvt JOIN training_tracks tt ON tt.id = pvt.training_track_id
+            WHERE pvt.plan_version_id = ?
+            """,
+            (plan_version_id,),
+        ).fetchall())
+
+    # Block activation on unresolved clarification, unconfirmed tracks/cert/payer/headcount, or failed hard rules (except PR-05)
+    uncertainty_blockers: List[str] = []
+    if str(pv_d.get("headcount_status") or "").upper() in {"UNKNOWN", "UNCONFIRMED"} or not pv_d.get("headcount"):
+        uncertainty_blockers.append(f"Headcount is not confirmed ({pv_d.get('headcount_status') or 'UNKNOWN'}).")
+    for ptc in pv_tracks_check:
+        if str(ptc.get("payer") or "UNKNOWN").upper() not in {"ABC", "CLIENT", "TRAINEE"}:
+            uncertainty_blockers.append(f"Track '{ptc['skill']}' has unconfirmed payer ({ptc.get('payer')}).")
+        if has_pvt_m5:
+            if str(ptc.get("certification_status") or "").upper() in {"UNCONFIRMED", "UNKNOWN"} and not bool(ptc.get("certification_required")):
+                uncertainty_blockers.append(f"Track '{ptc['skill']}' certification requirement is pending clarification.")
+            if str(ptc.get("requirement_scope") or "").upper() == "PROPOSED":
+                uncertainty_blockers.append(f"Track '{ptc['skill']}' is still PROPOSED (not confirmed mandatory).")
+
     hard_blockers = [r for r in rules if r["outcome"] in {"FAILED", "UNKNOWN"} and r["rule_id"] != "PR-05"]
-    if pv_d["status"] in {"NEEDS_CLARIFICATION", "BLOCKED"} or hard_blockers:
-        reasons = "; ".join(r["explanation"] for r in hard_blockers[:3]) or f"Plan status is {pv_d['status']}."
-        return False, f"Plan v{pv_d['version_number']} cannot be activated — unresolved rule blockers: {reasons}", {"blockers": hard_blockers}
+    if pv_d["status"] in {"NEEDS_CLARIFICATION", "BLOCKED"} or hard_blockers or uncertainty_blockers:
+        reasons = "; ".join(uncertainty_blockers[:3] + [r["explanation"] for r in hard_blockers[:3]]) or f"Plan status is {pv_d['status']}."
+        return False, f"Plan v{pv_d['version_number']} cannot be activated — unresolved rule blockers: {reasons}", {"blockers": hard_blockers, "uncertainty_blockers": uncertainty_blockers}
 
     requires_pr05_budget_auth = any(r["rule_id"] == "PR-05" and r["outcome"] == "FAILED" for r in rules)
     if requires_pr05_budget_auth and authorize_abc_threshold is False:
@@ -1041,17 +1102,56 @@ def compare_plan_versions(db: Database, project_id: int) -> Dict[str, Any]:
             "SELECT * FROM plan_versions WHERE project_id = ? ORDER BY version_number ASC",
             (project_id,),
         ).fetchall())
+        pvt_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_version_tracks)").fetchall()}
+        has_pvt_m5 = "certification_status" in pvt_cols and "certification_scope" in pvt_cols and "requirement_scope" in pvt_cols
         enriched = []
         for v in versions:
             v["summary"] = json.loads(v.pop("summary_json") or "{}")
+            raw_readiness = v.pop("readiness_json", None)
+            v["readiness"] = (json.loads(raw_readiness) if raw_readiness else None) or v["summary"].get("readiness") or {}
+            v["headcount_qualification"] = (
+                v.get("headcount_qualification")
+                or v["summary"].get("headcount_qualification")
+                or ("EXACT" if str(v.get("headcount_status") or "").upper() in {"KNOWN", "HUMAN_VERIFIED"} and v.get("headcount") else ("APPROXIMATE" if str(v.get("headcount_status") or "").upper() == "UNCONFIRMED" and v.get("headcount") else "UNKNOWN"))
+            )
+            planner_tracks_by_sk = {
+                str(pt.get("skill") or "").casefold(): pt
+                for pt in (v["summary"].get("planner_output", {}).get("tracks") or [])
+                if isinstance(pt, dict) and pt.get("skill")
+            }
             v["tracks"] = rows_to_dicts(conn.execute(
-                """
+                f"""
                 SELECT tt.id, tt.stable_track_key, tt.skill, pvt.payer, pvt.certification_required, pvt.status AS link_status
+                       {", pvt.certification_status, pvt.certification_scope, pvt.requirement_scope" if has_pvt_m5 else ""}
                 FROM plan_version_tracks pvt JOIN training_tracks tt ON tt.id = pvt.training_track_id
                 WHERE pvt.plan_version_id = ?
                 """,
                 (v["id"],),
             ).fetchall())
+            for trk in v["tracks"]:
+                pt_meta = planner_tracks_by_sk.get(str(trk["skill"]).casefold()) or {}
+                c_stat = str(
+                    trk.get("certification_status")
+                    or pt_meta.get("certification_status")
+                    or ("KNOWN" if trk.get("certification_required") else ("UNKNOWN" if v["status"] == "NEEDS_CLARIFICATION" else "KNOWN"))
+                ).upper()
+                c_scope = str(
+                    trk.get("certification_scope")
+                    or pt_meta.get("certification_scope")
+                    or ("ALL_TRAINEES" if trk.get("certification_required") else ("UNKNOWN" if c_stat in {"UNCONFIRMED", "UNKNOWN"} else "NONE"))
+                ).upper()
+                r_scope = str(
+                    trk.get("requirement_scope")
+                    or pt_meta.get("requirement_scope")
+                    or ("PROPOSED" if pt_meta.get("required") is None and pt_meta else "REQUIRED")
+                ).upper()
+                trk["certification_status"] = c_stat
+                trk["certification_scope"] = c_scope
+                trk["requirement_scope"] = r_scope
+                if c_stat in {"UNCONFIRMED", "UNKNOWN"} and not bool(trk.get("certification_required")):
+                    trk["certification_required"] = None
+                else:
+                    trk["certification_required"] = bool(trk.get("certification_required"))
             v["allocations"] = rows_to_dicts(conn.execute(
                 """
                 SELECT va.*, tt.skill, vnd.vendor_code, vnd.vendor_name, vnd.mode, vnd.city,
@@ -1205,16 +1305,43 @@ def select_alternative_vendor_batch(
     reserved = _load_confirmed_reservations(db, exclude_plan_version_id=plan_version_id)
     chosen = next((b for b in catalog if int(b["vendor_batch_id"]) == int(vendor_batch_id)), None)
     if not chosen:
-        return False, f"Vendor batch #{vendor_batch_id} not found in catalog.", {}
-    if str(chosen["skill"]).casefold() != skill.strip().casefold():
-        return False, f"Batch {chosen['batch_code']} teaches '{chosen['skill']}', not '{skill}'.", {}
+        return False, f"Vendor batch #{vendor_batch_id} not found in catalog.", {"rejected": True, "eligibility_status": "INELIGIBLE"}
 
     hc = int(pv_d.get("headcount") or 0)
-    avail_seats = max(0, int(chosen["seats_left"]) - reserved.get(int(vendor_batch_id), 0))
-    if hc > 0 and avail_seats < hc:
-        return False, f"Batch {chosen['batch_code']} has only {avail_seats} available seat(s), need {hc}.", {}
-    if bool(target_trk["version_cert"]) and not bool(chosen.get("certification_offered")):
-        return False, f"Vendor {chosen['vendor_name']} does not offer required certification for '{skill}'.", {}
+    target_cert_req: Optional[bool] = True if bool(target_trk["version_cert"]) else False
+    # Check migration 005 certification_status if present
+    with db.read() as rc_chk:
+        pvt_cols = {r[1] for r in rc_chk.execute("PRAGMA table_info(plan_version_tracks)").fetchall()}
+        if "certification_status" in pvt_cols:
+            c_row = rc_chk.execute(
+                "SELECT certification_status FROM plan_version_tracks WHERE plan_version_id = ? AND training_track_id = ?",
+                (plan_version_id, target_trk["id"]),
+            ).fetchone()
+            if c_row and str(c_row["certification_status"] or "").upper() in {"UNCONFIRMED", "UNKNOWN"} and not bool(target_trk["version_cert"]):
+                target_cert_req = None
+
+    elig = evaluate_single_batch_eligibility(
+        batch=chosen,
+        skill=skill,
+        payer=str(target_trk["version_payer"]),
+        certification_required=target_cert_req,
+        headcount=hc if hc > 0 else None,
+        project_location=proj_d.get("location"),
+        required_start=pv_d.get("start_date"),
+        interview_date=pv_d.get("interview_date"),
+        reserved_seats=reserved.get(int(vendor_batch_id), 0),
+        other_allocations=other_allocs,
+        training_mode_preference=proj_d.get("training_mode_preference"),
+        trainee_fee_cap_paise=int(policy.get("trainee_fee_cap_paise", 300000)),
+    )
+    if not elig["eligible_for_single_switch"]:
+        reason_str = "; ".join(elig["reasons"]) or f"Batch {chosen['batch_code']} is ineligible."
+        return False, f"Cannot select {chosen['vendor_name']} ({chosen['batch_code']}): {reason_str}", {
+            "rejected": True,
+            "eligibility_status": elig["eligibility_status"],
+            "reasons": elig["reasons"],
+            "batch_code": chosen["batch_code"],
+        }
 
     new_alloc = {
         **chosen,
@@ -1230,8 +1357,10 @@ def select_alternative_vendor_batch(
             "skill": t["skill"],
             "is_required": True,
             "payer": t["version_payer"],
-            "certification_required": bool(t["version_cert"]),
-            "certification_status": "KNOWN",
+            "certification_required": (target_cert_req if int(t["id"]) == int(target_trk["id"]) else bool(t["version_cert"])),
+            "certification_status": (
+                "UNCONFIRMED" if (int(t["id"]) == int(target_trk["id"]) and target_cert_req is None) else "KNOWN"
+            ),
             "already_committed": t["link_status"] == "CARRIED_FORWARD",
         }
         for t in pv_tracks
@@ -1262,6 +1391,7 @@ def select_alternative_vendor_batch(
     any_unknown = any(r.outcome == "UNKNOWN" for r in rule_results)
     needs_al = any(r.rule_id == "PR-05" and r.outcome == "FAILED" for r in rule_results)
     new_status = "NEEDS_CLARIFICATION" if any_unknown else ("BLOCKED" if hard_blockers else "AWAITING_APPROVAL")
+    new_feas = "INFEASIBLE" if hard_blockers else ("INSUFFICIENT_INFORMATION" if any_unknown else "FEASIBLE")
 
     summary = json.loads(pv_d.get("summary_json") or "{}")
     summary["forecast"] = forecast
@@ -1294,11 +1424,11 @@ def select_alternative_vendor_batch(
             INSERT INTO vendor_allocations (plan_version_id, training_track_id, vendor_id, vendor_batch_id, allocated_seats, allocation_status, score_metadata_json, created_at)
             VALUES (?, ?, ?, ?, ?, 'PROPOSED', ?, ?)
             """,
-            (plan_version_id, target_trk["id"], chosen["vendor_id"], chosen["vendor_batch_id"], hc, json.dumps({"manual_selection": True, "reason": reason, "selected_by": reviewer_name}), now),
+            (plan_version_id, target_trk["id"], chosen["vendor_id"], chosen["vendor_batch_id"], hc, json.dumps({"manual_selection": True, "reason": reason, "selected_by": reviewer_name, "soft_warnings": elig["soft_warnings"]}), now),
         )
         conn.execute(
             "UPDATE plan_versions SET status = ?, content_hash = ?, feasibility_status = ?, summary_json = ? WHERE id = ?",
-            (new_status, chash, "BLOCKED" if hard_blockers else "FEASIBLE", json.dumps(summary, default=str), plan_version_id),
+            (new_status, chash, new_feas, json.dumps(summary, default=str), plan_version_id),
         )
         # Update FORECAST / PROPOSED ledger rows strictly for this unapproved plan version
         new_train_cost = int(chosen["fee_per_trainee_paise"]) * hc
@@ -1306,7 +1436,7 @@ def select_alternative_vendor_batch(
             "UPDATE financial_ledger_entries SET amount_paise = ?, notes = ? WHERE project_id = ? AND plan_version_id = ? AND training_track_id = ? AND charge_type = 'TRAINING_FEE' AND charge_status IN ('FORECAST','PROPOSED')",
             (new_train_cost, f"Updated batch {chosen['batch_code']} ({hc} × {format_inr(int(chosen['fee_per_trainee_paise']))}) — manual selection.", project_id, plan_version_id, target_trk["id"]),
         )
-        if bool(target_trk["version_cert"]):
+        if target_cert_req is True:
             new_cert_cost = int(chosen.get("certification_fee_paise") or 0) * hc
             conn.execute(
                 "UPDATE financial_ledger_entries SET amount_paise = ? WHERE project_id = ? AND plan_version_id = ? AND training_track_id = ? AND charge_type = 'CERTIFICATION_FEE' AND charge_status IN ('FORECAST','PROPOSED')",

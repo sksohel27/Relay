@@ -74,7 +74,7 @@ export async function pollJobUntilDone(
   onProgress?: (job: ProcessingJob) => void,
   options?: { intervalMs?: number; maxWaitMs?: number; signal?: AbortSignal },
 ): Promise<ProcessingJob> {
-  const intervalMs = options?.intervalMs ?? 550;
+  const fixedInterval = options?.intervalMs;
   const maxWaitMs = options?.maxWaitMs ?? 15 * 60 * 1000;
   const started = Date.now();
   while (true) {
@@ -87,20 +87,34 @@ export async function pollJobUntilDone(
     if (
       job.status === 'COMPLETED' ||
       job.status === 'FAILED_PERMANENT' ||
-      job.status === 'FAILED_RETRYABLE'
+      job.status === 'FAILED_RETRYABLE' ||
+      job.status === 'CANCELLED'
     ) {
       return job;
     }
-    if (Date.now() - started > maxWaitMs) {
+    const elapsed = Date.now() - started;
+    if (elapsed > maxWaitMs) {
       throw new Error(`Job ${jobId} is still running in the background. Reload or check job status shortly.`);
     }
+    // Adaptive backoff reduces idle backend & SQLite load during multi-second local Ollama inference
+    const waitMs =
+      fixedInterval !== undefined
+        ? fixedInterval
+        : elapsed < 5000
+          ? 900
+          : elapsed < 20000
+            ? 1800
+            : 3000;
     await new Promise<void>((resolve, reject) => {
-      const t = window.setTimeout(resolve, intervalMs);
+      const onAbort = () => {
+        window.clearTimeout(t);
+        reject(new DOMException('Polling stopped', 'AbortError'));
+      };
+      const t = window.setTimeout(() => {
+        options?.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, waitMs);
       if (options?.signal) {
-        const onAbort = () => {
-          window.clearTimeout(t);
-          reject(new DOMException('Polling stopped', 'AbortError'));
-        };
         options.signal.addEventListener('abort', onAbort, { once: true });
       }
     });
@@ -215,6 +229,9 @@ export const relayApi = {
       persisted?: boolean;
       changed_keys?: string[];
       warnings?: string[];
+      model_verification_status?: string;
+      applied_models?: Record<string, string>;
+      unverified_preferences?: Record<string, string>;
       restart_required_keys?: string[];
       active_jobs_warning?: string | null;
       env_overridden_keys?: string[];

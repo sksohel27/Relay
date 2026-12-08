@@ -102,16 +102,22 @@ def evaluate_plan_rules(
             ))
 
     required_tracks = [t for t in tracks if t.get("is_required", True)]
+    proposed_tracks = [t for t in tracks if not t.get("is_required", True) and t.get("required") is None]
     if not required_tracks:
         results.append(RuleResult(
             rule_id="PL-03",
             policy_version=pv,
             outcome=RuleOutcome.UNKNOWN.value,
             severity="CRITICAL",
-            explanation="No confirmed required training tracks found.",
-            evaluated_facts={"track_count": 0},
+            explanation=(
+                "Training tracks are only proposed/desired and not yet confirmed mandatory: "
+                + ", ".join(str(t.get("skill")) for t in proposed_tracks)
+                if proposed_tracks
+                else "No confirmed required training tracks found."
+            ),
+            evaluated_facts={"track_count": len(required_tracks), "proposed_tracks": [t.get("skill") for t in proposed_tracks]},
             source_reference="Scenario B §1",
-            required_next_action="Confirm required training skills with client.",
+            required_next_action="Confirm which training skills are mandatory with client.",
         ))
 
     abc_total_paise = existing_abc_committed_paise
@@ -120,7 +126,7 @@ def evaluate_plan_rules(
         if a.get("allocation_status") in {"PROPOSED", "RESERVED", "ACTIVE"}:
             alloc_by_skill.setdefault(str(a.get("skill", "")).lower(), []).append(a)
 
-    for track in required_tracks:
+    for track in (required_tracks + proposed_tracks):
         skill = str(track.get("skill", ""))
         skill_key = skill.lower()
         payer = str(track.get("payer", "UNKNOWN")).upper()

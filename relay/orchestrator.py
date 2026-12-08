@@ -7,10 +7,10 @@ import json
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from relay.agents.drafter import run_drafter_agent
-from relay.agents.planner import run_planner_agent
+from relay.agents.planner import compute_plan_readiness, run_planner_agent
 from relay.approvals import compute_content_hash
 from relay.config import RelayConfig, SAMPLE_PACK_DIR, default_project_date
 from relay.database import Database, rows_to_dicts, safe_storage_copy, utc_now_iso
@@ -53,6 +53,7 @@ class RelayOrchestrator:
                     return False, d["id"], d
         jid = f"job_{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
+        _emit("persisting_plan", 93, "Persisting plan version, requirements, allocations, and forecasts")
         with self.db.write() as conn:
             conn.execute(
                 "INSERT INTO processing_jobs (id, project_id, job_type, status, progress_pct, current_step, request_idempotency_key, created_at, updated_at) VALUES (?, ?, ?, 'IN_PROGRESS', 10, 'Initializing', ?, ?, ?)",
@@ -261,12 +262,22 @@ class RelayOrchestrator:
         job_id: Optional[str] = None,
         use_cache: bool = True,
         model_override: Optional[str] = None,
+        progress_callback: Optional[Callable[[str, int, str], None]] = None,
     ) -> Dict[str, Any]:
+        def _emit(stage: str, pct: int, msg: str) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(stage, pct, msg)
+                except Exception:
+                    pass
+
         run_id = f"plan_{uuid.uuid4().hex[:10]}"
+        _emit("format_validation", 12, f"Validating uploaded {'clarification reply' if is_clarification_reply else 'brief'} '{filename}'")
         v = validate_upload_bytes(filename, raw_bytes, self.config, override_doc_type="clarification_reply" if is_clarification_reply else "client_brief")
         if not v.is_valid:
             return {"ok": False, "error": v.error_message}
 
+        _emit("text_extraction", 20, f"Extracting text and metadata from '{filename}'")
         text_content = ""
         pages_meta: List[Dict[str, Any]] = []
         if v.mime_type == "application/pdf":
@@ -313,20 +324,23 @@ class RelayOrchestrator:
             existing_reqs: Dict[str, Any] = {}
             if is_clarification_reply:
                 latest_pv = conn.execute(
-                    "SELECT id, summary_json FROM plan_versions WHERE project_id = ? ORDER BY version_number DESC LIMIT 1",
+                    "SELECT id, summary_json, source_document_id FROM plan_versions WHERE project_id = ? ORDER BY version_number DESC LIMIT 1",
                     (project_id,),
                 ).fetchone()
                 if latest_pv:
                     prev_rows = conn.execute(
-                        "SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ? AND extraction_status IN ('KNOWN','HUMAN_VERIFIED','INFERRED','CONFLICTED') ORDER BY id ASC",
+                        "SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ? AND extraction_status IN ('KNOWN','HUMAN_VERIFIED','INFERRED','UNCONFIRMED','CONFLICTED') ORDER BY id ASC",
                         (project_id, latest_pv["id"]),
                     ).fetchall()
                 else:
                     prev_rows = conn.execute(
-                        "SELECT * FROM client_requirements WHERE project_id = ? AND extraction_status IN ('KNOWN','HUMAN_VERIFIED') ORDER BY id ASC",
+                        "SELECT * FROM client_requirements WHERE project_id = ? AND extraction_status IN ('KNOWN','HUMAN_VERIFIED','UNCONFIRMED') ORDER BY id ASC",
                         (project_id,),
                     ).fetchall()
+                prior_doc_ids: set[int] = set()
                 for pr in prev_rows:
+                    if pr["source_document_id"] is not None:
+                        prior_doc_ids.add(int(pr["source_document_id"]))
                     existing_reqs[pr["field_key"]] = {
                         "value": json.loads(pr["value_json"]) if pr["value_json"] else None,
                         "extraction_status": pr["extraction_status"],
@@ -348,19 +362,36 @@ class RelayOrchestrator:
                     for pt in pvt_rows:
                         sk_l = str(pt["skill"]).casefold()
                         meta_t = by_sk.get(sk_l, {})
+                        if meta_t.get("source_document_id") is not None:
+                            prior_doc_ids.add(int(meta_t["source_document_id"]))
                         prior_tracks.append({
                             "skill": pt["skill"],
                             "required": meta_t.get("required", True),
                             "payer": pt["payer"],
+                            "payer_status": meta_t.get("payer_status", "KNOWN" if str(pt["payer"]).upper() != "UNKNOWN" else "UNKNOWN"),
                             "certification_required": bool(pt["certification_required"]) if meta_t.get("certification_required") is not None else meta_t.get("certification_required"),
+                            "certification_status": meta_t.get("certification_status", "UNKNOWN"),
                             "supporting_quote": meta_t.get("supporting_quote", ""),
                             "source_location": meta_t.get("source_location", ""),
+                            "source_document_id": meta_t.get("source_document_id") or latest_pv["source_document_id"],
+                            "evidence_records": meta_t.get("evidence_records", []),
                         })
                     for sk_l, mt in by_sk.items():
                         if not any(str(x["skill"]).casefold() == sk_l for x in prior_tracks):
                             prior_tracks.append(mt)
                 if prior_tracks:
                     existing_reqs["_tracks"] = prior_tracks
+
+        # Load prior source document texts so multi-source evidence validation validates each quote against its real source document!
+        source_texts_by_doc_id: Dict[int, str] = {doc_id: text_content}
+        if is_clarification_reply:
+            with self.db.read() as conn:
+                sdocs = conn.execute(
+                    "SELECT id, content_text FROM source_documents WHERE project_id = ? AND doc_type IN ('client_brief','clarification_reply') AND content_text != ''",
+                    (project_id,),
+                ).fetchall()
+                for sd in sdocs:
+                    source_texts_by_doc_id[int(sd["id"])] = str(sd["content_text"] or "")
 
         catalog = _load_catalog_batches(self.db, project_scope=proj["project_code"])
         reserved = _load_confirmed_reservations(self.db)
@@ -378,6 +409,8 @@ class RelayOrchestrator:
             default_year=default_year,
             use_cache=use_cache,
             model_override=model_override,
+            source_texts_by_doc_id=source_texts_by_doc_id,
+            progress_callback=progress_callback,
         )
 
         record_agent_trace(
@@ -420,13 +453,15 @@ class RelayOrchestrator:
         alloc = plan_res["allocation"]
         rules = plan_res["rule_results"]
         forecast = plan_res["forecast"]
+        readiness = plan_res.get("readiness") or {}
+        hc_qual = str(plan_res.get("headcount_qualification") or "UNKNOWN")
 
         hard_fail = any(r.outcome == "FAILED" and r.rule_id != "PR-05" for r in rules)
         any_unknown = any(r.outcome == "UNKNOWN" for r in rules)
         needs_al = any(r.rule_id == "PR-05" and r.outcome == "FAILED" for r in rules)
         has_blocking_clar = any(
             getattr(q, "priority", "HIGH") in {"HIGH", "CRITICAL"} for q in p_out.clarification_questions
-        ) or bool(p_out.contradictions)
+        ) or bool(p_out.contradictions) or bool(plan_res.get("needs_clarification"))
         if has_blocking_clar or any_unknown:
             pv_status = "NEEDS_CLARIFICATION"
             proj_status = "NEEDS_CLARIFICATION"
@@ -437,11 +472,18 @@ class RelayOrchestrator:
             pv_status = "AWAITING_APPROVAL"
             proj_status = "AWAITING_APPROVAL"
 
+        # Never persist bare FEASIBLE when clarification is still required!
+        db_feasibility = alloc["feasibility_status"]
+        if pv_status == "NEEDS_CLARIFICATION" and db_feasibility == "FEASIBLE":
+            db_feasibility = "INSUFFICIENT_INFORMATION"
+        if db_feasibility not in {"FEASIBLE", "PARTIALLY_FEASIBLE", "INFEASIBLE", "INSUFFICIENT_INFORMATION", "SEARCH_TIMED_OUT"}:
+            db_feasibility = "INSUFFICIENT_INFORMATION"
+
         hc_val = int(p_out.headcount.value) if (p_out.headcount.value and str(p_out.headcount.value).isdigit()) else None
-        start_val = str(p_out.start_date.value) if (p_out.start_date.extraction_status == "KNOWN" and p_out.start_date.value) else None
-        iv_val = str(p_out.interview_date.value) if (p_out.interview_date.extraction_status == "KNOWN" and p_out.interview_date.value) else None
-        off_val = str(p_out.offer_date.value) if (p_out.offer_date.extraction_status == "KNOWN" and p_out.offer_date.value) else None
-        join_val = str(p_out.joining_date.value) if (p_out.joining_date.extraction_status == "KNOWN" and p_out.joining_date.value) else None
+        start_val = str(p_out.start_date.value) if (p_out.start_date.extraction_status in {"KNOWN", "HUMAN_VERIFIED"} and p_out.start_date.value) else None
+        iv_val = str(p_out.interview_date.value) if (p_out.interview_date.extraction_status in {"KNOWN", "HUMAN_VERIFIED"} and p_out.interview_date.value) else None
+        off_val = str(p_out.offer_date.value) if (p_out.offer_date.extraction_status in {"KNOWN", "HUMAN_VERIFIED"} and p_out.offer_date.value) else None
+        join_val = str(p_out.joining_date.value) if (p_out.joining_date.extraction_status in {"KNOWN", "HUMAN_VERIFIED"} and p_out.joining_date.value) else None
 
         summary = {
             "inference_mode": plan_res["inference_mode"],
@@ -450,6 +492,8 @@ class RelayOrchestrator:
             "planner_output": p_out.to_dict(),
             "allocation": alloc,
             "forecast": forecast,
+            "headcount_qualification": hc_qual,
+            "readiness": readiness,
             "requires_account_lead_approval": needs_al,
             "tool_calls": plan_res["tool_calls"],
             "missing_fields": p_out.missing_fields,
@@ -461,7 +505,7 @@ class RelayOrchestrator:
             "hc": hc_val,
             "start": start_val,
             "iv": iv_val,
-            "tracks": [(t.skill, t.payer, t.certification_required) for t in p_out.tracks if t.required is not False],
+            "tracks": [(t.skill, t.payer, t.certification_required, t.certification_status, t.required) for t in p_out.tracks if t.required is not False],
             "batches": [a["batch_code"] for a in alloc["selected_allocations"]],
             "forecast": forecast["grand_total_paise"],
         })
@@ -489,6 +533,9 @@ class RelayOrchestrator:
                 (p_out.location.value, wm, p_out.training_mode_preference.value, proj_status, now, project_id),
             )
 
+            pv_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_versions)").fetchall()}
+            has_pv_m5 = "headcount_qualification" in pv_cols and "readiness_json" in pv_cols
+
             # Reuse unapproved draft v1 if re-planning initial brief before activation; else create new version
             existing_v1 = conn.execute(
                 "SELECT id, version_number, status FROM plan_versions WHERE project_id = ? AND version_number = 1",
@@ -497,31 +544,54 @@ class RelayOrchestrator:
             if existing_v1 and existing_v1["status"] in {"DRAFT", "NEEDS_CLARIFICATION", "BLOCKED", "AWAITING_APPROVAL"} and not is_clarification_reply:
                 pv_id = int(existing_v1["id"])
                 v_num = 1
-                conn.execute(
-                    """
-                    UPDATE plan_versions SET status = ?, content_hash = ?, headcount = ?, headcount_status = ?,
-                        start_date = ?, interview_date = ?, offer_date = ?, joining_date = ?,
-                        feasibility_status = ?, summary_json = ?, source_document_id = ?
-                    WHERE id = ?
-                    """,
-                    (pv_status, chash, hc_val, p_out.headcount.extraction_status, start_val, iv_val, off_val, join_val, alloc["feasibility_status"], json.dumps(summary, default=str), doc_id, pv_id),
-                )
+                if has_pv_m5:
+                    conn.execute(
+                        """
+                        UPDATE plan_versions SET status = ?, content_hash = ?, headcount = ?, headcount_status = ?,
+                            headcount_qualification = ?, start_date = ?, interview_date = ?, offer_date = ?, joining_date = ?,
+                            feasibility_status = ?, readiness_json = ?, summary_json = ?, source_document_id = ?
+                        WHERE id = ?
+                        """,
+                        (pv_status, chash, hc_val, p_out.headcount.extraction_status, hc_qual, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(readiness, default=str), json.dumps(summary, default=str), doc_id, pv_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE plan_versions SET status = ?, content_hash = ?, headcount = ?, headcount_status = ?,
+                            start_date = ?, interview_date = ?, offer_date = ?, joining_date = ?,
+                            feasibility_status = ?, summary_json = ?, source_document_id = ?
+                        WHERE id = ?
+                        """,
+                        (pv_status, chash, hc_val, p_out.headcount.extraction_status, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(summary, default=str), doc_id, pv_id),
+                    )
                 conn.execute("DELETE FROM plan_version_tracks WHERE plan_version_id = ?", (pv_id,))
                 conn.execute("DELETE FROM vendor_allocations WHERE plan_version_id = ?", (pv_id,))
                 conn.execute("DELETE FROM client_requirements WHERE plan_version_id = ?", (pv_id,))
             else:
                 max_v = int(conn.execute("SELECT COALESCE(MAX(version_number), 0) AS m FROM plan_versions WHERE project_id = ?", (project_id,)).fetchone()["m"])
                 v_num = max_v + 1
-                cur_pv = conn.execute(
-                    """
-                    INSERT INTO plan_versions (
-                        project_id, version_number, status, policy_version_id, content_hash,
-                        headcount, headcount_status, start_date, interview_date, offer_date, joining_date,
-                        feasibility_status, summary_json, change_reason, source_document_id, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (project_id, v_num, pv_status, policy["policy_version_id"], chash, hc_val, p_out.headcount.extraction_status, start_val, iv_val, off_val, join_val, alloc["feasibility_status"], json.dumps(summary, default=str), "Clarification round merge" if is_clarification_reply else "Initial client brief", doc_id, now),
-                )
+                if has_pv_m5:
+                    cur_pv = conn.execute(
+                        """
+                        INSERT INTO plan_versions (
+                            project_id, version_number, status, policy_version_id, content_hash,
+                            headcount, headcount_status, headcount_qualification, start_date, interview_date, offer_date, joining_date,
+                            feasibility_status, readiness_json, summary_json, change_reason, source_document_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (project_id, v_num, pv_status, policy["policy_version_id"], chash, hc_val, p_out.headcount.extraction_status, hc_qual, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(readiness, default=str), json.dumps(summary, default=str), "Clarification round merge" if is_clarification_reply else "Initial client brief", doc_id, now),
+                    )
+                else:
+                    cur_pv = conn.execute(
+                        """
+                        INSERT INTO plan_versions (
+                            project_id, version_number, status, policy_version_id, content_hash,
+                            headcount, headcount_status, start_date, interview_date, offer_date, joining_date,
+                            feasibility_status, summary_json, change_reason, source_document_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (project_id, v_num, pv_status, policy["policy_version_id"], chash, hc_val, p_out.headcount.extraction_status, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(summary, default=str), "Clarification round merge" if is_clarification_reply else "Initial client brief", doc_id, now),
+                    )
                 pv_id = int(cur_pv.lastrowid)
 
             # Save structured extracted requirements with evidence quotes & preserved source_document_id
@@ -575,13 +645,13 @@ class RelayOrchestrator:
                         (
                             project_id, pv_id,
                             str(rev.get("field_key") or ""),
-                            json.dumps(rev.get("prior_value")),
+                            json.dumps(rev.get("previous_value") if "previous_value" in rev else rev.get("prior_value")),
                             json.dumps(rev.get("new_value")),
-                            str(rev.get("prior_status") or ""),
+                            str(rev.get("previous_status") or rev.get("prior_status") or ""),
                             str(rev.get("new_status") or ""),
                             str(rev.get("source_type") or "CLARIFICATION_MERGE"),
                             str(rev.get("merge_decision") or rev.get("action") or "MERGED"),
-                            doc_id,
+                            rev.get("source_document_id") or doc_id,
                             str(rev.get("evidence_quote") or rev.get("supporting_evidence") or "")[:400],
                             str(rev.get("reason") or "")[:400],
                             "planner_agent",
@@ -590,29 +660,54 @@ class RelayOrchestrator:
                         ),
                     )
 
-            # Save training tracks & allocations (never mutate active training_tracks.payer for unapproved plan!)
+            # Save training tracks & allocations (preserve tri-state certification & requirement scope!)
             has_active_plan = bool(proj.get("active_plan_version_id"))
+            pvt_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_version_tracks)").fetchall()}
+            tt_cols = {r[1] for r in conn.execute("PRAGMA table_info(training_tracks)").fetchall()}
+            has_tr_m5 = "certification_status" in pvt_cols and "certification_scope" in pvt_cols and "requirement_scope" in pvt_cols
+            has_tt_m5 = "certification_status" in tt_cols and "certification_scope" in tt_cols and "requirement_scope" in tt_cols
             track_id_by_skill: Dict[str, int] = {}
             for t in p_out.tracks:
                 if t.required is False:
                     continue
                 skey = f"track_{t.skill.strip().lower().replace(' ', '_')}"
+                c_stat = str(t.certification_status or ("KNOWN" if t.certification_required is not None else "UNKNOWN")).upper()
+                c_scope = str(getattr(t, "certification_scope", None) or ("ALL_TRAINEES" if t.certification_required is True else ("NONE" if t.certification_required is False else "UNKNOWN"))).upper()
+                r_scope = str(getattr(t, "requirement_scope", None) or ("REQUIRED" if t.required is True else "PROPOSED")).upper()
                 trow = conn.execute("SELECT id FROM training_tracks WHERE project_id = ? AND stable_track_key = ?", (project_id, skey)).fetchone()
                 if trow:
                     tid_tr = int(trow["id"])
                     if not has_active_plan:
-                        conn.execute("UPDATE training_tracks SET payer = ?, certification_required = ? WHERE id = ?", (t.payer, 1 if t.certification_required else 0, tid_tr))
+                        if has_tt_m5:
+                            conn.execute(
+                                "UPDATE training_tracks SET payer = ?, certification_required = ?, certification_status = ?, certification_scope = ?, requirement_scope = ? WHERE id = ?",
+                                (t.payer, 1 if t.certification_required is True else 0, c_stat, c_scope, r_scope, tid_tr),
+                            )
+                        else:
+                            conn.execute("UPDATE training_tracks SET payer = ?, certification_required = ? WHERE id = ?", (t.payer, 1 if t.certification_required is True else 0, tid_tr))
                 else:
-                    cur_tr = conn.execute(
-                        "INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (project_id, skey, t.skill.strip().title(), 0 if has_active_plan else 1, t.payer, 1 if t.certification_required else 0, now),
-                    )
+                    if has_tt_m5:
+                        cur_tr = conn.execute(
+                            "INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, certification_status, certification_scope, requirement_scope, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (project_id, skey, t.skill.strip().title(), 0 if has_active_plan else (1 if t.required is True else 0), t.payer, 1 if t.certification_required is True else 0, c_stat, c_scope, r_scope, now),
+                        )
+                    else:
+                        cur_tr = conn.execute(
+                            "INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (project_id, skey, t.skill.strip().title(), 0 if has_active_plan else 1, t.payer, 1 if t.certification_required is True else 0, now),
+                        )
                     tid_tr = int(cur_tr.lastrowid)
                 track_id_by_skill[t.skill.casefold()] = tid_tr
-                conn.execute(
-                    "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'PROPOSED')",
-                    (pv_id, tid_tr, t.payer, 1 if t.certification_required else 0),
-                )
+                if has_tr_m5:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, certification_status, certification_scope, requirement_scope, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'PROPOSED')",
+                        (pv_id, tid_tr, t.payer, 1 if t.certification_required is True else 0, c_stat, c_scope, r_scope),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'PROPOSED')",
+                        (pv_id, tid_tr, t.payer, 1 if t.certification_required is True else 0),
+                    )
 
             for sa in alloc["selected_allocations"]:
                 tid_tr = track_id_by_skill.get(str(sa["skill"]).casefold())
@@ -759,7 +854,9 @@ class RelayOrchestrator:
             "inference_mode": plan_res["inference_mode"],
             "model_id": plan_res["model_id"],
             "is_live_llm": plan_res["is_live_llm"],
-            "feasibility_status": alloc["feasibility_status"],
+            "feasibility_status": db_feasibility,
+            "readiness": readiness,
+            "headcount_qualification": hc_qual,
             "clarification_draft_id": draft_id,
             "missing_fields": p_out.missing_fields,
             "contradictions": p_out.contradictions,
@@ -772,7 +869,14 @@ class RelayOrchestrator:
             "cache_hit": bool(plan_res.get("cache_hit", False)),
         }
 
-    def reextract_brief_plan(self, project_id: int, plan_version_id: int, *, model_override: Optional[str] = None) -> Dict[str, Any]:
+    def reextract_brief_plan(
+        self,
+        project_id: int,
+        plan_version_id: int,
+        *,
+        model_override: Optional[str] = None,
+        progress_callback: Optional[Callable[[str, int, str], None]] = None,
+    ) -> Dict[str, Any]:
         """Re-run brief extraction for an unapproved plan version strictly bypassing cached LLM output."""
         with self.db.read() as conn:
             pv = conn.execute("SELECT * FROM plan_versions WHERE id = ? AND project_id = ?", (plan_version_id, project_id)).fetchone()
@@ -797,6 +901,7 @@ class RelayOrchestrator:
             is_clarification_reply=(doc_d.get("doc_type") == "clarification_reply"),
             use_cache=False,
             model_override=model_override,
+            progress_callback=progress_callback,
         )
 
     def apply_manual_requirement_corrections(
@@ -1019,7 +1124,7 @@ class RelayOrchestrator:
         ) if (opt_tracks and hc_int) else {
             "selected_allocations": [],
             "rejected_options": [],
-            "feasibility_status": "NEEDS_CLARIFICATION",
+            "feasibility_status": "INSUFFICIENT_INFORMATION",
             "warnings": [],
         }
 
@@ -1071,10 +1176,32 @@ class RelayOrchestrator:
         else:
             new_status = "AWAITING_APPROVAL"
 
+        db_feas_m = alloc["feasibility_status"]
+        if new_status == "NEEDS_CLARIFICATION" and db_feas_m == "FEASIBLE":
+            db_feas_m = "INSUFFICIENT_INFORMATION"
+        if db_feas_m not in {"FEASIBLE", "PARTIALLY_FEASIBLE", "INFEASIBLE", "INSUFFICIENT_INFORMATION", "SEARCH_TIMED_OUT"}:
+            db_feas_m = "INSUFFICIENT_INFORMATION"
+        hc_qual_m = "EXACT" if (hc_status in {"KNOWN", "HUMAN_VERIFIED"} and hc_int and hc_int > 0) else ("APPROXIMATE" if hc_int else "UNKNOWN")
+        readiness_m = compute_plan_readiness(
+            missing_fields=still_missing,
+            contradictions=[],
+            tracks=final_tracks,
+            alloc_result=alloc,
+            rule_results=rules,
+            headcount_status=hc_status,
+            start_date=start_val,
+            interview_date=iv_val,
+            catalog_batches=catalog,
+            project_location=loc_val,
+            forecast=forecast,
+        )
+
         old_summary = json.loads(pv_d.get("summary_json") or "{}")
         old_summary.update({
             "allocation": alloc,
             "forecast": forecast,
+            "headcount_qualification": hc_qual_m,
+            "readiness": readiness_m,
             "missing_fields": still_missing,
             "requires_account_lead_approval": needs_al,
             "last_manual_correction": {
@@ -1098,37 +1225,67 @@ class RelayOrchestrator:
         })
 
         with self.db.write() as conn:
+            pv_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_versions)").fetchall()}
+            has_pv_m5 = "headcount_qualification" in pv_cols and "readiness_json" in pv_cols
             if created_new_version:
                 max_v = int(conn.execute("SELECT COALESCE(MAX(version_number), 0) AS m FROM plan_versions WHERE project_id = ?", (project_id,)).fetchone()["m"])
                 target_v_num = max_v + 1
-                cur_pv = conn.execute(
-                    """
-                    INSERT INTO plan_versions (
-                        project_id, version_number, status, policy_version_id, content_hash,
-                        headcount, headcount_status, start_date, interview_date, offer_date, joining_date,
-                        feasibility_status, summary_json, change_reason, source_document_id, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        project_id, target_v_num, new_status, policy["policy_version_id"], chash,
-                        hc_int, hc_status, start_val, iv_val, off_val, join_val,
-                        alloc["feasibility_status"], json.dumps(old_summary, default=str),
-                        f"Manual revision by {r_name} ({r_role}): {rs_txt}", pv_d.get("source_document_id"), now,
-                    ),
-                )
+                if has_pv_m5:
+                    cur_pv = conn.execute(
+                        """
+                        INSERT INTO plan_versions (
+                            project_id, version_number, status, policy_version_id, content_hash,
+                            headcount, headcount_status, headcount_qualification, start_date, interview_date, offer_date, joining_date,
+                            feasibility_status, readiness_json, summary_json, change_reason, source_document_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            project_id, target_v_num, new_status, policy["policy_version_id"], chash,
+                            hc_int, hc_status, hc_qual_m, start_val, iv_val, off_val, join_val,
+                            db_feas_m, json.dumps(readiness_m, default=str), json.dumps(old_summary, default=str),
+                            f"Manual revision by {r_name} ({r_role}): {rs_txt}", pv_d.get("source_document_id"), now,
+                        ),
+                    )
+                else:
+                    cur_pv = conn.execute(
+                        """
+                        INSERT INTO plan_versions (
+                            project_id, version_number, status, policy_version_id, content_hash,
+                            headcount, headcount_status, start_date, interview_date, offer_date, joining_date,
+                            feasibility_status, summary_json, change_reason, source_document_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            project_id, target_v_num, new_status, policy["policy_version_id"], chash,
+                            hc_int, hc_status, start_val, iv_val, off_val, join_val,
+                            db_feas_m, json.dumps(old_summary, default=str),
+                            f"Manual revision by {r_name} ({r_role}): {rs_txt}", pv_d.get("source_document_id"), now,
+                        ),
+                    )
                 target_pv_id = int(cur_pv.lastrowid)
             else:
                 target_pv_id = plan_version_id
                 target_v_num = int(pv_d["version_number"])
-                conn.execute(
-                    """
-                    UPDATE plan_versions SET status = ?, content_hash = ?, headcount = ?, headcount_status = ?,
-                        start_date = ?, interview_date = ?, offer_date = ?, joining_date = ?,
-                        feasibility_status = ?, summary_json = ?
-                    WHERE id = ?
-                    """,
-                    (new_status, chash, hc_int, hc_status, start_val, iv_val, off_val, join_val, alloc["feasibility_status"], json.dumps(old_summary, default=str), target_pv_id),
-                )
+                if has_pv_m5:
+                    conn.execute(
+                        """
+                        UPDATE plan_versions SET status = ?, content_hash = ?, headcount = ?, headcount_status = ?,
+                            headcount_qualification = ?, start_date = ?, interview_date = ?, offer_date = ?, joining_date = ?,
+                            feasibility_status = ?, readiness_json = ?, summary_json = ?
+                        WHERE id = ?
+                        """,
+                        (new_status, chash, hc_int, hc_status, hc_qual_m, start_val, iv_val, off_val, join_val, db_feas_m, json.dumps(readiness_m, default=str), json.dumps(old_summary, default=str), target_pv_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE plan_versions SET status = ?, content_hash = ?, headcount = ?, headcount_status = ?,
+                            start_date = ?, interview_date = ?, offer_date = ?, joining_date = ?,
+                            feasibility_status = ?, summary_json = ?
+                        WHERE id = ?
+                        """,
+                        (new_status, chash, hc_int, hc_status, start_val, iv_val, off_val, join_val, db_feas_m, json.dumps(old_summary, default=str), target_pv_id),
+                    )
                 conn.execute("DELETE FROM client_requirements WHERE plan_version_id = ?", (target_pv_id,))
                 conn.execute("DELETE FROM plan_version_tracks WHERE plan_version_id = ?", (target_pv_id,))
                 conn.execute("DELETE FROM vendor_allocations WHERE plan_version_id = ?", (target_pv_id,))
@@ -1196,25 +1353,47 @@ class RelayOrchestrator:
 
             # Save tracks (NEVER mutate active training_tracks.payer if project already has an active plan!)
             has_active = bool(proj_d.get("active_plan_version_id"))
+            pvt_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_version_tracks)").fetchall()}
+            tt_cols = {r[1] for r in conn.execute("PRAGMA table_info(training_tracks)").fetchall()}
+            has_tr_m5 = "certification_status" in pvt_cols and "certification_scope" in pvt_cols and "requirement_scope" in pvt_cols
+            has_tt_m5 = "certification_status" in tt_cols and "certification_scope" in tt_cols and "requirement_scope" in tt_cols
             track_id_by_skill: Dict[str, int] = {}
             for t in final_tracks:
                 skey = f"track_{t['skill'].strip().lower().replace(' ', '_')}"
+                c_stat = "KNOWN" if t.get("certification_required") is not None else "UNCONFIRMED"
+                c_scope = "ALL_TRAINEES" if t.get("certification_required") is True else ("NONE" if t.get("certification_required") is False else "UNKNOWN")
+                r_scope = "REQUIRED" if t.get("required") is True else "PROPOSED"
                 trow = conn.execute("SELECT id FROM training_tracks WHERE project_id = ? AND stable_track_key = ?", (project_id, skey)).fetchone()
                 if trow:
                     tid_tr = int(trow["id"])
                     if not has_active and not created_new_version:
-                        conn.execute("UPDATE training_tracks SET payer = ?, certification_required = ? WHERE id = ?", (t["payer"], 1 if t["certification_required"] else 0, tid_tr))
+                        if has_tt_m5:
+                            conn.execute("UPDATE training_tracks SET payer = ?, certification_required = ?, certification_status = ?, certification_scope = ?, requirement_scope = ? WHERE id = ?", (t["payer"], 1 if t["certification_required"] is True else 0, c_stat, c_scope, r_scope, tid_tr))
+                        else:
+                            conn.execute("UPDATE training_tracks SET payer = ?, certification_required = ? WHERE id = ?", (t["payer"], 1 if t["certification_required"] is True else 0, tid_tr))
                 else:
-                    cur_tr = conn.execute(
-                        "INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (project_id, skey, t["skill"], 0 if (has_active or created_new_version) else 1, t["payer"], 1 if t["certification_required"] else 0, now),
-                    )
+                    if has_tt_m5:
+                        cur_tr = conn.execute(
+                            "INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, certification_status, certification_scope, requirement_scope, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (project_id, skey, t["skill"], 0 if (has_active or created_new_version) else (1 if t.get("required") is True else 0), t["payer"], 1 if t["certification_required"] is True else 0, c_stat, c_scope, r_scope, now),
+                        )
+                    else:
+                        cur_tr = conn.execute(
+                            "INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (project_id, skey, t["skill"], 0 if (has_active or created_new_version) else 1, t["payer"], 1 if t["certification_required"] is True else 0, now),
+                        )
                     tid_tr = int(cur_tr.lastrowid)
                 track_id_by_skill[t["skill"].casefold()] = tid_tr
-                conn.execute(
-                    "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'PROPOSED')",
-                    (target_pv_id, tid_tr, t["payer"], 1 if t["certification_required"] else 0),
-                )
+                if has_tr_m5:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, certification_status, certification_scope, requirement_scope, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'PROPOSED')",
+                        (target_pv_id, tid_tr, t["payer"], 1 if t["certification_required"] is True else 0, c_stat, c_scope, r_scope),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'PROPOSED')",
+                        (target_pv_id, tid_tr, t["payer"], 1 if t["certification_required"] is True else 0),
+                    )
 
             for sa in alloc["selected_allocations"]:
                 tid_tr = track_id_by_skill.get(str(sa["skill"]).casefold())
@@ -1585,7 +1764,13 @@ class RelayOrchestrator:
             "lumen": {"project_id": proj_b["id"], "plan_status": plan_b["status"] if plan_b else "UNKNOWN"},
         }
 
-    def run_sample_day(self, project_id: int, day_number: int) -> Dict[str, Any]:
+    def run_sample_day(
+        self,
+        project_id: int,
+        day_number: int,
+        *,
+        progress_callback: Optional[Callable[[str, int, str], None]] = None,
+    ) -> Dict[str, Any]:
         spec = next((d for d in SAMPLE_PACK_MANIFEST["days"] if d["day"] == int(day_number)), None)
         if not spec:
             return {"ok": False, "error": f"Invalid sample day {day_number} (expected 1..5)."}
@@ -1605,6 +1790,7 @@ class RelayOrchestrator:
             files=files,
             day_label=spec["label"],
             job_id=jid,
+            progress_callback=progress_callback,
         )
         if res.get("ok"):
             self.finish_job(jid, "COMPLETED", result={"run_id": res["run_id"], "status": res["status"]})
