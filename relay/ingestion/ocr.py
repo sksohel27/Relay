@@ -123,9 +123,9 @@ def compute_cer_wer(reference: str, hypothesis: str) -> Dict[str, float]:
 def render_pdf_page_to_png(pdf_bytes: bytes, page_index: int, dpi: int = 200) -> Optional[bytes]:
     """Render a single PDF page sequentially using PyMuPDF and release pixmap immediately."""
     try:
-        import fitz  # type: ignore
+        import pymupdf  # type: ignore
 
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         try:
             page = doc.load_page(page_index)
             pix = page.get_pixmap(dpi=dpi, alpha=False)
@@ -179,16 +179,16 @@ def _downscale_image_bytes(image_bytes: bytes, max_dim: int = 1280) -> Optional[
     except Exception:
         pass
     try:
-        import fitz  # type: ignore
+        import pymupdf  # type: ignore
 
-        pix = fitz.Pixmap(image_bytes)
+        pix = pymupdf.Pixmap(image_bytes)
         try:
             scale = min(1.0, max_dim / max(1, pix.width, pix.height))
             if scale >= 0.95:
                 return None
             nw = max(64, int(pix.width * scale))
             nh = max(64, int(pix.height * scale))
-            doc = fitz.open()
+            doc = pymupdf.open()
             try:
                 page = doc.new_page(width=nw, height=nh)
                 page.insert_image(page.rect, stream=image_bytes)

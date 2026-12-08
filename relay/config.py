@@ -421,7 +421,7 @@ def load_dotenv_file(env_path: Path | None = None, *, override: bool = False) ->
             # Skip blank KEY= placeholders (e.g., copied from .env.example) so code defaults stay intact
             if val == "" and not override:
                 continue
-            if override or key not in os.environ:
+            if override or key not in os.environ or not is_explicit_os_env(key):
                 os.environ[key] = val
                 _DOTENV_SET_KEYS.add(key)
                 _DOTENV_VALUES[key] = val
@@ -637,7 +637,7 @@ def detect_hardware() -> Dict[str, Any]:
         "ollama_installed": shutil.which("ollama") is not None,
         "tesseract_binary": shutil.which("tesseract") is not None,
         "tesseract_installed": shutil.which("tesseract") is not None,
-        "pymupdf_installed": _has_module("fitz"),
+        "pymupdf_installed": _has_module("pymupdf"),
         "fastapi_installed": _has_module("fastapi"),
         "pydantic_installed": _has_module("pydantic"),
         "psutil_installed": _has_module("psutil"),

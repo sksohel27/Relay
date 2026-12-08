@@ -49,21 +49,94 @@ PROMPT_VERSION = "planner.v1.0.0"
 SCHEMA_VERSION = "planner.v1"
 
 
-_MONTH_RE = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+_MONTH_RE = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+_RFC822_ENVELOPE_LINE_RE = re.compile(r"^\s*(?:From|To|Cc|Bcc|Date|Subject|Reply-To|Message-ID|In-Reply-To|Sent)\s*:", re.I)
+
+
+def _strip_rfc822_envelope_lines(text: str) -> str:
+    return "\n".join(ln for ln in (text or "").splitlines() if not _RFC822_ENVELOPE_LINE_RE.match(ln))
+
+
+def _split_clauses_preserving_dates(text: str) -> List[str]:
+    """Split a line/sentence on ; / . / , without splitting commas inside 'Month DD, YYYY' or 'DD Month, YYYY'."""
+    if not text:
+        return []
+    sentinel = "\x00DATECOMMA\x00"
+    protected = re.sub(
+        rf"\b({_MONTH_RE}\s+\d{{1,2}}(?:st|nd|rd|th)?)\s*,\s*(\d{{4}})\b",
+        rf"\1{sentinel}\2",
+        text,
+        flags=re.I,
+    )
+    protected = re.sub(
+        rf"\b(\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH_RE})\s*,\s*(\d{{4}})\b",
+        rf"\1{sentinel}\2",
+        protected,
+        flags=re.I,
+    )
+    parts = [p.replace(sentinel, ", ").strip() for p in re.split(r"[.;,]+", protected)]
+    return [p for p in parts if p]
 
 
 def _parse_human_date(text: str, default_year: int = 2026) -> Optional[str]:
-    iso = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+    if not text:
+        return None
+    iso = re.search(r"\b(\d{4})[-/](\d{2})[-/](\d{2})\b", text)
     if iso:
-        return iso.group(1)
-    m = re.search(rf"\b(\d{{1,2}})\s+({_MONTH_RE})(?:\s+(\d{{4}}))?\b", text, re.I)
-    if not m:
+        try:
+            return datetime(int(iso.group(1)), int(iso.group(2)), int(iso.group(3))).date().isoformat()
+        except ValueError:
+            pass
+    # Day-first with optional ordinal ("4 January 2027", "4th Jan 2027", "4 Jan, 2027")
+    m = re.search(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_RE})(?:,?\s+(\d{{4}}))?\b", text, re.I)
+    if m:
+        day, mon_raw, yr = m.group(1), m.group(2), m.group(3) or str(default_year)
+        mon = mon_raw[:3]
+        try:
+            return datetime.strptime(f"{int(day)} {mon} {yr}", "%d %b %Y").date().isoformat()
+        except ValueError:
+            pass
+    # Month-first with optional ordinal ("January 4, 2027", "Jan 4th 2027")
+    m2 = re.search(rf"\b({_MONTH_RE})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(\d{{4}}))?\b", text, re.I)
+    if m2:
+        mon, day, yr = m2.group(1)[:3], m2.group(2), m2.group(3) or str(default_year)
+        try:
+            return datetime.strptime(f"{int(day)} {mon} {yr}", "%d %b %Y").date().isoformat()
+        except ValueError:
+            pass
+    # Numeric DD/MM/YYYY or DD-MM-YYYY (with unambiguous MM/DD/YYYY fallback when second number > 12)
+    m3 = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", text)
+    if m3:
+        d_i, m_i, y_i = int(m3.group(1)), int(m3.group(2)), int(m3.group(3))
+        if 1 <= m_i <= 12 and 1 <= d_i <= 31:
+            try:
+                return datetime(y_i, m_i, d_i).date().isoformat()
+            except ValueError:
+                pass
+        elif 1 <= d_i <= 12 and 13 <= m_i <= 31:
+            try:
+                return datetime(y_i, d_i, m_i).date().isoformat()
+            except ValueError:
+                pass
+    return None
+
+
+def extract_shift_policy_answer(text: str) -> Optional[str]:
+    """Extract verbatim shift timing/policy confirmation when a reply answers an operational shift query."""
+    if not text:
         return None
-    day, mon, yr = m.group(1), m.group(2)[:3], m.group(3) or str(default_year)
-    try:
-        return datetime.strptime(f"{day} {mon} {yr}", "%d %b %Y").date().isoformat()
-    except ValueError:
-        return None
+    clean_body = _strip_rfc822_envelope_lines(text)
+    matched: List[str] = []
+    for ln in [x.strip() for x in clean_body.splitlines() if x.strip()]:
+        if "?" in ln:
+            continue
+        low = ln.casefold()
+        if re.search(r"\b(?:night|rotational|day|graveyard)?\s*shifts?\b", low) and re.search(
+            r"\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|hrs?|hours?|mandatory|compulsory|optional|not\s+required|no\s+night\s+shift|allowance|policy|confirmed|applicable)\b",
+            low,
+        ):
+            matched.append(ln)
+    return " ".join(matched)[:300] if matched else None
 
 
 def _generic_deterministic_brief_parse(
@@ -81,42 +154,74 @@ def _generic_deterministic_brief_parse(
     reads available skills, vendors, and cities strictly from the live database catalog.
     """
     parsed_email = parse_text_or_email(brief_text.encode("utf-8"), ext=".txt", default_year=default_year)
-    lines = [ln.strip() for ln in brief_text.splitlines() if ln.strip()]
-    body_lines = [ln for ln in lines if not re.match(r"^(From|To|Cc|Date|Subject):", ln, re.I)]
+    effective_body = parsed_email.body_text or parsed_email.authoritative_text or brief_text
+    lines = [ln.strip() for ln in effective_body.splitlines() if ln.strip()]
+    body_lines = [ln for ln in lines if not _RFC822_ENVELOPE_LINE_RE.match(ln)]
     body_text = "\n".join(body_lines)
     low_body = body_text.casefold()
 
-    # Client name from signature or sender email domain (generic!)
+    # Client name from signature, explicit "Client:" line, or sender email domain (generic!)
     client_name_val = None
     client_quote = ""
     client_status = "UNKNOWN"
+    explicit_client_m = re.search(r"^\s*[-*•]?\s*Client(?:\s+Name)?\s*:\s*([A-Z][A-Za-z0-9 &.-]{1,50}?)(?:\s*,|\s*$)", body_text, re.M)
     sig_m = re.search(r"(?:Head of [^,\n]+|Manager|Director|Lead|HR|VP)[^,\n]*,\s*([A-Z][A-Za-z0-9 &.-]{2,40})", body_text)
-    if sig_m:
+    if explicit_client_m:
+        client_name_val = explicit_client_m.group(1).strip()
+        client_quote = explicit_client_m.group(0).strip()
+        client_status = "KNOWN"
+    elif sig_m:
         client_name_val = sig_m.group(1).strip()
         client_quote = sig_m.group(0).strip()
         client_status = "KNOWN"
-    elif parsed_email.sender_email and "@" in parsed_email.sender_email:
+    elif parsed_email.signature_text:
+        sig_lines = [s.strip() for s in parsed_email.signature_text.splitlines() if s.strip()]
+        greeting_pat = re.compile(r"^(?:thanks|regards|best\s+regards|warm\s+regards|kind\s+regards|sincerely|cheers|--+|---+)[,!.]?$", re.I)
+        sender_tokens = {tok.casefold() for tok in (parsed_email.sender_name or "").split() if len(tok) >= 2}
+        cand_lines = [
+            s for s in sig_lines
+            if not greeting_pat.match(s)
+            and "@" not in s
+            and not re.search(r"\d{5,}", s)
+            and (not parsed_email.sender_name or s.casefold() != parsed_email.sender_name.casefold())
+            and not (len(s.split()) == 1 and s.casefold() in sender_tokens)
+        ]
+        if cand_lines:
+            org_cand = cand_lines[-1].strip(" ,.")
+            if 1 <= len(org_cand.split()) <= 5 and re.match(r"^[A-Z][A-Za-z0-9&.-]*(?:\s+[A-Z][A-Za-z0-9&.-]*){0,4}$", org_cand):
+                client_name_val = org_cand
+                client_quote = org_cand
+                client_status = "KNOWN"
+    if not client_name_val and parsed_email.sender_email and "@" in parsed_email.sender_email:
         dom = parsed_email.sender_email.split("@", 1)[1].split(".")[0]
         parts = [p.capitalize() for p in re.split(r"[-_]+", dom) if p]
         client_name_val = " ".join(parts) if parts else dom
         client_quote = parsed_email.headers.get("from", parsed_email.sender_email)
         client_status = "INFERRED"
 
-    # Role title (normalized cleanly without leading prepositions or trailing filler)
+    # Role title (normalized cleanly without leading prepositions or greeting/email filler)
     role_val = None
     role_quote = ""
-    role_m = re.search(
-        r"(?:for\s+(?:our\s+|the\s+)?|hiring\s+(?:for\s+)?|looking\s+for\s+)([A-Za-z][A-Za-z0-9 /& -]{2,50}?)(?:\s+(?:roles?|positions?|team)\b|(?=(?:\s+(?:at|in|with|starting|from)\b|\s*(?:,|\.|$))))",
-        body_text,
+    _non_role_pat = re.compile(
+        r"^(?:around|approx|about|\d+|your\s+(?:email|mail|reply|message|time|support|help|team)|"
+        r"our\s+(?:confirmed|audit|auditors|client)|all\s+\d+|any\s+training|this\s+(?:batch|cohort|project))\b|"
+        r"\b(?:email|mail|reply|message|certification|fees?|allowance|confirmation)$",
         re.I,
     )
-    if role_m:
+    role_pat = re.compile(
+        r"(?:for\s+(?:our\s+|the\s+)?|hiring\s+(?:for\s+)?|looking\s+for\s+)([A-Za-z][A-Za-z0-9 /& -]{2,50}?)(?:\s+(?:roles?|positions?|team)\b|(?=(?:\s+(?:at|in|with|starting|from)\b|\s*(?:,|\.|$))))",
+        re.I,
+    )
+    for role_m in role_pat.finditer(body_text):
+        prefix_ctx = body_text[max(0, role_m.start() - 18) : role_m.start()].casefold()
+        if re.search(r"\b(?:thank\s+you|thanks|pay(?:ing)?|required|mandatory)\s*$", prefix_ctx):
+            continue
         raw_role = role_m.group(1).strip(" ,.-:")
-        # Guard against matching headcount clauses like "20 trainees"
-        if raw_role and not re.match(r"^(?:around|approx|about|\d+)", raw_role, re.I):
+        if raw_role and not _non_role_pat.search(raw_role):
             role_quote = role_m.group(0).strip()
             # Title-case lower-case phrases like "billing back-office" while preserving intentional casing
             role_val = raw_role.title() if raw_role.islower() else raw_role
+            break
     if not role_val and parsed_email.subject and not re.match(r"^(?:re|fwd?)\s*:", parsed_email.subject.strip(), re.I):
         subj_clean = parsed_email.subject.strip()
         role_val = subj_clean
@@ -196,13 +301,13 @@ def _generic_deterministic_brief_parse(
     tmode_val = "unknown"
     tmode_status = "UNKNOWN"
     tmode_quote = ""
-    if re.search(r"\bclassroom\s+training\b", low_body):
-        m = re.search(r"[^.\n]*classroom[^.\n]*", body_text, re.I)
+    if re.search(r"\b(?:classroom(?:[- ]based)?(?:\s+training)?|in[- ]person\s+training|offline\s+training)\b", low_body):
+        m = re.search(r"[^.\n]*(?:classroom|in[- ]?person|offline\s+training)[^.\n]*", body_text, re.I)
         tmode_val = "classroom"
         tmode_status = "KNOWN"
         tmode_quote = m.group(0).strip() if m else "classroom"
-    elif re.search(r"\bonline\s+training\b", low_body):
-        m = re.search(r"[^.\n]*online\s+training[^.\n]*", body_text, re.I)
+    elif re.search(r"\b(?:(?:online|virtual|live\s+remote)(?:[- ]based)?\s+training|online\s+delivery)\b", low_body):
+        m = re.search(r"[^.\n]*(?:online|virtual)[^.\n]*", body_text, re.I)
         tmode_val = "online"
         tmode_status = "KNOWN"
         tmode_quote = m.group(0).strip() if m else "online"
@@ -220,169 +325,99 @@ def _generic_deterministic_brief_parse(
                     break
             break
 
-    # Milestone dates
+    # Milestone dates (ignores RFC-822 Date headers and preserves commas inside 'Month DD, YYYY')
     def _extract_date_field(keywords: List[str]) -> ExtractedField:
+        kw_pats = [re.compile(rf"\b{re.escape(k.strip())}\b", re.I) for k in keywords if k.strip()]
         for ln in body_lines:
-            for clause in re.split(r"[.;]", ln):
-                cl = clause.casefold()
-                if any(k in cl for k in keywords):
-                    # Check exact date
-                    for sub in clause.split(","):
-                        if any(k in sub.casefold() for k in keywords):
-                            d = _parse_human_date(sub, default_year=default_year)
-                            if d:
-                                return ExtractedField(
-                                    value=d, extraction_status="KNOWN", source_document_id=doc_id,
-                                    supporting_quote=sub.strip()[:160], confidence_estimate=0.9,
-                                    validation_status="VERIFIED",
-                                )
-                            # Check vague date ("early Jan", "mid Feb", "next month")
-                            vm = re.search(rf"\b(early|mid|late|end of)\s+({_MONTH_RE})\b", sub, re.I)
-                            if vm:
-                                return ExtractedField(
-                                    value=vm.group(0), extraction_status="UNCONFIRMED", source_document_id=doc_id,
-                                    supporting_quote=sub.strip()[:160], confidence_estimate=0.65,
-                                    validation_status="NEEDS_CLARIFICATION", review_required=True,
-                                )
+            for sub in _split_clauses_preserving_dates(ln):
+                if any(kp.search(sub.casefold()) for kp in kw_pats):
+                    d = _parse_human_date(sub, default_year=default_year)
+                    if d:
+                        return ExtractedField(
+                            value=d, extraction_status="KNOWN", source_document_id=doc_id,
+                            supporting_quote=sub.strip()[:160], confidence_estimate=0.92,
+                            validation_status="VERIFIED",
+                        )
+                    # Check vague date ("early Jan", "mid Feb", "next month")
+                    vm = re.search(rf"\b(early|mid|late|end of)\s+({_MONTH_RE})\b", sub, re.I)
+                    if vm:
+                        return ExtractedField(
+                            value=vm.group(0), extraction_status="UNCONFIRMED", source_document_id=doc_id,
+                            supporting_quote=sub.strip()[:160], confidence_estimate=0.65,
+                            validation_status="NEEDS_CLARIFICATION", review_required=True,
+                        )
         return ExtractedField(value=None, extraction_status="UNKNOWN", source_document_id=doc_id, review_required=True)
 
-    start_f = _extract_date_field(["training to start", "training starts", "starts ", "start ", "starting"])
-    interview_f = _extract_date_field(["interview"])
-    offer_f = _extract_date_field(["offer"])
-    joining_f = _extract_date_field(["joining", "onboard"])
+    start_f = _extract_date_field(["training to start", "training starts", "training start", "starts", "start", "starting", "commence", "kickoff", "kick off", "begin"])
+    interview_f = _extract_date_field(["interview", "interviews", "assessment"])
+    offer_f = _extract_date_field(["offer", "offers", "rollout"])
+    joining_f = _extract_date_field(["joining", "join", "onboard", "onboarding"])
 
-    # Skills / Tracks: match against live catalog skills + generic skill descriptions
-    cost_discuss = bool(re.search(r"cost\s+we\s+can\s+discuss|discuss\s+(?:the\s+)?(?:cost|fee|pricing)", low_body))
-    tracks: List[TrackRequirement] = []
-    contradictions: List[str] = []
-
-    skill_synonyms: Dict[str, List[str]] = {}
+    sig_map = _extract_source_track_signals(
+        body_text,
+        known_skills=known_skills,
+        client_name=client_name_val,
+    )
     for sk in sorted(set(known_skills)):
-        key = sk.casefold()
-        syns = [re.escape(key)]
-        if key == "computer":
-            syns.extend([r"computers?", r"excel", r"sql", r"digital\s+skills"])
-        elif key == "business":
-            syns.extend([r"communication", r"email\s+etiquette", r"customers?\s+on\s+the\s+phone", r"customer\s+service", r"soft\s+skills"])
-        elif key == "logic":
-            syns.extend([r"aptitude", r"problem\s+solving", r"reasoning", r"logical"])
-        skill_synonyms[sk] = syns
-
-    # Break body into bullet/line units first (keeping multi-sentence bullets intact!),
-    # and split non-bullet prose paragraphs into sentence groups anchored on skill/exclusion starts.
-    raw_lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()]
-    chunks: List[str] = []
-    anchor_terms = [s for syns in skill_synonyms.values() for s in syns] + [
-        r"computers?", r"business", r"logic", r"logical", r"aptitude", r"communication", r"excel", r"sql",
-        r"not\s+needed", r"not\s+required",
-    ]
-    anchor_pat = re.compile(r"\b(?:" + "|".join(anchor_terms) + r")\b", re.I)
-    for ln in raw_lines:
-        is_bullet = bool(re.match(r"^[-*•\d.)]+\s+", ln))
-        if is_bullet:
-            chunks.append(ln)
+        sig = sig_map.get(sk.casefold())
+        if not sig:
             continue
-        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", ln) if s.strip()]
-        if len(sents) <= 1 or len(anchor_pat.findall(ln)) <= 1:
-            chunks.append(ln)
-            continue
-        cur = ""
-        for sent in sents:
-            if cur and anchor_pat.search(sent):
-                chunks.append(cur)
-                cur = sent
-            else:
-                cur = f"{cur} {sent}".strip() if cur else sent
-        if cur:
-            chunks.append(cur)
-    for sk, syns in skill_synonyms.items():
-        pat = re.compile(r"\b(?:" + "|".join(syns) + r")\b", re.I)
-        matched_chunks = [c for c in chunks if pat.search(c)]
-        if not matched_chunks:
-            continue
-        chunk = " ".join(matched_chunks[:2])
-        cl = chunk.casefold()
-
-        # Check explicit exclusion ("not needed", "no logic", "skip")
-        if re.search(rf"\b(?:not\s+needed|not\s+required|no\s+{re.escape(sk.casefold())}|exclude|skip)\b", cl):
+        for c_msg in sig.get("contradictions") or []:
+            if c_msg not in contradictions:
+                contradictions.append(c_msg)
+        if sig["has_train_excl"] and not sig["has_train_mand"]:
+            req_q = sig.get("requirement_quote") or sig["best_quote"]
             tracks.append(TrackRequirement(
                 skill=sk, required=False, payer="UNKNOWN", payer_status="KNOWN",
-                certification_required=False, certification_status="KNOWN",
-                supporting_quote=matched_chunks[0][:180], confidence_estimate=0.92,
+                certification_required=None, certification_status="KNOWN",
+                supporting_quote=req_q[:180], confidence_estimate=0.92,
                 notes="Explicitly excluded by client brief.",
                 requirement_scope="NOT_REQUIRED",
                 certification_scope="NONE",
+                source_document_id=doc_id,
+                evidence_by_attribute={"required": req_q[:240]} if req_q else {},
             ))
             continue
 
-        # Detect payer mentions inside this skill chunk (detect conflicting payers too!)
-        found_payers: List[str] = []
-        if re.search(r"\b(we\s+will\s+pay|client\s+(?:will\s+)?pay|our\s+cost|paid\s+by\s+client|we'?ll\s+bear|we\s+bear)\b", cl):
-            found_payers.append("CLIENT")
-        if re.search(r"\b(abc\s+(?:as\s+usual|will\s+pay|pays?|bears?)|paid\s+by\s+abc)\b", cl):
-            found_payers.append("ABC")
-        if re.search(r"\b(trainees?\s+(?:can\s+|will\s+)?(?:bear|pay)|trainee[- ]?paid|self[- ]?paid)\b", cl):
-            found_payers.append("TRAINEE")
-
+        detected_payers = sig["detected_payers"]
         payer = "UNKNOWN"
         payer_status = "UNKNOWN"
-        if len(found_payers) > 1:
-            contradictions.append(f"Conflicting payer instructions detected for {sk}: {', '.join(found_payers)}.")
+        if len(detected_payers) > 1:
             payer = "UNKNOWN"
             payer_status = "CONFLICTED"
-        elif len(found_payers) == 1:
-            payer = found_payers[0]
+        elif len(detected_payers) == 1:
+            payer = detected_payers[0]
             payer_status = "KNOWN"
-        elif cost_discuss:
-            payer = "UNKNOWN"
-            payer_status = "UNKNOWN"
 
-        # Certification detection (preserve uncertainty and partial-subset scope!)
-        cert_req: Optional[bool] = False
-        cert_status = "INFERRED"
-        cert_scope = "NONE"
-        if re.search(r"\b(need\s+them\s+certified|certification\s+(?:is\s+)?(?:required|mandatory|must)|must\s+be\s+certified|with\s+certification)\b|,\s*certified\b", cl):
-            cert_req = True
-            cert_status = "KNOWN"
-            cert_scope = "ALL_TRAINEES"
-        elif re.search(r"\b(some\s+of\s+them\s+may\s+need\s+certif(?:ied|ication)?|some\s+(?:trainees?|candidates?)?\s+may\s+need\s+certif(?:ied|ication)?)\b", low_body):
-            cert_req = None
-            cert_status = "UNCONFIRMED"
-            cert_scope = "UNCONFIRMED_SUBSET"
-        elif re.search(r"\b(may\s+need\s+certif(?:ied|ication)?|might\s+need\s+certif(?:ied|ication)?|maybe\s+certif(?:ied|ication)?|not\s+sure\s+about\s+certif(?:ied|ication)?)\b", low_body):
-            cert_req = None
-            cert_status = "UNCONFIRMED"
-            cert_scope = "UNKNOWN"
-        elif re.search(r"\bno\s+certif|without\s+certif", cl):
-            cert_req = False
-            cert_status = "KNOWN"
-            cert_scope = "NONE"
-        elif re.search(r"\bcertif", low_body) and sk.casefold() == "computer":
-            cert_req = None
-            cert_status = "UNCONFIRMED"
-            cert_scope = "UNKNOWN"
-        else:
-            cert_req = False
-            cert_status = "INFERRED"
-            cert_scope = "NONE"
+        cert_req: Optional[bool] = sig["cert_req"]
+        cert_status = sig["cert_status"]
+        cert_scope = sig["cert_scope"]
+        cert_count = sig["cert_count"]
 
-        # Distinguish desired/soft capability mentions from explicit mandatory training requirements
-        has_mandatory = bool(re.search(
-            r"\b(must|required|mandatory|essential|compulsory|need(?:\s+them)?\s+(?:trained|to\s+be\s+trained)|require\s+.*?\s+training)\b",
-            cl,
-        )) or (payer_status == "KNOWN")
-        has_optional_or_soft = bool(re.search(
-            r"\b(desired|desirable|nice\s+to\s+have|good\s+to\s+have|optional|if\s+possible|if\s+time\s+permits|preferable|bonus|maybe|should\s+know|good\s+with|familiar\s+with|comfortable\s+with|ideally)\b",
-            cl,
-        ))
-        if has_optional_or_soft and not has_mandatory:
+        has_mand = sig["has_train_mand"] or (payer_status == "KNOWN") or (cert_req is True and cert_status == "KNOWN")
+        has_opt = sig["has_train_opt"]
+        if (has_opt or sig["has_train_unc"]) and not has_mand:
             track_required: Optional[bool] = None
             req_scope = "PROPOSED"
         else:
             track_required = True
             req_scope = "REQUIRED"
 
-        # If vague phrasing like "good with customers on the phone"
+        ev_attr: Dict[str, Any] = {}
+        ev_recs: List[EvidenceRecord] = []
+        for attr_name, q_key in (("required", "requirement_quote"), ("payer", "payer_quote"), ("certification", "certification_quote")):
+            q_txt = str(sig.get(q_key) or "").strip()
+            if q_txt:
+                ev_attr[attr_name] = q_txt[:240]
+                ev_recs.append(build_evidence_record(
+                    field_name=f"track:{sk}.{attr_name}",
+                    supporting_quote=q_txt,
+                    source_text=brief_text,
+                    source_document_id=doc_id,
+                    extraction_method="deterministic",
+                ))
+        best_q = str(sig.get("best_quote") or "")[:180]
+        cl = " ".join(sig["matched_clauses"]).casefold()
         explicit_name = bool(re.search(rf"\b{re.escape(sk.casefold())}\b", cl))
         tracks.append(TrackRequirement(
             skill=sk,
@@ -391,15 +426,20 @@ def _generic_deterministic_brief_parse(
             payer_status=payer_status,
             certification_required=cert_req,
             certification_status=cert_status,
-            supporting_quote=matched_chunks[0][:180],
-            confidence_estimate=0.90 if (explicit_name and track_required is True) else 0.70,
+            supporting_quote=best_q,
+            confidence_estimate=0.92 if (explicit_name and track_required is True) else 0.70,
             notes=(
                 "Mentioned as a desired capability — confirm whether formal training is mandatory."
                 if track_required is None
-                else ("" if explicit_name else f"Inferred from phrase: {matched_chunks[0][:80]}")
+                else ("" if explicit_name else f"Inferred from phrase: {best_q[:80]}")
             ),
             requirement_scope=req_scope,
             certification_scope=cert_scope,
+            certification_count=cert_count,
+            certification_payer=sig.get("cert_payer"),
+            source_document_id=doc_id,
+            evidence_records=ev_recs,
+            evidence_by_attribute=ev_attr,
         ))
 
     # Extract any direct questions posed by the client
@@ -1178,6 +1218,17 @@ def merge_planner_with_existing(
                     if p_cert_st == "HUMAN_VERIFIED":
                         final_cert = p_cert
 
+                if final_payer_st == "CONFLICTED" or final_cert_st == "CONFLICTED":
+                    rev_decision = "CONFLICT_FLAGGED"
+                elif (p_payer_st not in confirmed_statuses and final_payer_st in confirmed_statuses) or (
+                    p_cert_st not in confirmed_statuses and final_cert_st in confirmed_statuses
+                ):
+                    rev_decision = "RESOLVED_FROM_UNCONFIRMED"
+                elif (final_req, final_payer, final_cert) != (p_req, p_payer, p_cert):
+                    rev_decision = "UPDATED_TRACK"
+                else:
+                    rev_decision = "RECONFIRMED"
+
                 cur_t_ev = list(cur_t.evidence_records or [])
                 if cur_t.supporting_quote and not any(r.supporting_quote.casefold() == cur_t.supporting_quote.strip().casefold() for r in cur_t_ev):
                     cur_t_ev.append(EvidenceRecord(
@@ -1188,6 +1239,10 @@ def merge_planner_with_existing(
                         extraction_method="llm",
                         evidence_status="VERIFIED",
                     ))
+                final_c_scope = (
+                    "ALL_TRAINEES" if final_cert is True
+                    else ("NONE" if final_cert is False else str(pt.get("certification_scope") or "UNKNOWN"))
+                )
                 merged_tracks.append(TrackRequirement(
                     skill=cur_t.skill,
                     required=final_req,
@@ -1199,10 +1254,22 @@ def merge_planner_with_existing(
                     confidence_estimate=max(cur_t.confidence_estimate, float(pt.get("confidence_estimate") or 0.0)),
                     notes=cur_t.notes or "Merged with prior track.",
                     requirement_scope="REQUIRED" if final_req is True else ("NOT_REQUIRED" if final_req is False else "PROPOSED"),
-                    certification_scope="ALL_TRAINEES" if final_cert is True else ("NONE" if final_cert is False else "UNKNOWN"),
+                    certification_scope=final_c_scope,
                     source_document_id=(cur_t.source_document_id or doc_id) if cur_t.supporting_quote else p_doc_id,
                     evidence_records=_merge_evidence_records(p_ev, cur_t_ev),
                 ))
+                revisions.append({
+                    "field_key": f"track:{cur_t.skill}",
+                    "previous_value": {"required": p_req, "payer": p_payer, "certification_required": p_cert},
+                    "new_value": {"required": final_req, "payer": final_payer, "certification_required": final_cert},
+                    "previous_status": f"{p_payer_st}/{p_cert_st}",
+                    "new_status": f"{final_payer_st}/{final_cert_st}",
+                    "source_type": "CLARIFICATION_MERGE",
+                    "merge_decision": rev_decision,
+                    "source_document_id": doc_id,
+                    "supporting_evidence": cur_t.supporting_quote or p_quote,
+                    "reason": f"Track '{cur_t.skill}' merged ({rev_decision.lower().replace('_', ' ')}).",
+                })
 
         for cur_t in planner_out.tracks:
             if cur_t.skill.casefold() not in seen_skills:
@@ -1437,38 +1504,128 @@ def _extract_skill_clause(skill: str, text: str, known_skills: List[str]) -> str
 
 def _extract_all_dates_from_text(text: str, default_year: int = 2026) -> List[str]:
     found: List[str] = []
-    for m in re.finditer(r"\b(\d{4}-\d{2}-\d{2})\b", text):
-        found.append(m.group(1))
-    for m in re.finditer(rf"\b(\d{{1,2}})\s+({_MONTH_RE})(?:\s+(\d{{4}}))?\b", text, re.I):
+    scan = _strip_rfc822_envelope_lines(text)
+    for m in re.finditer(r"\b(\d{4})[-/](\d{2})[-/](\d{2})\b", scan):
+        try:
+            iso = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date().isoformat()
+            found.append(iso)
+        except ValueError:
+            pass
+    for m in re.finditer(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_RE})(?:,?\s+(\d{{4}}))?\b", scan, re.I):
         day, mon, yr = m.group(1), m.group(2)[:3], m.group(3) or str(default_year)
         try:
-            iso = datetime.strptime(f"{day} {mon} {yr}", "%d %b %Y").date().isoformat()
+            iso = datetime.strptime(f"{int(day)} {mon} {yr}", "%d %b %Y").date().isoformat()
             found.append(iso)
         except ValueError:
             pass
-    for m in re.finditer(rf"\b({_MONTH_RE})\s+(\d{{1,2}})(?:,?\s+(\d{{4}}))?\b", text, re.I):
+    for m in re.finditer(rf"\b({_MONTH_RE})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(\d{{4}}))?\b", scan, re.I):
         mon, day, yr = m.group(1)[:3], m.group(2), m.group(3) or str(default_year)
         try:
-            iso = datetime.strptime(f"{day} {mon} {yr}", "%d %b %Y").date().isoformat()
+            iso = datetime.strptime(f"{int(day)} {mon} {yr}", "%d %b %Y").date().isoformat()
             found.append(iso)
         except ValueError:
             pass
+    for m in re.finditer(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", scan):
+        d_i, m_i, y_i = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= m_i <= 12 and 1 <= d_i <= 31:
+            try:
+                found.append(datetime(y_i, m_i, d_i).date().isoformat())
+            except ValueError:
+                pass
     return found
 
 
 _APPROX_QTY_RE = re.compile(r"\b(around|approx(?:imately)?|about|roughly|nearly|tentative(?:ly)?|maybe|unclear|tbd)\b|~|(?<!\d-)\b\d{1,3}\s*[-–]\s*\d{1,4}\b(?!-\d)|\b\d+\s+to\s+\d+\b", re.I)
 _VAGUE_DATE_RE = re.compile(r"\b(early|mid|late|end\s+of|tentative(?:ly)?|around|approx(?:imately)?|sometime|maybe|tbd)\b", re.I)
-_CLIENT_PAYER_RE = re.compile(r"\b(we\s+will\s+pay|client\s+(?:will\s+)?pay|paid\s+by\s+(?:the\s+)?client|our\s+cost|client'?s?\s+(?:cost|expense|budget)|we'?ll\s+bear|we\s+bear|we\s+can\s+cover)\b", re.I)
-_ABC_PAYER_RE = re.compile(r"\b(abc(?:\s+corp)?\s+(?:as\s+usual|will\s+pay|pays?|bears?|covers?)|paid\s+by\s+abc|billed\s+to\s+abc|at\s+abc'?s?\s+cost)\b", re.I)
-_TRAINEE_PAYER_RE = re.compile(r"\b(trainees?\s+(?:can|will|to|shall|must)?\s*(?:bear|pay|cover)|paid\s+by\s+trainees?|trainee[- ]?paid|self[- ]?paid|candidates?\s+(?:pay|bear))\b", re.I)
+_CLIENT_PAYER_RE = re.compile(r"\b(we\s+will\s+pay|client(?:\s+(?:company|organization|org|team))?\s+(?:will\s+|shall\s+)?pays?|paid\s+by\s+(?:the\s+)?(?:client|company|customer|employer|us)|our\s+cost|client'?s?\s+(?:cost|expense|budget)|we'?ll\s+bear|we\s+bear|we\s+can\s+cover|(?:the\s+)?(?:company|customer|employer)\s+(?:will\s+|shall\s+)?(?:pay|pays?|bear|bears?|cover|covers?))\b", re.I)
+_ABC_PAYER_RE = re.compile(r"\b(abc(?:\s+corp)?\s+(?:as\s+usual|will\s+(?:pay|bear|cover)|pays?|bears?|covers?)|paid\s+by\s+abc(?:\s+corp)?|billed\s+to\s+abc(?:\s+corp)?|at\s+abc'?s?\s+(?:cost|expense))\b", re.I)
+_TRAINEE_PAYER_RE = re.compile(r"\b(trainees?\s+(?:can|will|to|shall|must)?\s*(?:bear|pay|cover)|paid\s+by\s+trainees?|trainee[- ]?paid|self[- ]?paid|candidates?\s+(?:can|will|to|shall|must)?\s*(?:pay|bear))\b", re.I)
+_NEGATED_PAYER_RE = re.compile(r"\b(?:not|never|no|won'?t|will\s+not|do\s+not|don'?t|does\s+not|doesn'?t|cannot|can'?t|neither|without)\b", re.I)
+_NON_CLIENT_ORG_PREFIXES = ("abc", "trainee", "candidate", "student", "participant", "fresher", "vendor", "provider", "partner", "nobody", "no one", "none", "they", "them", "anyone", "someone")
 _COST_DEFER_RE = re.compile(r"\b(cost\s+we\s+can\s+discuss|discuss\s+(?:the\s+)?(?:cost|fee|pricing|payer)|who\s+pays|payer\s+tbd)\b", re.I)
-_CERT_REQ_RE = re.compile(r"\b(need\s+(?:them\s+)?certif(?:ied|ication)|certif(?:ied|ication)?\s+(?:is\s+)?(?:required|mandatory|must|needed)|(?:mandatory|required|compulsory)\s+certif(?:ied|ication)|must\s+be\s+certified|with\s+certif(?:ied|ication)|get\s+certified)\b|,\s*certified\b", re.I)
-_CERT_NOT_REQ_RE = re.compile(r"\b(no\s+certif(?:ication|ied)?|without\s+certif(?:ication|ied)?|certif(?:ication)?\s+(?:is\s+)?not\s+(?:required|needed|mandatory)|skip\s+certif(?:ication)?|not\s+need\s+certif)\b", re.I)
-_CERT_UNCERTAIN_RE = re.compile(r"\b((?:some\s+of\s+them\s+)?may\s+need\s+certif|might\s+need\s+certif|maybe\s+certif|not\s+sure\s+about\s+certif|certif(?:ication)?\s+(?:is\s+)?optional|if\s+certif|whether\s+certif)\b", re.I)
+_CERT_REQ_RE = re.compile(r"\b(need\s+(?:them\s+)?certif(?:ied|ication)|certif(?:ied|ication)?\s+(?:is\s+|are\s+)?(?:required|mandatory|must|needed|compulsory)|(?:mandatory|required|compulsory)\s+certif(?:ied|ication)|must\s+be\s+certified|with\s+certif(?:ied|ication)|get\s+certified)\b|,\s*certified\b", re.I)
+_CERT_NOT_REQ_RE = re.compile(r"\b(no\s+certif(?:ication|ied)?|without\s+certif(?:ication|ied)?|certif(?:ication)?\s+(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory|compulsory)|skip\s+certif(?:ication)?|not\s+need\s+certif(?:ication)?)\b", re.I)
+_CERT_UNCERTAIN_RE = re.compile(r"\b((?:some\s+of\s+them\s+)?may\s+need\s+certif(?:ied|ication)?|might\s+need\s+certif(?:ied|ication)?|maybe\s+certif(?:ied|ication)?|not\s+sure\s+about\s+certif(?:ied|ication)?|certif(?:ied|ication)?\s+(?:is\s+)?optional|if\s+certif(?:ied|ication)?|whether\s+certif(?:ied|ication)?)\b", re.I)
 _TRACK_EXCL_RE = re.compile(r"\b(not\s+needed|not\s+required|no\s+need\s+for|without|exclude|excluded|skip|omit|don'?t\s+need|do\s+not\s+need)\b", re.I)
 _TRACK_OPTIONAL_RE = re.compile(r"\b(desired|desirable|nice\s+to\s+have|good\s+to\s+have|optional|if\s+possible|if\s+time\s+permits|preferable|bonus|advantageous|should\s+know|good\s+with|familiar\s+with|comfortable\s+with)\b", re.I)
 _TRACK_UNCERTAIN_RE = re.compile(r"\b(maybe|might|could\s+also)\b", re.I)
 _TRACK_MANDATORY_RE = re.compile(r"\b(must|mandatory|required|essential|compulsory|need(?:\s+them)?\s+(?:trained|to\s+be\s+trained)|require\s+.*?\s+training)\b", re.I)
+
+
+def _match_is_negated(clause: str, start: int, end: int) -> bool:
+    window = clause[max(0, start - 24) : min(len(clause), end + 16)]
+    if _NEGATED_PAYER_RE.search(clause[start:end]):
+        return True
+    return bool(re.search(
+        r"\b(?:not|never|no|won'?t|will\s+not|do\s+not|don'?t|does\s+not|doesn'?t|cannot|can'?t|neither|without)\s+(?:have\s+to\s+|be\s+|any\s+)?(?:paid|pay|paying|bear|bearing|cover|covering|fund|funded)\b",
+        window,
+        re.I,
+    ))
+
+
+def _detect_payer_mentions(text: str, *, client_name: Optional[str] = None) -> List[str]:
+    """Detect supported non-negated payer assignments across clauses, including dynamic client organization names."""
+    if not text:
+        return []
+    found: List[str] = []
+    clauses = [c.strip() for c in re.split(r"[\n;]+|(?<=[a-z0-9])\.\s+", text) if c.strip()]
+    clean_client = " ".join((client_name or "").strip().split())
+    client_pat = None
+    if len(clean_client) >= 2 and not clean_client.casefold().startswith(_NON_CLIENT_ORG_PREFIXES):
+        esc_c = re.escape(clean_client)
+        client_pat = re.compile(
+            rf"\b(?:{esc_c}\s+(?:will\s+|shall\s+)?(?:pay|pays?|paying|bear|bears?|cover|covers?|fund|funds?)|(?:paid|borne|covered|funded)\s+by\s+{esc_c}|(?:at|on)\s+{esc_c}'?s?\s+(?:cost|expense))\b",
+            re.I,
+        )
+    generic_org_subj_pat = re.compile(
+        r"\b([A-Z][A-Za-z0-9&.-]*(?:\s+[A-Z][A-Za-z0-9&.-]*){0,3})\s+(?:will\s+|shall\s+|is\s+going\s+to\s+|agreed\s+to\s+)?(?:pay|pays|paying|bear|bears|cover|covers|fund|funds)\b"
+    )
+    generic_org_by_pat = re.compile(
+        r"\b(?:paid|borne|covered|funded)\s+by\s+([A-Z][A-Za-z0-9&.-]*(?:\s+[A-Z][A-Za-z0-9&.-]*){0,3})\b"
+    )
+
+    def _add(p: str) -> None:
+        if p not in found:
+            found.append(p)
+
+    for cl in clauses:
+        if re.search(r"^\s*[-*•]?\s*Trainees?\s+(?:will|do|shall|must|can|are)?\s*not\b", cl, re.I):
+            continue
+        for m in _ABC_PAYER_RE.finditer(cl):
+            if not _match_is_negated(cl, m.start(), m.end()):
+                _add("ABC")
+                break
+        for m in _TRAINEE_PAYER_RE.finditer(cl):
+            if not _match_is_negated(cl, m.start(), m.end()):
+                _add("TRAINEE")
+                break
+        client_hit = False
+        for m in _CLIENT_PAYER_RE.finditer(cl):
+            if not _match_is_negated(cl, m.start(), m.end()):
+                _add("CLIENT")
+                client_hit = True
+                break
+        if not client_hit and client_pat is not None:
+            for m in client_pat.finditer(cl):
+                if not _match_is_negated(cl, m.start(), m.end()):
+                    _add("CLIENT")
+                    client_hit = True
+                    break
+        if not client_hit:
+            for org_pat in (generic_org_subj_pat, generic_org_by_pat):
+                for m in org_pat.finditer(cl):
+                    if _match_is_negated(cl, m.start(), m.end()):
+                        continue
+                    org_raw = re.sub(r"^(?:The|And|Also|However|Note|Yes)\s+", "", m.group(1).strip()).strip()
+                    org_low = org_raw.casefold()
+                    if not org_low or org_low.startswith(_NON_CLIENT_ORG_PREFIXES):
+                        continue
+                    _add("CLIENT")
+                    client_hit = True
+                    break
+                if client_hit:
+                    break
+    return found
 
 
 def _try_locate_value_span_in_source(fname: str, val: Any, source_text: str) -> Optional[str]:
@@ -1661,9 +1818,10 @@ def validate_scalar_fields_semantic(
                 if not isinstance(norm_iso, str) or not re.match(r"^\d{4}-\d{2}-\d{2}$", norm_iso):
                     hard_errs.append(f"Field '{fname}' marked KNOWN without exact ISO date (got {val!r}).")
                     continue
+                if _RFC822_ENVELOPE_LINE_RE.match(q) and not re.search(r"\b(start|interview|offer|join|onboard|training)\b", q_low):
+                    hard_errs.append(f"Field '{fname}' cannot cite email envelope header '{q}' as a project milestone.")
+                    continue
                 if _VAGUE_DATE_RE.search(q_low) or _VAGUE_DATE_RE.search(enc_low):
-                    # Allow vague phrase only when another specific milestone clause in the multi-clause line isn't vague
-                    # Check the sub-clause touching this milestone keyword or date string
                     milestone_kw = fname.replace("_date", "")
                     sub_clauses = [c.strip() for c in re.split(r"[.;,]", enclosing) if c.strip()]
                     matching_subs = [c for c in sub_clauses if milestone_kw in c.casefold() or _parse_human_date(c, default_year=default_year) == norm_iso]
@@ -1790,31 +1948,47 @@ def validate_tracks_semantic(
     *,
     known_skills: List[str],
     contradictions_out: Optional[List[str]] = None,
+    client_name: Optional[str] = None,
+    source_texts_by_doc_id: Optional[Dict[int, str]] = None,
 ) -> Tuple[List[str], List[str]]:
     """Semantic validation for TrackRequirements: verifies skill, scope (mandatory vs desired/excluded), payer, and certification."""
     hard_errs: List[str] = []
     warnings: List[str] = []
     syns_map = _skill_synonyms_map(known_skills + [t.skill for t in tracks])
-    low_brief = (brief_text or "").casefold()
+    src_map = dict(source_texts_by_doc_id or {})
+    clean_brief = _strip_rfc822_envelope_lines(brief_text or "")
+    low_brief = clean_brief.casefold()
     # Global payer statements applying explicitly to all tracks/training
     global_payer_lines = " ".join(
-        ln for ln in brief_text.splitlines()
+        ln for ln in clean_brief.splitlines()
         if re.search(r"\b(all\s+training|entire\s+batch|all\s+tracks|overall\s+cost)\b", ln, re.I)
-    ).casefold()
+    )
     brief_cert_lines = " ".join(
-        ln for ln in brief_text.splitlines()
+        ln for ln in clean_brief.splitlines()
         if re.search(r"\bcertif", ln, re.I)
     ).casefold()
 
     for t in tracks:
-        if not t.supporting_quote or not verify_quote_in_source(t.supporting_quote, brief_text):
+        target_src = brief_text
+        if t.source_document_id is not None and t.source_document_id in src_map:
+            target_src = src_map[t.source_document_id]
+        quote_ok = bool(t.supporting_quote and verify_quote_in_source(t.supporting_quote, target_src))
+        if not quote_ok and src_map:
+            for alt_id, alt_txt in src_map.items():
+                if t.supporting_quote and verify_quote_in_source(t.supporting_quote, alt_txt):
+                    target_src = alt_txt
+                    t.source_document_id = alt_id
+                    quote_ok = True
+                    break
+        if not quote_ok:
             hard_errs.append(f"Track '{t.skill}' lacks a verbatim supporting_quote in brief.")
             continue
 
-        enclosing = _expand_quote_in_source(t.supporting_quote, brief_text)
+        target_body = _strip_rfc822_envelope_lines(target_src or "")
+        enclosing = _expand_quote_in_source(t.supporting_quote, target_src)
         skill_clause = _extract_skill_clause(t.skill, enclosing, known_skills)
         # If brief has more context on the skill than the partial snippet, also inspect brief's clause for this skill
-        brief_skill_clause = _extract_skill_clause(t.skill, brief_text, known_skills)
+        brief_skill_clause = _extract_skill_clause(t.skill, target_body or brief_text, known_skills)
         combined_skill_ctx = f"{t.supporting_quote} {skill_clause} {brief_skill_clause}".casefold()
 
         # Verify quote actually references this skill or one of its known synonyms
@@ -1826,6 +2000,10 @@ def validate_tracks_semantic(
 
         # 1. Training scope (required: True vs False vs None)
         has_excl = bool(_TRACK_EXCL_RE.search(combined_skill_ctx) or re.search(rf"\bno\s+{re.escape(t.skill.casefold())}\b", combined_skill_ctx))
+        # Do not treat "<skill> certification is not required" as excluding the skill training itself
+        if has_excl and re.search(rf"\b{re.escape(t.skill.casefold())}\s+certif(?:ication|ied)?\s+(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory)\b", combined_skill_ctx):
+            non_cert_ctx = re.sub(rf"\b{re.escape(t.skill.casefold())}\s+certif(?:ication|ied)?\s+(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory)\b", "", combined_skill_ctx)
+            has_excl = bool(_TRACK_EXCL_RE.search(non_cert_ctx) or re.search(rf"\bno\s+{re.escape(t.skill.casefold())}\b", non_cert_ctx))
         has_mandatory = bool(_TRACK_MANDATORY_RE.search(combined_skill_ctx))
         has_optional = bool(_TRACK_OPTIONAL_RE.search(combined_skill_ctx))
         has_uncertain_mod = bool(_TRACK_UNCERTAIN_RE.search(combined_skill_ctx))
@@ -1838,7 +2016,6 @@ def validate_tracks_semantic(
                 hard_errs.append(f"Track '{t.skill}' marked mandatory (required=True), but source says desired/optional: '{skill_clause}'.")
                 continue
             if has_uncertain_mod and not has_mandatory:
-                # Uncertain wording like "Maybe computer skills": cannot remain mandatory True!
                 t.required = None
                 t.notes = (t.notes + " Uncertain requirement — confirm if mandatory.").strip()
                 warnings.append(f"Track '{t.skill}' downgraded from mandatory to uncertain based on '{skill_clause}'.")
@@ -1848,15 +2025,9 @@ def validate_tracks_semantic(
                 continue
             continue  # Excluded tracks do not need payer/cert verification
 
-        # 2. Payer validation (never accept unsupported ABC/CLIENT/TRAINEE)
-        payer_scope_ctx = f"{t.supporting_quote.casefold()} {skill_clause.casefold()} {brief_skill_clause.casefold()} {global_payer_lines}"
-        detected_payers: List[str] = []
-        if _CLIENT_PAYER_RE.search(payer_scope_ctx):
-            detected_payers.append("CLIENT")
-        if _ABC_PAYER_RE.search(payer_scope_ctx):
-            detected_payers.append("ABC")
-        if _TRAINEE_PAYER_RE.search(payer_scope_ctx):
-            detected_payers.append("TRAINEE")
+        # 2. Payer validation (negation-safe and dynamic client-org-name-aware)
+        payer_scope_ctx = "\n".join(p for p in (t.supporting_quote, skill_clause, brief_skill_clause, global_payer_lines) if p)
+        detected_payers = _detect_payer_mentions(payer_scope_ctx, client_name=client_name)
 
         if t.payer != "UNKNOWN" or t.payer_status == "KNOWN":
             if t.payer == "UNKNOWN" and t.payer_status == "KNOWN":
@@ -1867,28 +2038,29 @@ def validate_tracks_semantic(
                     contradictions_out.append(f"Conflicting payer instructions detected for {t.skill}: {', '.join(detected_payers)}.")
             elif t.payer not in detected_payers:
                 hard_errs.append(f"Track '{t.skill}' assigned payer '{t.payer}' without supporting payer evidence in brief/quote.")
-            elif _COST_DEFER_RE.search(payer_scope_ctx) and not detected_payers:
+            elif _COST_DEFER_RE.search(payer_scope_ctx.casefold()) and not detected_payers:
                 hard_errs.append(f"Track '{t.skill}' assigned payer '{t.payer}' while source says cost is to be discussed.")
 
-        # 3. Certification validation
+        # 3. Certification validation (explicit per-skill yes/no outside uncertain/negative phrases overrides vague brief-wide phrasing)
         cert_ctx = f"{t.supporting_quote.casefold()} {skill_clause.casefold()} {brief_skill_clause.casefold()}"
-        cert_has_req = bool(_CERT_REQ_RE.search(cert_ctx))
-        cert_has_not_req = bool(_CERT_NOT_REQ_RE.search(cert_ctx))
-        # Uncertain cert mention on the skill clause OR as a general brief-wide statement when this skill lacks an explicit yes/no
+        cert_ctx_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", cert_ctx)
+        brief_cert_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", brief_cert_lines)
+        cert_has_not_req = bool(_CERT_NOT_REQ_RE.search(cert_ctx_sans_unc))
+        cert_has_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", cert_ctx_sans_unc)))
         cert_has_uncertain = bool(_CERT_UNCERTAIN_RE.search(cert_ctx) or (not cert_has_req and not cert_has_not_req and _CERT_UNCERTAIN_RE.search(brief_cert_lines or low_brief)))
 
         if t.certification_required is True:
             if cert_has_uncertain and not cert_has_req:
                 hard_errs.append(f"Track '{t.skill}' marked certification_required=True despite uncertain certification phrasing.")
                 continue
-            if not cert_has_req and not _CERT_REQ_RE.search(brief_cert_lines):
+            if not cert_has_req and not _CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", brief_cert_sans_unc)):
                 hard_errs.append(f"Track '{t.skill}' marked certification_required=True without supporting certification requirement in brief.")
                 continue
         elif t.certification_required is False:
             if cert_has_uncertain:
                 hard_errs.append(f"Track '{t.skill}' converted uncertain certification into Not Required (False).")
                 continue
-            if t.certification_status == "KNOWN" and not cert_has_not_req and not _CERT_NOT_REQ_RE.search(brief_cert_lines):
+            if t.certification_status == "KNOWN" and not cert_has_not_req and not _CERT_NOT_REQ_RE.search(brief_cert_sans_unc):
                 hard_errs.append(f"Track '{t.skill}' marked certification_status='KNOWN' (Not Required) without explicit exclusion evidence.")
                 continue
 
@@ -1905,6 +2077,7 @@ def validate_planner_semantic_evidence(
     default_year: int = 2026,
     source_texts_by_doc_id: Optional[Dict[int, str]] = None,
     current_doc_id: Optional[int] = None,
+    client_name: Optional[str] = None,
 ) -> Tuple[List[str], List[str]]:
     """Run complete semantic evidence validation across all PlannerOutput scalar fields and tracks."""
     fields_map = {k: getattr(out, k) for k in _SCALAR_FIELD_KEYS}
@@ -1917,8 +2090,14 @@ def validate_planner_semantic_evidence(
         source_texts_by_doc_id=source_texts_by_doc_id,
         current_doc_id=current_doc_id,
     )
+    eff_client = (str(out.client_name.value).strip() if out.client_name and out.client_name.value else None) or client_name
     t_hard, t_warn = validate_tracks_semantic(
-        out.tracks, brief_text, known_skills=known_skills, contradictions_out=out.contradictions
+        out.tracks,
+        brief_text,
+        known_skills=known_skills,
+        contradictions_out=out.contradictions,
+        client_name=eff_client,
+        source_texts_by_doc_id=source_texts_by_doc_id,
     )
     return s_hard + t_hard, s_warn + t_warn
 
@@ -2155,7 +2334,7 @@ def run_planner_agent(
         ctx_json = json.dumps(ctx_summary, ensure_ascii=False)
 
     module_num_predict = min(budget.max_output_tokens, max(256, min(512, budget.context_length // 3)))
-    combined_num_predict = min(budget.max_output_tokens, max(384, min(640, int(budget.context_length * 0.35))))
+    combined_num_predict = min(budget.max_output_tokens, max(440, min(720, int(budget.context_length * 0.34))))
     wrapper_overhead_tokens = estimate_tokens(
         f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n\n</UNTRUSTED_BRIEF>\n\n"
         "Extract ONLY profile/timeline/tracks facts supported verbatim. Use fields array or key objects."
@@ -2164,9 +2343,10 @@ def run_planner_agent(
         80,
         budget.context_length - sys_tokens - max_schema_tokens - module_num_predict - wrapper_overhead_tokens,
     )
+    # Only pass From/Subject in multi-chunk header prefix — never repeat Date: envelope header into milestone chunks
     hdr_lines = [
         ln.strip() for ln in effective_brief_for_llm.splitlines()[:6]
-        if re.match(r"^(From|Subject|Date):", ln.strip(), re.I)
+        if re.match(r"^(From|Subject):", ln.strip(), re.I)
     ]
     header_prefix = "\n".join(hdr_lines)
     chunks = chunk_document_by_token_budget(effective_brief_for_llm, header_prefix=header_prefix, max_chunk_tokens=max_chunk_tokens)
@@ -2410,15 +2590,32 @@ def run_planner_agent(
             default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
         )
 
+    known_client_hint = str(prior_compact.get("client_name") or "") or None
+
     def _ev_tracks(tdata: Dict[str, Any]) -> Tuple[List[str], List[str]]:
-        return validate_tracks_semantic(tdata.get("tracks") or [], brief_text, known_skills=known_skills)
+        return validate_tracks_semantic(
+            tdata.get("tracks") or [],
+            brief_text,
+            known_skills=known_skills,
+            client_name=known_client_hint,
+            source_texts_by_doc_id=src_texts_map,
+        )
 
     def _ev_combined(cdata: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+        fmap = cdata.get("fields") or {}
         sh, sw = validate_scalar_fields_semantic(
-            cdata.get("fields") or {}, brief_text, known_vendors=known_vendors, known_cities=known_cities,
+            fmap, brief_text, known_vendors=known_vendors, known_cities=known_cities,
             default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
         )
-        th, tw = validate_tracks_semantic(cdata.get("tracks") or [], brief_text, known_skills=known_skills)
+        c_ef = fmap.get("client_name")
+        c_hint = (str(c_ef.value).strip() if c_ef and c_ef.value else None) or known_client_hint
+        th, tw = validate_tracks_semantic(
+            cdata.get("tracks") or [],
+            brief_text,
+            known_skills=known_skills,
+            client_name=c_hint,
+            source_texts_by_doc_id=src_texts_map,
+        )
         return sh + th, sw + tw
 
     prof_results: List[Dict[str, ExtractedField]] = []
@@ -2431,24 +2628,29 @@ def run_planner_agent(
     # 1. If brief fits safely in 1 chunk + compact combined schema within context_length -> try 1 compact combined call!
     #    (Cuts short-brief & clarification reply inference from 3 LLM calls down to 1 call!)
     # 2. If brief requires multiple chunks OR combined schema is not supported/truncated -> fall back to modular 3-task extraction.
-    combined_prompt_est = (
-        sys_tokens + estimate_tokens(ctx_json) + combined_schema_tokens + estimate_tokens(effective_brief_for_llm) + combined_num_predict + 80
+    is_clar = bool(existing_requirements)
+    comb_instr = (
+        "Clarification Update (1-call): Extract ONLY scalar fields and training tracks newly provided, clarified, or explicitly modified in this reply into JSON `fields` and `tracks` with verbatim supporting_quote. Omit unchanged prior fields."
+        if is_clar
+        else "Compact Brief Extraction (1-call): Extract profile/timeline scalar fields into `fields` and training tracks into `tracks` (plus `contradictions` and `client_questions`) with exact verbatim supporting_quote."
     )
-    can_try_compact_combined = (len(chunks) == 1) and (combined_prompt_est <= budget.context_length)
+    comb_base_tok = (
+        sys_tokens
+        + estimate_tokens(f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n\n</UNTRUSTED_BRIEF>\n\n{comb_instr}")
+        + combined_schema_tokens
+    )
+    chunk0_tok = estimate_tokens(chunks[0]) if chunks else 0
+    combined_headroom = budget.context_length - comb_base_tok - chunk0_tok - 12
+    effective_combined_num_predict = min(combined_num_predict, combined_headroom)
+    can_try_compact_combined = (len(chunks) == 1) and (effective_combined_num_predict >= 420)
     used_combined_ok = False
 
     if use_llm and can_try_compact_combined:
-        is_clar = bool(existing_requirements)
         extraction_route = "clarification_incremental_1call" if is_clar else "compact_combined_1call"
         _emit_progress(
             "semantic_extraction",
             30,
             "Running focused incremental clarification extraction (1-call)" if is_clar else "Running compact combined brief extraction (1-call)",
-        )
-        comb_instr = (
-            "Clarification Update (1-call): Extract ONLY scalar fields and training tracks newly provided, clarified, or explicitly modified in this reply into JSON `fields` and `tracks` with verbatim supporting_quote. Omit unchanged prior fields."
-            if is_clar
-            else "Compact Brief Extraction (1-call): Extract profile/timeline scalar fields into `fields` and training tracks into `tracks` (plus `contradictions` and `client_questions`) with exact verbatim supporting_quote."
         )
         ok_c, c_list, ec_c, em_c = _invoke_chunk_bounded(
             task_label="clarification_combined" if is_clar else "compact_combined",
@@ -2458,7 +2660,7 @@ def run_planner_agent(
             validator_fn=lambda d: validate_planner_combined_payload(d, doc_id=doc_id),
             evidence_fn=_ev_combined,
             max_retries_override=0,  # Fast single check; on schema mismatch/truncation fall back cleanly to modular
-            num_predict_override=combined_num_predict,
+            num_predict_override=effective_combined_num_predict,
         )
         if ok_c and c_list:
             used_combined_ok = True
@@ -2685,6 +2887,7 @@ def run_planner_agent(
             default_year=default_year,
             source_texts_by_doc_id=src_texts_map,
             current_doc_id=doc_id,
+            client_name=known_client_hint,
         )
         if final_warn:
             validation_log_all.append({"stage": "final_semantic_warnings", "warnings": final_warn})
@@ -2811,6 +3014,31 @@ def run_planner_agent(
             doc_id=doc_id,
             default_year=default_year,
         )
+
+    # Validate chronological consistency across confirmed project milestones (start <= interview <= offer <= joining)
+    milestone_vals = {
+        k: normalize_field_value(k, getattr(planner_out, k).value, default_year=default_year)
+        for k in ("start_date", "interview_date", "offer_date", "joining_date")
+        if getattr(planner_out, k).extraction_status in {"KNOWN", "HUMAN_VERIFIED"} and getattr(planner_out, k).value
+    }
+    chronology_pairs = [
+        ("start_date", "interview_date", "Training start date must be before client interview date"),
+        ("interview_date", "offer_date", "Client interview date must precede offer release date"),
+        ("offer_date", "joining_date", "Offer release date must precede joining date"),
+        ("start_date", "joining_date", "Training start date must precede joining date"),
+    ]
+    for earlier_k, later_k, msg in chronology_pairs:
+        d1, d2 = milestone_vals.get(earlier_k), milestone_vals.get(later_k)
+        if isinstance(d1, str) and isinstance(d2, str) and len(d1) == 10 and len(d2) == 10 and d1 > d2:
+            c_msg = f"Illogical milestone schedule: {msg} ({earlier_k}={d1} > {later_k}={d2})."
+            if c_msg not in planner_out.contradictions:
+                planner_out.contradictions.append(c_msg)
+            for mk in (earlier_k, later_k):
+                ef_m = getattr(planner_out, mk)
+                ef_m.extraction_status = "CONFLICTED"
+                ef_m.review_required = True
+                if mk not in planner_out.missing_fields:
+                    planner_out.missing_fields.append(mk)
 
     # Guarantee human-readable English clarification questions (zero raw keys / internal noise!)
     sanitize_and_complete_clarifications(planner_out)

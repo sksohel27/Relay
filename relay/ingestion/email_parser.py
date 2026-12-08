@@ -42,6 +42,7 @@ class ParsedTextDocument:
     is_gmail_export: bool = False
     subject: Optional[str] = None
     authoritative_text: str = ""
+    body_text: str = ""
     quoted_history_text: str = ""
     signature_text: str = ""
     injection_flags: List[Dict[str, str]] = field(default_factory=list)
@@ -213,6 +214,7 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
         doc = ParsedTextDocument(
             text=text,
             authoritative_text=text,
+            body_text=text,
             injection_flags=scan_prompt_injection(text),
             warnings=warnings,
         )
@@ -298,6 +300,24 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
     if quoted_history_text:
         is_reply = True
 
+    # Build header-free body_text (main body + trailing signature, zero RFC-822 envelope headers or quoted reply chain)
+    body_lines_raw = raw_text.splitlines()
+    b_start = 0
+    if body_lines_raw and re.match(r"^(From|To|Cc|Bcc|Date|Subject|Reply-To):", body_lines_raw[0].strip(), re.I):
+        idx_h = 0
+        while idx_h < len(body_lines_raw) and (
+            re.match(r"^(From|To|Cc|Bcc|Date|Subject|Reply-To|Message-ID|In-Reply-To):", body_lines_raw[idx_h].strip(), re.I)
+            or (idx_h > 0 and body_lines_raw[idx_h].startswith((" ", "\t")))
+        ):
+            idx_h += 1
+        while idx_h < len(body_lines_raw) and not body_lines_raw[idx_h].strip():
+            idx_h += 1
+        b_start = idx_h
+    unquoted_body = "\n".join(body_lines_raw[b_start:])
+    if quoted_history_text and quoted_history_text in unquoted_body:
+        unquoted_body = unquoted_body.split(quoted_history_text, 1)[0]
+    body_text = unquoted_body.strip() or raw_text.strip()
+
     doc = ParsedTextDocument(
         text=raw_text,
         headers=headers,
@@ -316,6 +336,7 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
         is_gmail_export=is_gmail_export,
         subject=subject,
         authoritative_text=authoritative_text,
+        body_text=body_text,
         quoted_history_text=quoted_history_text,
         signature_text=signature_text,
         injection_flags=scan_prompt_injection(raw_text),

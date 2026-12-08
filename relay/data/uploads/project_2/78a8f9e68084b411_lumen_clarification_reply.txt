@@ -1,0 +1,11 @@
+From: Anita Rao <anita@lumenhealth.example.com>
+Subject: Re: freshers for billing team
+
+Hi Vikram,
+1. Exact headcount is 15 trainees.
+2. Work mode is on-site in Bhubaneswar and training mode must be offline/classroom.
+3. Dates: training start 2027-01-05, interview date 2027-01-20, offer date 2027-01-25, joining date 2027-02-01.
+4. Both Computer and Business tracks are mandatory.
+5. Payer: Client pays for Computer training, and ABC pays for Business training.
+6. Certification is not required for Computer, and required for Business.
+7. Shift policy: yes, rotational shifts are fine with candidates.

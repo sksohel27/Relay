@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from relay.agents.drafter import run_drafter_agent
-from relay.agents.planner import compute_plan_readiness, run_planner_agent
+from relay.agents.planner import compute_plan_readiness, extract_shift_policy_answer, run_planner_agent
 from relay.approvals import compute_content_hash
 from relay.config import RelayConfig, SAMPLE_PACK_DIR, default_project_date
 from relay.database import Database, rows_to_dicts, safe_storage_copy, utc_now_iso
@@ -274,6 +274,87 @@ class RelayOrchestrator:
         return {"trainees_total": imported, "rows_in_file": len(rows_batch), "skipped": skipped}
 
     # --- Brief Ingestion & Agent 1 Planning + Clarification ---
+    @staticmethod
+    def _build_verified_clarification_answers(
+        p_out: Any,
+        *,
+        source_text: str = "",
+        headcount_qualification: str = "",
+    ) -> Dict[str, Tuple[bool, str, str]]:
+        """Map canonical field_keys to (is_verified_resolved, answer_text, evidence_text)
+        strictly from persisted post-merge PlannerOutput status and explicit source text."""
+        out: Dict[str, Tuple[bool, str, str]] = {}
+        scalar_keys = (
+            "client_name", "contact_name", "contact_email", "role_title", "location",
+            "headcount", "work_mode", "training_mode_preference", "preferred_vendor",
+            "start_date", "interview_date", "offer_date", "joining_date",
+        )
+        for fk in scalar_keys:
+            ef = getattr(p_out, fk, None)
+            if ef is None:
+                out[fk] = (False, "", "")
+                continue
+            st = str(getattr(ef, "extraction_status", "UNKNOWN") or "UNKNOWN").upper()
+            val = getattr(ef, "value", None)
+            quote = str(getattr(ef, "supporting_quote", "") or "").strip()
+            if fk == "headcount":
+                hq = str(headcount_qualification or "").upper()
+                resolved = (
+                    st in {"KNOWN", "HUMAN_VERIFIED"}
+                    and val is not None
+                    and str(val).isdigit()
+                    and hq not in {"APPROXIMATE", "RANGE", "UNKNOWN", "UNCONFIRMED"}
+                )
+                ans = f"{val} trainees" if resolved else ""
+            else:
+                resolved = st in {"KNOWN", "HUMAN_VERIFIED"} and val not in {None, "", "unknown"}
+                ans = str(val) if resolved else ""
+            out[fk] = (resolved, ans, quote)
+
+        for tr in getattr(p_out, "tracks", []) or []:
+            sk = str(getattr(tr, "skill", "") or "").strip()
+            if not sk:
+                continue
+            sk_l = sk.casefold()
+            quote = str(getattr(tr, "supporting_quote", "") or "").strip()
+            req = getattr(tr, "required", None)
+            if req is False:
+                excl_ans = f"{sk} training not required"
+                out[f"track:{sk_l}"] = (True, excl_ans, quote)
+                out[f"track_required:{sk_l}"] = (True, excl_ans, quote)
+                out[f"payer:{sk_l}"] = (True, excl_ans, quote)
+                out[f"certification:{sk_l}"] = (True, excl_ans, quote)
+                continue
+
+            r_scope = str(getattr(tr, "requirement_scope", "") or "").upper()
+            track_entry = (
+                req is True and r_scope in {"", "REQUIRED"},
+                f"{sk} confirmed mandatory" if (req is True and r_scope in {"", "REQUIRED"}) else "",
+                quote,
+            )
+            out[f"track:{sk_l}"] = track_entry
+            out[f"track_required:{sk_l}"] = track_entry
+            payer = str(getattr(tr, "payer", "UNKNOWN") or "UNKNOWN").upper()
+            payer_st = str(getattr(tr, "payer_status", "") or "").upper()
+            payer_ok = payer in {"ABC", "CLIENT", "TRAINEE"} and payer_st not in {"UNKNOWN", "UNCONFIRMED", "CONFLICTED"}
+            out[f"payer:{sk_l}"] = (payer_ok, f"{payer} pays for {sk}" if payer_ok else "", quote)
+
+            cert_req = getattr(tr, "certification_required", None)
+            cert_st = str(getattr(tr, "certification_status", "") or "").upper()
+            cert_ok = cert_req is not None and cert_st in {"KNOWN", "HUMAN_VERIFIED"}
+            out[f"certification:{sk_l}"] = (
+                cert_ok,
+                ("Certification required" if cert_req else "Certification not required") if cert_ok else "",
+                quote,
+            )
+
+        shift_ans = extract_shift_policy_answer(source_text or "")
+        if shift_ans:
+            out["client_query_shift"] = (True, shift_ans, shift_ans)
+        else:
+            out["client_query_shift"] = (False, "", "")
+        return out
+
     def ingest_brief_and_plan(
         self,
         *,
@@ -286,6 +367,7 @@ class RelayOrchestrator:
         model_override: Optional[str] = None,
         progress_callback: Optional[Callable[[str, int, str], None]] = None,
         use_llm: bool = True,
+        exclude_plan_version_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         def _emit(stage: str, pct: int, msg: str) -> None:
             if progress_callback is not None:
@@ -366,20 +448,33 @@ class RelayOrchestrator:
             client = dict(conn.execute("SELECT * FROM clients WHERE id = ?", (proj["client_id"],)).fetchone())
             existing_reqs: Dict[str, Any] = {}
             if is_clarification_reply:
-                latest_pv = conn.execute(
-                    "SELECT id, summary_json, source_document_id FROM plan_versions WHERE project_id = ? ORDER BY version_number DESC LIMIT 1",
-                    (project_id,),
-                ).fetchone()
+                if exclude_plan_version_id is not None:
+                    latest_pv = conn.execute(
+                        """
+                        SELECT id, summary_json, source_document_id FROM plan_versions
+                        WHERE project_id = ? AND id != ?
+                          AND version_number < COALESCE((SELECT version_number FROM plan_versions WHERE id = ?), 999999)
+                        ORDER BY version_number DESC LIMIT 1
+                        """,
+                        (project_id, exclude_plan_version_id, exclude_plan_version_id),
+                    ).fetchone()
+                else:
+                    latest_pv = conn.execute(
+                        "SELECT id, summary_json, source_document_id FROM plan_versions WHERE project_id = ? ORDER BY version_number DESC LIMIT 1",
+                        (project_id,),
+                    ).fetchone()
                 if latest_pv:
                     prev_rows = conn.execute(
                         "SELECT * FROM client_requirements WHERE project_id = ? AND plan_version_id = ? AND extraction_status IN ('KNOWN','HUMAN_VERIFIED','INFERRED','UNCONFIRMED','CONFLICTED') ORDER BY id ASC",
                         (project_id, latest_pv["id"]),
                     ).fetchall()
-                else:
+                elif exclude_plan_version_id is None:
                     prev_rows = conn.execute(
                         "SELECT * FROM client_requirements WHERE project_id = ? AND extraction_status IN ('KNOWN','HUMAN_VERIFIED','UNCONFIRMED') ORDER BY id ASC",
                         (project_id,),
                     ).fetchall()
+                else:
+                    prev_rows = []
                 prior_doc_ids: set[int] = set()
                 for pr in prev_rows:
                     if pr["source_document_id"] is not None:
@@ -392,13 +487,20 @@ class RelayOrchestrator:
                         "supporting_quote": pr["supporting_quote"] or "",
                         "confidence_estimate": pr["confidence_estimate"],
                     }
-                # Also load prior tracks so clarification replies NEVER wipe previously confirmed tracks/payers!
+                # Also load prior tracks (preserving tri-state cert/requirement_scope from DB columns + summary)
                 prior_tracks: List[Dict[str, Any]] = []
                 if latest_pv:
                     prev_sum = json.loads(latest_pv["summary_json"] or "{}")
                     prev_po_tracks = (prev_sum.get("planner_output") or {}).get("tracks") or []
+                    pvt_cols_p = {r[1] for r in conn.execute("PRAGMA table_info(plan_version_tracks)").fetchall()}
+                    has_pvt_m5_p = {"certification_status", "certification_scope", "requirement_scope"}.issubset(pvt_cols_p)
                     pvt_rows = rows_to_dicts(conn.execute(
-                        "SELECT tt.skill, pvt.payer, pvt.certification_required FROM plan_version_tracks pvt JOIN training_tracks tt ON tt.id = pvt.training_track_id WHERE pvt.plan_version_id = ?",
+                        f"""
+                        SELECT tt.skill, pvt.payer, pvt.certification_required
+                               {", pvt.certification_status, pvt.certification_scope, pvt.requirement_scope" if has_pvt_m5_p else ""}
+                        FROM plan_version_tracks pvt JOIN training_tracks tt ON tt.id = pvt.training_track_id
+                        WHERE pvt.plan_version_id = ?
+                        """,
                         (latest_pv["id"],),
                     ).fetchall())
                     by_sk = {str(t.get("skill", "")).casefold(): t for t in prev_po_tracks if t.get("skill")}
@@ -407,13 +509,21 @@ class RelayOrchestrator:
                         meta_t = by_sk.get(sk_l, {})
                         if meta_t.get("source_document_id") is not None:
                             prior_doc_ids.add(int(meta_t["source_document_id"]))
+                        c_stat = str(meta_t.get("certification_status") or pt.get("certification_status") or "UNKNOWN").upper()
+                        c_scope = str(meta_t.get("certification_scope") or pt.get("certification_scope") or "UNKNOWN").upper()
+                        r_scope = str(meta_t.get("requirement_scope") or pt.get("requirement_scope") or "REQUIRED").upper()
+                        c_req = meta_t.get("certification_required")
+                        if c_req is None and c_stat in {"KNOWN", "HUMAN_VERIFIED"}:
+                            c_req = bool(pt["certification_required"])
                         prior_tracks.append({
                             "skill": pt["skill"],
                             "required": meta_t.get("required", True),
+                            "requirement_scope": r_scope,
                             "payer": pt["payer"],
                             "payer_status": meta_t.get("payer_status", "KNOWN" if str(pt["payer"]).upper() != "UNKNOWN" else "UNKNOWN"),
-                            "certification_required": bool(pt["certification_required"]) if meta_t.get("certification_required") is not None else meta_t.get("certification_required"),
-                            "certification_status": meta_t.get("certification_status", "UNKNOWN"),
+                            "certification_required": c_req,
+                            "certification_status": c_stat,
+                            "certification_scope": c_scope,
                             "supporting_quote": meta_t.get("supporting_quote", ""),
                             "source_location": meta_t.get("source_location", ""),
                             "source_document_id": meta_t.get("source_document_id") or latest_pv["source_document_id"],
@@ -570,17 +680,21 @@ class RelayOrchestrator:
             wm = str(p_out.work_mode.value or "unknown")
             if wm not in {"on_site", "off_site", "hybrid", "unknown"}:
                 wm = "unknown"
+            tmode_clean = str(p_out.training_mode_preference.value or "").strip()
+            if not tmode_clean or tmode_clean.casefold() == "unknown":
+                tmode_clean = None
+            loc_clean = str(p_out.location.value or "").strip() or None
             conn.execute(
                 """
                 UPDATE projects
                 SET location = COALESCE(?, location),
-                    work_mode = ?,
+                    work_mode = CASE WHEN ? != 'unknown' THEN ? ELSE work_mode END,
                     training_mode_preference = COALESCE(?, training_mode_preference),
                     status = CASE WHEN active_plan_version_id IS NULL THEN ? ELSE status END,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (p_out.location.value, wm, p_out.training_mode_preference.value, proj_status, now, project_id),
+                (loc_clean, wm, wm, tmode_clean, proj_status, now, project_id),
             )
 
             pv_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_versions)").fetchall()}
@@ -774,21 +888,50 @@ class RelayOrchestrator:
                         (pv_id, tid_tr, rj["vendor_id"], rj["vendor_batch_id"], "; ".join(rj.get("rejection_reasons", [])), now),
                     )
 
-            # Clarification requests (multi-round)
+            # Clarification requests (multi-round with verified post-merge requirement synchronization)
             cq_cols = {r[1] for r in conn.execute("PRAGMA table_info(clarification_requests)").fetchall()}
             has_cq_ext = "reason" in cq_cols
+            has_cq_ans = {"answer_text", "evidence_text", "answered_by", "updated_at"}.issubset(cq_cols)
             round_no = int(conn.execute("SELECT COALESCE(MAX(round_number), 0) AS m FROM clarification_requests WHERE project_id = ?", (project_id,)).fetchone()["m"]) + (1 if is_clarification_reply else 0)
             round_no = max(1, round_no)
+            verified_answers = self._build_verified_clarification_answers(
+                p_out,
+                source_text=text_content,
+                headcount_qualification=hc_qual,
+            )
+            still_missing = {str(k).casefold() for k in p_out.missing_fields} | {str(q.field_key).casefold() for q in p_out.clarification_questions}
             if is_clarification_reply:
                 open_qs = conn.execute("SELECT id, field_key FROM clarification_requests WHERE project_id = ? AND status IN ('OPEN','SENT')", (project_id,)).fetchall()
-                still_missing = {str(k).casefold() for k in p_out.missing_fields} | {str(q.field_key).casefold() for q in p_out.clarification_questions}
                 for oq in open_qs:
-                    if str(oq["field_key"]).casefold() not in still_missing:
-                        conn.execute("UPDATE clarification_requests SET status = 'ANSWERED' WHERE id = ?", (oq["id"],))
+                    fk_l = str(oq["field_key"]).casefold()
+                    ans_info = verified_answers.get(fk_l)
+                    is_resolved = bool(ans_info and ans_info[0]) and fk_l not in still_missing
+                    if not is_resolved:
+                        continue
+                    ans_txt, ev_txt = ans_info[1], ans_info[2]
+                    if has_cq_ans:
                         conn.execute(
-                            "INSERT INTO clarification_responses (clarification_request_id, source_document_id, response_text, received_at, recorded_by) VALUES (?, ?, ?, ?, 'orchestrator')",
-                            (oq["id"], doc_id, f"Resolved via {filename}", now),
+                            "UPDATE clarification_requests SET status = 'ANSWERED', answer_text = ?, evidence_text = ?, answered_by = ?, updated_at = ? WHERE id = ?",
+                            (ans_txt or f"Resolved via {filename}", ev_txt[:300], f"clarification_reply:{filename}", now, oq["id"]),
                         )
+                    else:
+                        conn.execute("UPDATE clarification_requests SET status = 'ANSWERED' WHERE id = ?", (oq["id"],))
+                    conn.execute(
+                        "INSERT INTO clarification_responses (clarification_request_id, source_document_id, response_text, received_at, recorded_by) VALUES (?, ?, ?, ?, 'orchestrator')",
+                        (oq["id"], doc_id, ans_txt or f"Resolved via {filename}", now),
+                    )
+                # Never allow stale ANSWERED clarifications when merged state still flags that field unresolved/conflicted
+                answered_qs = conn.execute("SELECT id, field_key FROM clarification_requests WHERE project_id = ? AND status = 'ANSWERED'", (project_id,)).fetchall()
+                for aq in answered_qs:
+                    fk_l = str(aq["field_key"]).casefold()
+                    if fk_l in still_missing:
+                        if has_cq_ans:
+                            conn.execute(
+                                "UPDATE clarification_requests SET status = 'OPEN', answer_text = '', evidence_text = '', answered_by = '', updated_at = ? WHERE id = ?",
+                                (now, aq["id"]),
+                            )
+                        else:
+                            conn.execute("UPDATE clarification_requests SET status = 'OPEN' WHERE id = ?", (aq["id"],))
             else:
                 conn.execute("DELETE FROM clarification_requests WHERE project_id = ? AND status = 'OPEN'", (project_id,))
             existing_open_keys = {
@@ -969,6 +1112,7 @@ class RelayOrchestrator:
             use_cache=False,
             model_override=model_override,
             progress_callback=progress_callback,
+            exclude_plan_version_id=plan_version_id,
         )
 
     def apply_manual_requirement_corrections(
@@ -1500,10 +1644,14 @@ class RelayOrchestrator:
                     )
 
             # Reconcile open clarification questions against remaining still_missing fields
+            # (preserve client_query_* questions unless explicitly answered in Clarifications)
             still_set = {k.casefold() for k in still_missing}
             cq_cols = {r[1] for r in conn.execute("PRAGMA table_info(clarification_requests)").fetchall()}
             for oq in conn.execute("SELECT id, field_key FROM clarification_requests WHERE project_id = ? AND status IN ('OPEN','SENT')", (project_id,)).fetchall():
-                if str(oq["field_key"]).casefold() not in still_set:
+                fk_l = str(oq["field_key"]).casefold()
+                if fk_l.startswith("client_query_"):
+                    continue
+                if fk_l not in still_set:
                     if "answer_text" in cq_cols:
                         conn.execute(
                             "UPDATE clarification_requests SET status = 'ANSWERED', answer_text = ?, evidence_text = ?, answered_by = ?, updated_at = ? WHERE id = ?",

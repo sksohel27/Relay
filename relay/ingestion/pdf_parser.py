@@ -1,6 +1,6 @@
 """Page-level native PDF text extractor with quality checks for selective OCR routing.
 
-Uses PyMuPDF (`fitz`) when installed; falls back to a genuine pure-Python PDF stream &
+Uses PyMuPDF (`pymupdf`) when installed; falls back to a genuine pure-Python PDF stream &
 FlateDecode content parser so native PDFs, encrypted PDFs, and corrupted PDFs work reliably
 even in minimal environments.
 """
@@ -88,11 +88,11 @@ def assess_native_text_quality(text: str, *, embedded_image_count: int = 0, imag
 
 
 def _extract_pdf_with_pymupdf(data: bytes, config: RelayConfig) -> Tuple[List[ExtractedPage], Dict[str, Any], Optional[str]]:
-    import fitz  # type: ignore
+    import pymupdf  # type: ignore
 
     pages: List[ExtractedPage] = []
     try:
-        doc = fitz.open(stream=data, filetype="pdf")
+        doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:
         return [], {}, f"Corrupted or unreadable PDF: {exc}"
 
@@ -267,7 +267,7 @@ def _extract_pdf_stdlib(data: bytes, config: RelayConfig) -> Tuple[List[Extracte
 def extract_pdf_pages(data: bytes, config: RelayConfig) -> Tuple[List[ExtractedPage], Dict[str, Any], Optional[str]]:
     """Extract PDF pages independently using PyMuPDF if available, else pure-Python fallback."""
     try:
-        import fitz  # type: ignore  # noqa: F401
+        import pymupdf  # type: ignore  # noqa: F401
         return _extract_pdf_with_pymupdf(data, config)
     except ImportError:
         return _extract_pdf_stdlib(data, config)

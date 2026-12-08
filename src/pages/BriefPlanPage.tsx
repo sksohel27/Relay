@@ -79,6 +79,8 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   const [jobDeduped, setJobDeduped] = useState(false);
   const [lastRetryAction, setLastRetryAction] = useState<(() => void) | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
+  const prevLatestVersionIdRef = useRef<number | null>(null);
+  const prevProjectIdRef = useRef<number>(projectId);
 
   // Manual correction modal state
   const [showEditModal, setShowEditModal] = useState(false);
@@ -98,7 +100,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   // Revision history toggle
   const [showRevisions, setShowRevisions] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (selectLatest = false) => {
     setLoading(true);
     try {
       const res = await relayApi.getBriefPlan(projectId);
@@ -106,8 +108,19 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
       const versions = Array.isArray(res.data?.versions) ? res.data.versions : [];
       if (versions.length > 0) {
         const latest = versions[versions.length - 1];
-        setSelectedVersionId((prev) => (prev && versions.some((v) => v.id === prev) ? prev : latest.id));
+        const projectChanged = prevProjectIdRef.current !== projectId;
+        const newVersionCreated =
+          prevLatestVersionIdRef.current !== null && latest.id !== prevLatestVersionIdRef.current;
+        prevProjectIdRef.current = projectId;
+        prevLatestVersionIdRef.current = latest.id;
+        setSelectedVersionId((prev) =>
+          selectLatest || projectChanged || newVersionCreated || !prev || !versions.some((v) => v.id === prev)
+            ? latest.id
+            : prev,
+        );
       } else {
+        prevProjectIdRef.current = projectId;
+        prevLatestVersionIdRef.current = null;
         setSelectedVersionId(null);
       }
     } catch (e) {
@@ -118,7 +131,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   }, [projectId, onNotify]);
 
   useEffect(() => {
-    void load();
+    void load(true);
   }, [load]);
 
   useEffect(() => {
@@ -142,7 +155,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
           const done = await pollJobUntilDone(running.id, (j) => setActiveJob(j), { signal: ctrl.signal });
           setBusy(false);
           if (done.status === 'COMPLETED') {
-            await load();
+            await load(true);
             onRefreshGlobal();
           }
         }
@@ -191,7 +204,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
       onNotify(
         `Processed ${label} → Plan v${String(res.version_number ?? '')} (${String(res.status ?? '')}, mode: ${String(res.inference_mode ?? 'unknown')}).${sub.deduplicated ? ' (reused job)' : ''}`,
       );
-      await load();
+      await load(true);
       onRefreshGlobal();
     } catch (e) {
       if ((e as Error)?.name !== 'AbortError') {
@@ -224,7 +237,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
         return;
       }
       onNotify('Re-extracted brief without cache and updated plan safely (preserving human edits).');
-      await load();
+      await load(true);
       onRefreshGlobal();
     } catch (e) {
       if ((e as Error)?.name !== 'AbortError') {
@@ -281,7 +294,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
       setAuthorizeAbcThreshold(false);
       setConfirmEnrolmentOnActivation(false);
       onNotify(res.message || 'Plan version approved and activated.');
-      await load();
+      await load(true);
       onRefreshGlobal();
     } catch (e) {
       onNotify((e as Error).message, 'err');
@@ -302,7 +315,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
         reason: `Manual vendor batch selection by ${reviewer.name}`,
       });
       onNotify(res.message || `Updated ${skill} batch allocation.`);
-      await load();
+      await load(true);
       onRefreshGlobal();
     } catch (e) {
       onNotify((e as Error).message, 'err');
@@ -393,7 +406,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
             ? `Created new proposed plan v${res.version_number ?? ''} with your manual corrections (active plan unchanged).`
             : 'Saved manual requirement corrections and re-validated plan.'),
       );
-      await load();
+      await load(true);
       if (res.plan_version_id) setSelectedVersionId(res.plan_version_id);
       onRefreshGlobal();
     } catch (e) {
@@ -439,7 +452,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
       setActiveClarId(null);
       setClarAction(null);
       onNotify(res.message || `Clarification updated (${action}).`);
-      await load();
+      await load(true);
       onRefreshGlobal();
     } catch (e) {
       onNotify((e as Error).message, 'err');
@@ -453,18 +466,26 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   }
 
   const versions = Array.isArray(data?.versions) ? data.versions : [];
-  const selectedPlan = versions.find((v) => v.id === selectedVersionId) || versions[versions.length - 1] || null;
+  const latestPlan = versions.length > 0 ? versions[versions.length - 1] : null;
+  const selectedPlan = versions.find((v) => v.id === selectedVersionId) || latestPlan || null;
+  const isOutdatedPlan = Boolean(
+    selectedPlan && latestPlan && selectedPlan.id !== latestPlan.id && selectedPlan.status !== 'ACTIVE',
+  );
+  const isHistoricalPlan = Boolean(selectedPlan && latestPlan && selectedPlan.id !== latestPlan.id);
   const reqs = (Array.isArray(data?.requirements) ? data.requirements : []).filter(
     (r) => !selectedPlan || r.plan_version_id === selectedPlan.id,
   );
-  const clarList = Array.isArray(data?.clarifications) ? data.clarifications : [];
+  const projectClarifications = Array.isArray(data?.clarifications) ? data.clarifications : [];
+  const clarList = isHistoricalPlan ? [] : projectClarifications;
   const revisions = Array.isArray(data?.revisions) ? data.revisions : [];
   const availableBySkill = data?.available_batches_by_skill || {};
-  const canApprove =
+  const canApprove = Boolean(
     selectedPlan &&
-    selectedPlan.status !== 'ACTIVE' &&
-    selectedPlan.status !== 'SUPERSEDED' &&
-    selectedPlan.status !== 'REJECTED';
+      !isOutdatedPlan &&
+      selectedPlan.status !== 'ACTIVE' &&
+      selectedPlan.status !== 'SUPERSEDED' &&
+      selectedPlan.status !== 'REJECTED',
+  );
 
   const renderTrackAllocationRows = (tr: PlanTrackItem) => {
     const allocs = Array.isArray(tr.allocations) && tr.allocations.length > 0 ? tr.allocations : null;
@@ -680,6 +701,22 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
               </span>
             </div>
           </div>
+
+          {isOutdatedPlan && latestPlan && (
+            <div className="bg-[#FFF8EB] border border-[#F59E0B] rounded px-3 py-2 text-[12px] text-[#92400E] flex flex-wrap items-center justify-between gap-3">
+              <span>
+                Viewing outdated <strong>Plan v{selectedPlan.version_number}</strong>. Newer{' '}
+                <strong>Plan v{latestPlan.version_number}</strong> ({formatStageLabel(latestPlan.status)}) is available.
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedVersionId(latestPlan.id)}
+                className="btn-brand px-3 py-1 text-[12px] rounded cursor-pointer whitespace-nowrap"
+              >
+                Switch to Latest Plan v{latestPlan.version_number}
+              </button>
+            </div>
+          )}
 
           {selectedPlan.readiness && selectedPlan.readiness.overall_readiness && selectedPlan.readiness.overall_readiness !== 'READY_FOR_APPROVAL' && (
             <div className="bg-[#FFF8EB] border border-[#F59E0B] rounded px-3 py-2 text-[12px] text-[#92400E] space-y-1">
@@ -961,11 +998,34 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
       )}
 
       {/* Human-Readable Clarification Questions with Inline Actions */}
-      {clarList.length > 0 && (
+      {isHistoricalPlan && projectClarifications.length > 0 && latestPlan ? (
+        <section className="relay-card p-5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-[15px] font-bold text-[#303030] heading-accent">
+              Clarification Questions (Current Project-Level)
+            </h2>
+            <button
+              type="button"
+              onClick={() => setSelectedVersionId(latestPlan.id)}
+              className="btn-secondary px-3 py-1 text-[12px] rounded cursor-pointer whitespace-nowrap"
+            >
+              View in Latest Plan v{latestPlan.version_number}
+            </button>
+          </div>
+          <p className="text-[12px] text-[#666666]">
+            Clarification questions and answers ({projectClarifications.length}) are stored as current project-level
+            records rather than historical plan snapshots. They are hidden while viewing historical Plan v
+            {selectedPlan?.version_number} so newer answers are not mistaken for historical plan state.
+          </p>
+        </section>
+      ) : clarList.length > 0 ? (
         <section className="relay-card p-5 space-y-3">
-          <h2 className="font-display text-[15px] font-bold text-[#303030] heading-accent">
-            Clarification Questions ({clarList.length})
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-[15px] font-bold text-[#303030] heading-accent">
+              Clarification Questions ({clarList.length})
+            </h2>
+            <span className="text-[11px] text-[#666666]">Current project-level clarification state</span>
+          </div>
           <div className="divide-y divide-[#EEEEEE] text-[13px]">
             {clarList.map((q) => {
               const prose = q.question || q.question_text || `Please confirm ${q.field_key.replace(/_/g, ' ')}.`;
@@ -1103,7 +1163,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
             })}
           </div>
         </section>
-      )}
+      ) : null}
 
       {/* Structured requirements table */}
       <section className="relay-card overflow-hidden">

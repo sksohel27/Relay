@@ -2959,8 +2959,11 @@ class TestCriticalDefectFixesVerification(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            from relay.config import _SETTING_ENV_MAP
+
             # Tier 3 (.env) > Tier 4 (code defaults) on fresh DB
-            clean_env = {k: v for k, v in os.environ.items() if k not in {"TEXT_MODEL", "TEXT_CONTEXT_LENGTH", "HARDWARE_MODE"}}
+            env_blocklist = set(_SETTING_ENV_MAP.values())
+            clean_env = {k: v for k, v in os.environ.items() if k not in env_blocklist}
             clean_env["PYTHONPATH"] = str(ROOT_DIR)
             script = (
                 "import json, sys; from pathlib import Path; "
@@ -6576,13 +6579,418 @@ console.log('FRONTEND_API_RECOVERY_OK');
                 router._executor.shutdown(wait=True)
 
 
+class TestClarificationPipelineAndVersioningFixes(unittest.TestCase):
+    """Comprehensive regression tests for clarification extraction, evidence verification,
+    clarification synchronization, outdated plan version approval guards, and frontend sync."""
+
+    @staticmethod
+    def _lh01_clarification_bytes() -> bytes:
+        return (
+            "From: Anita Rao <anita@lumenhealth.example.com>\n"
+            "To: Vikram Sethi <vikram.sethi@abccorp.example.com>\n"
+            "Date: Thu, 12 Nov 2026 14:30 IST\n"
+            "Subject: Re: Clarification Required — Lumen Health LH-01\n\n"
+            "Hi Vikram,\n\n"
+            "Thank you for your email. Please find our confirmed requirements below:\n\n"
+            "- We require exactly 15 trainees for billing back-office positions in Bhubaneswar.\n"
+            "- Employment will be on-site.\n"
+            "- We prefer classroom-based training in Bhubaneswar.\n"
+            "- Computer and Business training are mandatory for all 15 trainees.\n"
+            "- Logic training is not required.\n"
+            "- Computer certification is mandatory for all 15 trainees.\n"
+            "- Business certification is not required.\n"
+            "- Lumen Health will pay for Computer training and certification.\n"
+            "- ABC Corp will pay for Business training.\n"
+            "- Trainees will not pay any training or certification fees.\n\n"
+            "The confirmed project dates are:\n\n"
+            "- Training start: 4 January 2027\n"
+            "- Interviews: 18 January 2027\n"
+            "- Offers: 22 January 2027\n"
+            "- Joining: 1 February 2027\n\n"
+            "Night shifts are mandatory after joining, from 10 PM to 6 AM. Applicable shift allowances will be provided according to company policy.\n\n"
+            "Please proceed with preparing the training plan.\n\n"
+            "Thanks,\n"
+            "Anita Rao\n"
+            "Lumen Health\n"
+        ).encode("utf-8")
+
+    @staticmethod
+    def _mock_qwen_transport(chat_handler: Any) -> Any:
+        def transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if endpoint == "/api/version":
+                return {"version": "0.6.5"}
+            if endpoint == "/api/tags":
+                return {"models": [{"name": "qwen3:4b", "digest": "sha256:qwen3-4b-test", "size": 2500000000}]}
+            if endpoint == "/api/show":
+                return {"capabilities": ["completion"], "details": {"family": "qwen3"}}
+            if endpoint == "/api/chat":
+                if isinstance(payload, dict) and payload.get("keep_alive") == 0 and not payload.get("messages"):
+                    return {"done": True}
+                return chat_handler(payload, timeout)
+            raise RuntimeError(f"Unexpected endpoint {endpoint}")
+        return transport
+
+    def test_01_lh01_synthetic_clarification_e2e_deterministic_and_1call_qwen(self) -> None:
+        # 1) Deterministic end-to-end verification
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["lumen"]["project_id"])
+
+            r2 = orch.ingest_brief_and_plan(
+                project_id=pid,
+                filename="lh01_clarification.txt",
+                raw_bytes=self._lh01_clarification_bytes(),
+                is_clarification_reply=True,
+                use_llm=False,
+            )
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(r2["version_number"], 2)
+            self.assertEqual(r2["status"], "AWAITING_APPROVAL")
+            self.assertEqual(r2["feasibility_status"], "FEASIBLE")
+            self.assertEqual(r2["headcount_qualification"], "EXACT")
+            self.assertEqual(r2["contradictions"], [])
+            self.assertEqual(r2["readiness"]["overall_readiness"], "READY_FOR_APPROVAL")
+            self.assertEqual(r2["readiness"]["blocking_reasons"], [])
+
+            cmp_data = compare_plan_versions(orch.db, pid)
+            v1, v2 = cmp_data["versions"][0], cmp_data["versions"][1]
+            self.assertEqual(v2["headcount"], 15)
+            self.assertEqual(v2["headcount_status"], "KNOWN")
+            self.assertEqual(v2["start_date"], "2027-01-04")
+            self.assertEqual(v2["interview_date"], "2027-01-18")
+            self.assertEqual(v2["offer_date"], "2027-01-22")
+            self.assertEqual(v2["joining_date"], "2027-02-01")
+
+            tracks_v2 = {t["skill"]: t for t in v2["tracks"]}
+            self.assertEqual(set(tracks_v2.keys()), {"Business", "Computer"})
+            self.assertEqual(tracks_v2["Computer"]["payer"], "CLIENT")
+            self.assertIs(tracks_v2["Computer"]["certification_required"], True)
+            self.assertEqual(tracks_v2["Computer"]["batch_code"], "ES-C-02")
+            self.assertEqual(tracks_v2["Business"]["payer"], "ABC")
+            self.assertIs(tracks_v2["Business"]["certification_required"], False)
+            self.assertEqual(tracks_v2["Business"]["batch_code"], "ES-B-02")
+
+            fc = v2["summary"]["forecast"]
+            self.assertEqual(fc["grand_training_paise"], 9300000)
+            self.assertEqual(fc["grand_certification_paise"], 2250000)
+            self.assertEqual(fc["grand_total_paise"], 11550000)
+            self.assertFalse(fc["abc_exceeds_threshold"])
+
+            with orch.db.read() as conn:
+                reqs_v2 = {
+                    r["field_key"]: json.loads(r["value_json"])
+                    for r in conn.execute("SELECT field_key, value_json FROM client_requirements WHERE plan_version_id = ?", (v2["id"],)).fetchall()
+                }
+                clars = [dict(r) for r in conn.execute("SELECT * FROM clarification_requests WHERE project_id = ?", (pid,)).fetchall()]
+            self.assertEqual(reqs_v2["work_mode"], "on_site")
+            self.assertEqual(reqs_v2["training_mode_preference"], "classroom")
+            self.assertEqual(reqs_v2["client_name"], "Lumen Health")
+            self.assertEqual(len(clars), 13)
+            self.assertTrue(all(c["status"] == "ANSWERED" for c in clars), f"All clarifications must be ANSWERED: {clars}")
+            self.assertTrue(all(str(c["answer_text"]).strip() for c in clars))
+
+            # Outdated v1 activation must be blocked when v2 exists
+            ok_v1, msg_v1, _ = approve_and_activate_plan_version(
+                orch.db,
+                project_id=pid,
+                plan_version_id=int(v1["id"]),
+                reviewer_name="Account Lead",
+                reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=v1["content_hash"],
+            )
+            self.assertFalse(ok_v1)
+            self.assertIn("outdated", msg_v1.lower())
+
+            # Activating v2 succeeds and supersedes v1
+            ok_v2, msg_v2, _ = approve_and_activate_plan_version(
+                orch.db,
+                project_id=pid,
+                plan_version_id=int(v2["id"]),
+                reviewer_name="Account Lead",
+                reviewer_role="ACCOUNT_LEAD",
+                expected_content_hash=v2["content_hash"],
+            )
+            self.assertTrue(ok_v2, msg_v2)
+            cmp_after = compare_plan_versions(orch.db, pid)["versions"]
+            self.assertEqual(cmp_after[0]["status"], "SUPERSEDED")
+            self.assertEqual(cmp_after[1]["status"], "ACTIVE")
+
+        # 2) Mocked local qwen3:4b 1-call incremental clarification path
+        call_count = {"n": 0}
+        with tempfile.TemporaryDirectory() as td:
+            def qwen_chat(_payload: Dict[str, Any], _timeout: int) -> Dict[str, Any]:
+                call_count["n"] += 1
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "fields": [
+                                {"field_key": "client_name", "value": "Lumen Health", "extraction_status": "KNOWN", "supporting_quote": "Lumen Health will pay for Computer training and certification.", "confidence_estimate": 0.98},
+                                {"field_key": "headcount", "value": 15, "extraction_status": "KNOWN", "supporting_quote": "We require exactly 15 trainees for billing back-office positions in Bhubaneswar.", "confidence_estimate": 0.99},
+                                {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "Employment will be on-site.", "confidence_estimate": 0.98},
+                                {"field_key": "training_mode_preference", "value": "classroom", "extraction_status": "KNOWN", "supporting_quote": "We prefer classroom-based training in Bhubaneswar.", "confidence_estimate": 0.98},
+                                {"field_key": "start_date", "value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Training start: 4 January 2027", "confidence_estimate": 0.98},
+                                {"field_key": "interview_date", "value": "2027-01-18", "extraction_status": "KNOWN", "supporting_quote": "Interviews: 18 January 2027", "confidence_estimate": 0.98},
+                                {"field_key": "offer_date", "value": "2027-01-22", "extraction_status": "KNOWN", "supporting_quote": "Offers: 22 January 2027", "confidence_estimate": 0.97},
+                                {"field_key": "joining_date", "value": "2027-02-01", "extraction_status": "KNOWN", "supporting_quote": "Joining: 1 February 2027", "confidence_estimate": 0.98},
+                            ],
+                            "tracks": [
+                                {
+                                    "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                                    "certification_required": True, "certification_status": "KNOWN",
+                                    "supporting_quote": "Computer training is mandatory for all 15 trainees. Computer certification is mandatory for all 15 trainees. Lumen Health will pay for Computer training and certification.",
+                                    "confidence_estimate": 0.98,
+                                },
+                                {
+                                    "skill": "Business", "required": True, "payer": "ABC", "payer_status": "KNOWN",
+                                    "certification_required": False, "certification_status": "KNOWN",
+                                    "supporting_quote": "Computer and Business training are mandatory for all 15 trainees. Business certification is not required. ABC Corp will pay for Business training.",
+                                    "confidence_estimate": 0.97,
+                                },
+                                {
+                                    "skill": "Logic", "required": False, "payer": "UNKNOWN", "payer_status": "KNOWN",
+                                    "certification_required": False, "certification_status": "KNOWN",
+                                    "supporting_quote": "Logic training is not required.",
+                                    "confidence_estimate": 0.98,
+                                },
+                            ],
+                            "contradictions": [],
+                            "client_questions": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                    "prompt_eval_count": 410,
+                    "eval_count": 320,
+                    "total_duration": 500000000,
+                }
+
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["lumen"]["project_id"])
+            orch.config.allow_deterministic_fallback = False
+            orch.model_manager._transport = self._mock_qwen_transport(qwen_chat)
+
+            r2_live = orch.ingest_brief_and_plan(
+                project_id=pid,
+                filename="lh01_clarification_live.txt",
+                raw_bytes=self._lh01_clarification_bytes(),
+                is_clarification_reply=True,
+                use_cache=False,
+                use_llm=True,
+            )
+            self.assertTrue(r2_live["ok"], r2_live)
+            self.assertEqual(call_count["n"], 1, "Single clarification reply must succeed in 1 LLM call")
+            self.assertEqual(r2_live["status"], "AWAITING_APPROVAL")
+            self.assertEqual(r2_live["readiness"]["overall_readiness"], "READY_FOR_APPROVAL")
+
+    def test_02_unseen_org_payer_negated_fees_and_envelope_date_isolation(self) -> None:
+        from relay.agents.planner import _generic_deterministic_brief_parse
+
+        reply = (
+            "From: Dev Mehta <dev@vanguardlog.example.com>\n"
+            "Date: Fri, 13 Nov 2026 09:15 IST\n"
+            "Subject: Re: Cohort VLG-01\n\n"
+            "Hi Team,\n"
+            "- We require 12 trainees in Pune for Dispatch Operations positions.\n"
+            "- Employment will be on-site with classroom training.\n"
+            "- Computer training is mandatory with certification required.\n"
+            "- Vanguard Logistics will pay for Computer training and certification.\n"
+            "- Trainees will not pay any training or certification fees.\n"
+            "- Training start: 4th February 2027.\n"
+            "- Interviews: 18 February 2027.\n"
+            "- Offers: 22 February 2027.\n"
+            "- Joining: 1 March 2027.\n\n"
+            "Regards,\nDev Mehta\nVanguard Logistics\n"
+        )
+        p = _generic_deterministic_brief_parse(
+            reply,
+            known_skills=["Computer", "Business"],
+            known_vendors=[],
+            known_cities=["Pune"],
+            default_year=2026,
+        )
+        self.assertEqual(p.client_name.value, "Vanguard Logistics")
+        self.assertEqual(p.start_date.value, "2027-02-04")
+        self.assertEqual(p.interview_date.value, "2027-02-18")
+        self.assertEqual(p.offer_date.value, "2027-02-22")
+        self.assertEqual(p.joining_date.value, "2027-03-01")
+        self.assertEqual(p.contradictions, [])
+        comp = next(t for t in p.tracks if t.skill == "Computer")
+        self.assertEqual(comp.payer, "CLIENT")
+        self.assertEqual(comp.payer_status, "KNOWN")
+        self.assertIs(comp.certification_required, True)
+
+    def test_03_chronological_date_inversion_and_pr04_mixed_payer_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["lumen"]["project_id"])
+
+            bad_reply = (
+                "From: Anita Rao <anita@lumenhealth.example.com>\n"
+                "Subject: Re: Dates and payers\n\n"
+                "- Exact headcount is 15 trainees in Bhubaneswar.\n"
+                "- Employment will be on-site; classroom training.\n"
+                "- Computer training is mandatory with certification required. Client will pay for Computer training and Trainees will bear Computer certification fees.\n"
+                "- Business training is mandatory, no certification required, paid by ABC.\n"
+                "- Training start: 20 January 2027.\n"
+                "- Interviews: 10 January 2027.\n"
+            )
+            r2 = orch.ingest_brief_and_plan(
+                project_id=pid,
+                filename="bad_reply.txt",
+                raw_bytes=bad_reply.encode("utf-8"),
+                is_clarification_reply=True,
+                use_llm=False,
+            )
+            self.assertEqual(r2["status"], "NEEDS_CLARIFICATION")
+            self.assertTrue(len(r2["contradictions"]) >= 2, r2["contradictions"])
+            with orch.db.read() as conn:
+                payer_q = conn.execute(
+                    "SELECT status FROM clarification_requests WHERE project_id = ? AND field_key = 'payer:Computer' ORDER BY id DESC LIMIT 1",
+                    (pid,),
+                ).fetchone()
+                start_q = conn.execute(
+                    "SELECT status FROM clarification_requests WHERE project_id = ? AND field_key = 'start_date' ORDER BY id DESC LIMIT 1",
+                    (pid,),
+                ).fetchone()
+            self.assertEqual(payer_q["status"], "OPEN")
+            self.assertEqual(start_q["status"], "OPEN")
+
+    def test_04_partial_clarification_sync_keeps_unresolved_open_and_reextract_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            imp = orch.import_sample_pack()
+            pid = int(imp["lumen"]["project_id"])
+
+            partial_reply = (
+                "From: Anita Rao <anita@lumenhealth.example.com>\n"
+                "Subject: Re: Partial update\n\n"
+                "- Exact headcount is 15 trainees.\n"
+                "- Employment will be on-site.\n"
+            )
+            r2 = orch.ingest_brief_and_plan(
+                project_id=pid,
+                filename="partial.txt",
+                raw_bytes=partial_reply.encode("utf-8"),
+                is_clarification_reply=True,
+                use_llm=False,
+            )
+            self.assertEqual(r2["status"], "NEEDS_CLARIFICATION")
+            with orch.db.read() as conn:
+                clars = {
+                    r["field_key"]: dict(r)
+                    for r in conn.execute("SELECT field_key, status, answer_text FROM clarification_requests WHERE project_id = ?", (pid,)).fetchall()
+                }
+            self.assertEqual(clars["headcount"]["status"], "ANSWERED")
+            self.assertIn("15", clars["headcount"]["answer_text"])
+            self.assertEqual(clars["work_mode"]["status"], "ANSWERED")
+            # Unresolved fields MUST remain OPEN (never falsely marked ANSWERED!)
+            self.assertEqual(clars["interview_date"]["status"], "OPEN")
+            self.assertEqual(clars["payer:Business"]["status"], "OPEN")
+            self.assertEqual(clars["client_query_shift"]["status"], "OPEN")
+
+            # Re-extract v2 excludes v2 itself from prior merge cleanly
+            r_reex = orch.reextract_brief_plan(pid, int(r2["plan_version_id"]))
+            self.assertTrue(r_reex["ok"], r_reex)
+            self.assertEqual(r_reex["contradictions"], [])
+
+    def test_05_frontend_version_selection_and_outdated_guard_contract(self) -> None:
+        src = (ROOT_DIR / "src" / "pages" / "BriefPlanPage.tsx").read_text(encoding="utf-8")
+        self.assertIn("prevLatestVersionIdRef", src)
+        self.assertIn("selectLatest", src)
+        self.assertIn("isOutdatedPlan", src)
+        self.assertIn("!isOutdatedPlan", src)
+        self.assertIn("isHistoricalPlan", src)
+        self.assertIn("Switch to Latest Plan v", src)
+
+    def test_06_repeated_dotenv_reload_changed_values_and_explicit_os_precedence(self) -> None:
+        import os
+        import subprocess
+        import sys
+        from relay.config import _SETTING_ENV_MAP
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            env_path = td_path / ".env"
+            db_path = td_path / "reload.db"
+            clean_env = {k: v for k, v in os.environ.items() if k not in set(_SETTING_ENV_MAP.values())}
+            clean_env["PYTHONPATH"] = str(ROOT_DIR)
+
+            # 1) Repeated dotenv loads recognize changed .env values when not explicitly set in OS env
+            script_reload = (
+                "import json, sys; from pathlib import Path; "
+                "from relay.config import load_dotenv_file, is_explicit_os_env, RelayConfig; "
+                "ep = Path(sys.argv[1]); "
+                "ep.write_text('TEXT_MODEL=dotenv-first:1b\\nTEXT_CONTEXT_LENGTH=2048\\n', encoding='utf-8'); "
+                "load_dotenv_file(ep); "
+                "c1 = RelayConfig(db_path=Path(sys.argv[2])); "
+                "ep.write_text('TEXT_MODEL=dotenv-second:2b\\nTEXT_CONTEXT_LENGTH=3072\\n', encoding='utf-8'); "
+                "load_dotenv_file(ep); "
+                "c2 = RelayConfig(db_path=Path(sys.argv[2])); "
+                "print(json.dumps({"
+                "'m1': c1.text_model, 'ctx1': c1.text_context_length, "
+                "'m2': c2.text_model, 'ctx2': c2.text_context_length, "
+                "'exp_model': is_explicit_os_env('TEXT_MODEL'), 'exp_ctx': is_explicit_os_env('TEXT_CONTEXT_LENGTH')"
+                "}))"
+            )
+            p1 = subprocess.run(
+                [sys.executable, "-c", script_reload, str(env_path), str(db_path)],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            d1 = json.loads(p1.stdout.strip().splitlines()[-1])
+            self.assertEqual(d1["m1"], "dotenv-first:1b")
+            self.assertEqual(d1["ctx1"], 2048)
+            self.assertEqual(d1["m2"], "dotenv-second:2b")
+            self.assertEqual(d1["ctx2"], 3072)
+            self.assertFalse(d1["exp_model"])
+            self.assertFalse(d1["exp_ctx"])
+
+            # 2) Explicit OS env override wins over repeated dotenv loads AND preserves SQLite precedence for non-overridden keys
+            save_script = (
+                "import sys; from pathlib import Path; "
+                "from relay.config import RelayConfig; from relay.orchestrator import RelayOrchestrator; "
+                "o = RelayOrchestrator(config=RelayConfig(db_path=Path(sys.argv[1]))); "
+                "o.config.text_model = 'sqlite-saved:4b'; o.config.text_context_length = 4096; "
+                "o.config.save_persisted_settings(o.db, keys=['text_model', 'text_context_length'])"
+            )
+            subprocess.run([sys.executable, "-c", save_script, str(db_path)], env=clean_env, capture_output=True, text=True, check=True)
+
+            over_env = dict(clean_env)
+            over_env["TEXT_MODEL"] = "explicit-os:9b"
+            script_prec = (
+                "import json, sys; from pathlib import Path; "
+                "from relay.config import load_dotenv_file, is_explicit_os_env, RelayConfig; "
+                "from relay.orchestrator import RelayOrchestrator; "
+                "ep = Path(sys.argv[1]); "
+                "ep.write_text('TEXT_MODEL=dotenv-a:1b\\nTEXT_CONTEXT_LENGTH=2048\\n', encoding='utf-8'); "
+                "load_dotenv_file(ep); "
+                "ep.write_text('TEXT_MODEL=dotenv-b:2b\\nTEXT_CONTEXT_LENGTH=3072\\n', encoding='utf-8'); "
+                "load_dotenv_file(ep); "
+                "o = RelayOrchestrator(config=RelayConfig(db_path=Path(sys.argv[2]))); "
+                "print(json.dumps({"
+                "'text_model': o.config.text_model, 'ctx': o.config.text_context_length, "
+                "'exp_model': is_explicit_os_env('TEXT_MODEL'), 'exp_ctx': is_explicit_os_env('TEXT_CONTEXT_LENGTH'), "
+                "'over': o.config.env_overridden_keys()"
+                "}))"
+            )
+            p2 = subprocess.run(
+                [sys.executable, "-c", script_prec, str(env_path), str(db_path)],
+                env=over_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            d2 = json.loads(p2.stdout.strip().splitlines()[-1])
+            self.assertEqual(d2["text_model"], "explicit-os:9b")
+            self.assertEqual(d2["ctx"], 4096)
+            self.assertTrue(d2["exp_model"])
+            self.assertFalse(d2["exp_ctx"])
+            self.assertEqual(d2["over"], ["text_model"])
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-
-
-
-
-
-

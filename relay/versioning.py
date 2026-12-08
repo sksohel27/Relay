@@ -740,6 +740,17 @@ def approve_and_activate_plan_version(
             return False, f"Plan v{pv_d['version_number']} is already ACTIVE.", pv_d
         if pv_d["status"] == "SUPERSEDED":
             return False, f"Plan v{pv_d['version_number']} is SUPERSEDED and cannot be reactivated.", {}
+        max_v = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(version_number), 0) AS m FROM plan_versions WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()["m"]
+        )
+        if max_v > int(pv_d["version_number"]):
+            return False, (
+                f"Plan v{pv_d['version_number']} is outdated because newer Plan v{max_v} exists. "
+                f"Review and activate Plan v{max_v} instead."
+            ), {"latest_version_number": max_v, "requested_version_number": int(pv_d["version_number"])}
         rules = rows_to_dicts(conn.execute(
             "SELECT * FROM rule_evaluations WHERE project_id = ? AND plan_version_id = ?",
             (project_id, plan_version_id),
@@ -890,12 +901,21 @@ def approve_and_activate_plan_version(
             if _fail_after_reservation_for_test:
                 raise RuntimeError("Simulated mid-activation interruption for atomicity rollback test.")
 
-            # 2. Supersede previous active plan (immutable history preserved)
+            # 2. Supersede previous active & older proposed versions (immutable history preserved)
             if proj_d.get("active_plan_version_id") and int(proj_d["active_plan_version_id"]) != plan_version_id:
                 conn.execute(
                     "UPDATE plan_versions SET status = 'SUPERSEDED' WHERE id = ?",
                     (proj_d["active_plan_version_id"],),
                 )
+            conn.execute(
+                """
+                UPDATE plan_versions
+                SET status = 'SUPERSEDED'
+                WHERE project_id = ? AND id != ? AND version_number < ?
+                  AND status IN ('ACTIVE', 'DRAFT', 'NEEDS_CLARIFICATION', 'BLOCKED', 'AWAITING_APPROVAL')
+                """,
+                (project_id, plan_version_id, int(pv_d["version_number"])),
+            )
 
             conn.execute(
                 "UPDATE plan_versions SET status = 'ACTIVE', approved_at = ?, activated_at = ? WHERE id = ?",

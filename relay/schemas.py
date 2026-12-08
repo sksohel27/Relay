@@ -156,13 +156,22 @@ class TrackRequirement:
     notes: str = ""
     requirement_scope: str = "REQUIRED"
     certification_scope: str = "UNKNOWN"
+    certification_count: Optional[int] = None
+    certification_payer: Optional[str] = None
     source_document_id: Optional[int] = None
     evidence_records: List[EvidenceRecord] = field(default_factory=list)
+    evidence_by_attribute: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         if not d.get("evidence_records"):
             d.pop("evidence_records", None)
+        if not d.get("evidence_by_attribute"):
+            d.pop("evidence_by_attribute", None)
+        if d.get("certification_count") is None:
+            d.pop("certification_count", None)
+        if d.get("certification_payer") is None:
+            d.pop("certification_payer", None)
         return d
 
 
@@ -437,11 +446,16 @@ PLANNER_TRACKS_JSON_SCHEMA: Dict[str, Any] = {
                     "payer_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
                     "certification_required": {"type": ["boolean", "null"]},
                     "certification_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "certification_scope": {"type": "string"},
+                    "certification_count": {"type": ["integer", "null"]},
                     "supporting_quote": {"type": "string"},
+                    "requirement_quote": {"type": "string"},
+                    "payer_quote": {"type": "string"},
+                    "certification_quote": {"type": "string"},
                     "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
                     "notes": {"type": "string"},
                 },
-                "required": ["skill", "payer", "supporting_quote", "confidence_estimate"],
+                "required": ["skill", "required", "payer", "certification_required", "supporting_quote", "confidence_estimate"],
             },
         },
         "contradictions": {"type": "array", "items": {"type": "string"}},
@@ -538,6 +552,34 @@ DRAFTER_JSON_SCHEMA: Dict[str, Any] = {
 }
 
 
+def parse_tristate_bool(raw: Any) -> Optional[bool]:
+    """Parse strict tri-state boolean (True | False | None) without truthiness coercions."""
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        low = raw.strip().casefold()
+        if low in {"true", "yes", "1", "required", "mandatory"}:
+            return True
+        if low in {"false", "no", "0", "not_required", "excluded"}:
+            return False
+    return None
+
+
+def _extract_attr_evidence_dict(t: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if isinstance(t.get("evidence_by_attribute"), dict):
+        for k, v in t["evidence_by_attribute"].items():
+            if v:
+                out[str(k)] = str(v).strip()[:300]
+    for attr_key, src_key in (("required", "requirement_quote"), ("payer", "payer_quote"), ("certification", "certification_quote")):
+        q_val = str(t.get(src_key) or "").strip()
+        if q_val:
+            out[attr_key] = q_val[:300]
+    return out
+
+
 def validate_planner_payload(data: Any, doc_id: Optional[int] = None) -> Tuple[Optional[PlannerOutput], List[str]]:
     if not isinstance(data, dict):
         return None, ["Planner output must be a JSON object."]
@@ -598,16 +640,26 @@ def validate_planner_payload(data: Any, doc_id: Optional[int] = None) -> Tuple[O
                 p_status = "UNCONFIRMED"
             if c_status not in VALID_EXTRACTION_STATUSES:
                 c_status = "UNKNOWN"
-            req_v = t.get("required") if isinstance(t.get("required"), (bool, type(None))) else None
-            cert_v = t.get("certification_required") if isinstance(t.get("certification_required"), (bool, type(None))) else None
+            req_v = parse_tristate_bool(t.get("required"))
+            cert_v = parse_tristate_bool(t.get("certification_required"))
+            cert_cnt_raw = t.get("certification_count")
+            cert_cnt = int(cert_cnt_raw) if isinstance(cert_cnt_raw, int) and not isinstance(cert_cnt_raw, bool) and cert_cnt_raw > 0 else None
+            cert_payer_raw = str(t.get("certification_payer") or "").strip().upper()
+            cert_payer = cert_payer_raw if cert_payer_raw in VALID_PAYERS and cert_payer_raw != "UNKNOWN" else None
             req_scope = str(
                 t.get("requirement_scope")
                 or ("REQUIRED" if req_v is True else ("NOT_REQUIRED" if req_v is False else "PROPOSED"))
             ).upper()
-            cert_scope = str(
-                t.get("certification_scope")
-                or ("ALL_TRAINEES" if cert_v is True else ("NONE" if cert_v is False else "UNKNOWN"))
-            ).upper()
+            raw_cscope = str(t.get("certification_scope") or "").strip().upper()
+            if raw_cscope in {"ALL_TRAINEES", "SUBSET", "UNCONFIRMED_SUBSET", "NONE", "UNKNOWN"}:
+                cert_scope = raw_cscope
+            elif cert_v is True:
+                cert_scope = "SUBSET" if cert_cnt is not None else "ALL_TRAINEES"
+            elif cert_v is False:
+                cert_scope = "NONE"
+            else:
+                cert_scope = "UNKNOWN"
+            ev_attr = _extract_attr_evidence_dict(t)
             tracks.append(
                 TrackRequirement(
                     skill=str(t["skill"]).strip(),
@@ -621,6 +673,9 @@ def validate_planner_payload(data: Any, doc_id: Optional[int] = None) -> Tuple[O
                     notes=str(t.get("notes", "")),
                     requirement_scope=req_scope,
                     certification_scope=cert_scope,
+                    certification_count=cert_cnt,
+                    certification_payer=cert_payer,
+                    evidence_by_attribute=ev_attr,
                 )
             )
 
@@ -758,16 +813,26 @@ def validate_planner_tracks_payload(data: Any) -> Tuple[Optional[Dict[str, Any]]
             p_status = "UNCONFIRMED"
         if c_status not in VALID_EXTRACTION_STATUSES:
             c_status = "UNKNOWN"
-        req_v = t.get("required") if isinstance(t.get("required"), (bool, type(None))) else None
-        cert_v = t.get("certification_required") if isinstance(t.get("certification_required"), (bool, type(None))) else None
+        req_v = parse_tristate_bool(t.get("required"))
+        cert_v = parse_tristate_bool(t.get("certification_required"))
+        cert_cnt_raw = t.get("certification_count")
+        cert_cnt = int(cert_cnt_raw) if isinstance(cert_cnt_raw, int) and not isinstance(cert_cnt_raw, bool) and cert_cnt_raw > 0 else None
+        cert_payer_raw = str(t.get("certification_payer") or "").strip().upper()
+        cert_payer = cert_payer_raw if cert_payer_raw in VALID_PAYERS and cert_payer_raw != "UNKNOWN" else None
         req_scope = str(
             t.get("requirement_scope")
             or ("REQUIRED" if req_v is True else ("NOT_REQUIRED" if req_v is False else "PROPOSED"))
         ).upper()
-        cert_scope = str(
-            t.get("certification_scope")
-            or ("ALL_TRAINEES" if cert_v is True else ("NONE" if cert_v is False else "UNKNOWN"))
-        ).upper()
+        raw_cscope = str(t.get("certification_scope") or "").strip().upper()
+        if raw_cscope in {"ALL_TRAINEES", "SUBSET", "UNCONFIRMED_SUBSET", "NONE", "UNKNOWN"}:
+            cert_scope = raw_cscope
+        elif cert_v is True:
+            cert_scope = "SUBSET" if cert_cnt is not None else "ALL_TRAINEES"
+        elif cert_v is False:
+            cert_scope = "NONE"
+        else:
+            cert_scope = "UNKNOWN"
+        ev_attr = _extract_attr_evidence_dict(t)
         tracks.append(
             TrackRequirement(
                 skill=str(t["skill"]).strip(),
@@ -781,6 +846,9 @@ def validate_planner_tracks_payload(data: Any) -> Tuple[Optional[Dict[str, Any]]
                 notes=str(t.get("notes", "")),
                 requirement_scope=req_scope,
                 certification_scope=cert_scope,
+                certification_count=cert_cnt,
+                certification_payer=cert_payer,
+                evidence_by_attribute=ev_attr,
             )
         )
     if errors:
