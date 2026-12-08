@@ -1,0 +1,8 @@
+{
+  "name": "Relay — Agentic Trainee Operations Coordinator",
+  "description": "Local-first, resource-efficient agentic workflow for trainee project planning, vendor optimization, daily execution, human-in-the-loop approvals, plan versioning, and auditable financial tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

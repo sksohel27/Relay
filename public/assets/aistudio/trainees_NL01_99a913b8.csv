@@ -1,0 +1,21 @@
+trainee_id,full_name,phone,email,city,sourced_from
+T01,Aditya Roy,+91 90000 10001,aditya.roy@mail.example.com,Kolkata,job portal
+T02,Riya Sharma,+91 90000 10002,riya.sharma@mail.example.com,Kolkata,campus drive
+T03,Sourav Pal,+91 90000 10003,sourav.pal@mail.example.com,Kolkata,referral
+T04,Mehul Jain,+91 90000 10004,mehul.jain@mail.example.com,Kolkata,job portal
+T05,Farida Begum,+91 90000 10005,farida.begum@mail.example.com,Kolkata,campus drive
+T06,Rahul Verma,+91 90000 10006,rahul.verma@mail.example.com,Kolkata,referral
+T07,Mohammed Arif Khan,+91 90000 10007,mohammed.arif.khan@mail.example.com,Kolkata,job portal
+T08,Puja Singh,+91 90000 10008,puja.singh@mail.example.com,Kolkata,campus drive
+T09,Debasish Mandal,+91 90000 10009,debasish.mandal@mail.example.com,Kolkata,referral
+T10,Kavya Iyer,+91 90000 10010,kavya.iyer@mail.example.com,Kolkata,job portal
+T11,Riya Sarma,+91 90000 10011,riya.sarma@mail.example.com,Kolkata,campus drive
+T12,Nikhil Prasad,+91 90000 10012,nikhil.prasad@mail.example.com,Kolkata,referral
+T13,Shreya Bose,+91 90000 10013,shreya.bose@mail.example.com,Kolkata,job portal
+T14,Anup Halder,+91 90000 10014,anup.halder@mail.example.com,Kolkata,campus drive
+T15,Lakshmi Nair,+91 90000 10015,lakshmi.nair@mail.example.com,Kolkata,referral
+T16,Tanmoy Ghosh,+91 90000 10016,tanmoy.ghosh@mail.example.com,Kolkata,job portal
+T17,Zoya Rahman,+91 90000 10017,zoya.rahman@mail.example.com,Kolkata,campus drive
+T18,Vivek Tiwari,+91 90000 10018,vivek.tiwari@mail.example.com,Kolkata,referral
+T19,Moumita Das,+91 90000 10019,moumita.das@mail.example.com,Kolkata,job portal
+T20,Karan Malhotra,+91 90000 10020,karan.malhotra@mail.example.com,Kolkata,campus drive

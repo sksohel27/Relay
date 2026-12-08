@@ -1,0 +1,10 @@
+vendor_id,skill,batch_code,start,end,sessions,test_day,seats_left,notes
+V1,Computer,SC-C-46,2026-11-16,2026-11-20,Mon-Fri 10:00-13:00,2026-11-20,25,Certification exam for this batch: Wed 2026-11-25
+V1,Business,SC-B-46,2026-11-16,2026-11-18,Mon-Wed 14:00-17:00,2026-11-18,25,
+V3,Business,BT-B-46,2026-11-16,2026-11-18,Mon-Wed 14:00-17:00,2026-11-18,30,Retest: Fri 2026-11-20 16:00
+V2,Logic,LL-L-48,2026-11-23,2026-11-27,Mon-Fri 10:00-13:00,2026-11-27,12,
+V2,Logic,LL-L-49,2026-11-30,2026-12-04,Mon-Fri 10:00-13:00,2026-12-04,10,
+V4,Logic,CN-L-48,2026-11-23,2026-11-27,Mon-Fri 18:00-20:00 online,2026-11-27,50,
+V4,Computer,CN-C-48,2026-11-23,2026-11-27,Mon-Fri 18:00-20:00 online,2026-11-27,50,
+V5,Computer,ES-C-02,2027-01-04,2027-01-08,Mon-Fri 10:00-13:00,2027-01-08,15,
+V5,Business,ES-B-02,2027-01-04,2027-01-06,Mon-Wed 14:00-17:00,2027-01-06,15,

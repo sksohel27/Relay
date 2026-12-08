@@ -1,0 +1,146 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+2 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+4 0 obj
+<< /Type /Pages /Kids [6 0 R] /Count 1 >>
+endobj
+5 0 obj
+<< /Length 8747 >>
+stream
+0.059 0.090 0.165 rg
+0.00 773.89 595.28 68.00 re f
+0.145 0.388 0.922 rg
+0.00 770.89 595.28 3.00 re f
+1.000 1.000 1.000 rg
+BT /F2 15.00 Tf 1 0 0 1 32.00 807.89 Tm (Relay -- Honest Engineering Report) Tj ET
+0.796 0.835 0.882 rg
+BT /F1 8.40 Tf 1 0 0 1 32.00 790.89 Tm (Limitations, Small-Model Weaknesses, Verification Boundaries & Next-Week Roadmap) Tj ET
+0.576 0.773 0.992 rg
+BT /F3 7.80 Tf 1 0 0 1 430.28 807.89 Tm (DOC: HONESTY-REPORT v1.1) Tj ET
+0.118 0.227 0.541 rg
+BT /F2 9.00 Tf 1 0 0 1 32.00 747.89 Tm (1. What Was Verified vs. What Was Not Executed Here) Tj ET
+0.820 0.860 0.900 RG
+0.55 w
+32.00 744.89 m 563.28 744.89 l S
+0.118 0.161 0.231 rg
+BT /F1 7.60 Tf 1 0 0 1 34.00 734.39 Tm (All deterministic business rules, state machines, multi-batch vendor optimization & split fees, generic) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 723.99 Tm (relative-date resolution, 7-tier identity resolution, atomic SQLite plan activation with deferred enrolment) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 713.59 Tm (default \(COMMITTED -> INCURRED only on authorized confirmation with evidence & simulated project clock\),) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 703.19 Tm (integer-paise financial ledger with append-only adjustments, Account Lead + PR-05 approvals, strict PR-07) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 692.79 Tm (single-retest enforcement, SHA-256 content-hash checks, manual requirement revision audits, RFC-822/WhatsApp) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 682.39 Tm (consent parsing, settings precedence, bounded async jobs with scoped Idempotency-Key conflict detection & restart) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 671.99 Tm (recovery, loopback/origin security guards, unseen dataset generalisation \(MF-99\), mocked multi-model Ollama eval &) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 661.59 Tm (OCR routing checks, 5-day Scenario B E2E idempotency \(50/50 unit/integration tests, 15/15 executed deterministic) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 651.19 Tm (eval cases\), 1/1 native PDF fixture page, and SQLite scale benchmarks \(20 to 10,000 trainees\) were executed) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 640.79 Tm (directly and passed. HOWEVER, Ollama is not installed in this Linux container, native Windows was not available,) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 630.39 Tm (and no headless browser was installed. Live local inference with qwen3:4b \(optional empty FALLBACK_MODEL\) and) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 619.99 Tm (glm-ocr:q8_0 was NOT executed here and is marked NOT_EXECUTED_OLLAMA_OFFLINE \(EV-16 probe:) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 609.59 Tm (SKIPPED_OLLAMA_OFFLINE\). Windows resource-free import was checked via mocked module blocking on Linux; no live) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 599.19 Tm (token/sec latency or real scan CER/WER is claimed here.) Tj ET
+0.118 0.227 0.541 rg
+BT /F2 9.00 Tf 1 0 0 1 32.00 581.29 Tm (2. Where Small 4B Quantized Local Models Struggle) Tj ET
+0.820 0.860 0.900 RG
+0.55 w
+32.00 578.29 m 563.28 578.29 l S
+0.118 0.161 0.231 rg
+BT /F1 7.60 Tf 1 0 0 1 34.00 567.79 Tm (Four-billion-parameter quantized models \(such as qwen3:4b\) can drift on subtle temporal modifiers \('may join next) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 557.39 Tm (week'\), multi-hop negation \('unless paid by client'\), arithmetic sums, strict JSON nesting, unclosed <think> tags,) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 546.99 Tm (and mixed-language WhatsApp slang \(Hinglish\). Relay mitigates this structurally: THINK_MODE=false is enforced by) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 536.59 Tm (default \(with HTTP 400 retry fallback and unclosed <think> truncation detection\), the LLM never computes) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 526.19 Tm (attendance percentages, pass/fail thresholds, currency totals, vendor seat math, or state transitions, and every) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 515.79 Tm (extracted claim requires a verbatim source quote verified in Python before reaching review.) Tj ET
+0.118 0.227 0.541 rg
+BT /F2 9.00 Tf 1 0 0 1 32.00 497.89 Tm (3. OCR & Document Parsing Limitations) Tj ET
+0.820 0.860 0.900 RG
+0.55 w
+32.00 494.89 m 563.28 494.89 l S
+0.118 0.161 0.231 rg
+BT /F1 7.60 Tf 1 0 0 1 34.00 484.39 Tm (Handwritten attendance registers, low-DPI smartphone photos, skewed tables, and merged cells remain error-prone) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 473.99 Tm (for compact local OCR models \(0/O and 1/I/l digit confusions\). Without PyMuPDF installed in the sandbox, only) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 463.59 Tm (native simple PDF stream parsing runs; installing relay/requirements.txt via setup.ps1 activates PyMuPDF plus live) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 453.19 Tm (glm-ocr:q8_0 on low-text/image pages \(using dedicated OCR_CONTEXT_LENGTH=4096 and OCR_MAX_OUTPUT_TOKENS=2048) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 442.79 Tm (budgets, downscaled images, and OOM retry\). Ambiguous OCR outputs must still route to Human Review.) Tj ET
+0.118 0.227 0.541 rg
+BT /F2 9.00 Tf 1 0 0 1 32.00 424.89 Tm (4. 8 GB RAM Laptop Trade-Offs) Tj ET
+0.820 0.860 0.900 RG
+0.55 w
+32.00 421.89 m 563.28 421.89 l S
+0.118 0.161 0.231 rg
+BT /F1 7.60 Tf 1 0 0 1 34.00 411.39 Tm (Running text and OCR models simultaneously risks swapping or OOM crashes on an 8 GB RAM Windows laptop. Relay) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 400.99 Tm (defaults to HARDWARE_MODE=low_memory \(TEXT_CONTEXT_LENGTH=2048 for qwen3:4b\), enforces sequential single-model) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 390.59 Tm (loading \(OLLAMA_MAX_LOADED_MODELS=1, OLLAMA_NUM_PARALLEL=1, MAX_CONCURRENT_INFERENCE=1\), and unloads only when) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 380.19 Tm (switching between qwen3:4b and glm-ocr:q8_0. This keeps RAM safe at the cost of a cold model-swap pause when) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 369.79 Tm (processing scanned PDFs alongside emails.) Tj ET
+0.118 0.227 0.541 rg
+BT /F2 9.00 Tf 1 0 0 1 32.00 351.89 Tm (5. Failure Modes & Current Boundaries) Tj ET
+0.820 0.860 0.900 RG
+0.55 w
+32.00 348.89 m 563.28 348.89 l S
+0.118 0.161 0.231 rg
+BT /F1 7.60 Tf 1 0 0 1 34.00 338.39 Tm (* Deterministic fallback parser handles standard English brief phrasing well, but highly unconventional or deeply) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 327.99 Tm (colloquial briefs benefit significantly from live Ollama inference.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 317.59 Tm (* Multi-day outbound email/WhatsApp dispatch intentionally stops at a simulated outbox \(AUTO_SEND_ENABLED=false\);) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 307.19 Tm (no real SMTP/WhatsApp Business transport is wired to prevent accidental sends.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 296.79 Tm (* Multi-user role login / SSO is lightweight \(reviewer role selector captured in audit trail\) rather than full) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 286.39 Tm (enterprise RBAC + IdP authentication.) Tj ET
+0.118 0.227 0.541 rg
+BT /F2 9.00 Tf 1 0 0 1 32.00 268.49 Tm (6. What We Would Improve Next Week) Tj ET
+0.820 0.860 0.900 RG
+0.55 w
+32.00 265.49 m 563.28 265.49 l S
+0.118 0.161 0.231 rg
+BT /F1 7.60 Tf 1 0 0 1 34.00 254.99 Tm (1\) Run live hardware matrix benchmarks on a real 8 GB Windows laptop \(CPU-only + entry GPU\) and record qwen3:4b) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 244.59 Tm (and glm-ocr:q8_0 latency, RAM, and token throughput. 2\) Build a 50-document labelled scanned-PDF & noisy-WhatsApp) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 234.19 Tm (regression pack \(including Hinglish & partial dates\) to measure live precision/recall and real OCR CER/WER. 3\) Add) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 223.79 Tm (session-authenticated role accounts, signed SMTP/WhatsApp connector adapters behind the existing approval hash) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 213.39 Tm (gate, and automated nightly encrypted SQLite backup verification.) Tj ET
+0.118 0.227 0.541 rg
+BT /F2 9.00 Tf 1 0 0 1 32.00 195.49 Tm (7. Note on AI Coding Assistance) Tj ET
+0.820 0.860 0.900 RG
+0.55 w
+32.00 192.49 m 563.28 192.49 l S
+0.118 0.161 0.231 rg
+BT /F1 7.60 Tf 1 0 0 1 34.00 181.99 Tm (AI coding assistance was used to accelerate scaffolding, documentation, and test generation. All business rules,) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 171.59 Tm (schema constraints, Scenario B edge cases \(including DQ-06 identical-hash CSV files, WhatsApp consent modalities,) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 161.19 Tm (and PR-05 thresholds\), tests, and evaluation runs were inspected and verified against the original unmodified) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 34.00 150.79 Tm (source pack.) Tj ET
+0.796 0.835 0.882 RG
+32.00 30.00 m 563.28 30.00 l S
+0.390 0.450 0.540 rg
+BT /F1 6.60 Tf 1 0 0 1 32.00 19.00 Tm (Relay -- Honest Engineering Report | Zero Fabricated Metrics | Original 34-File Sample Pack Unmodified) Tj ET
+BT /F3 6.60 Tf 1 0 0 1 523.28 19.00 Tm (Page 1 of 1) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 4 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 1 0 R /F2 2 0 R /F3 3 0 R >> >> /Contents 5 0 R >>
+endobj
+7 0 obj
+<< /Type /Catalog /Pages 4 0 R >>
+endobj
+8 0 obj
+<< /Title (Relay Honest Engineering Report) /Producer (Relay Pure-Python PDF Builder) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000085 00000 n 
+0000000160 00000 n 
+0000000228 00000 n 
+0000000285 00000 n 
+0000009084 00000 n 
+0000009236 00000 n 
+0000009285 00000 n 
+trailer
+<< /Size 9 /Root 7 0 R /Info 8 0 R >>
+startxref
+9389
+%%EOF

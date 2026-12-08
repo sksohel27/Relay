@@ -1,0 +1,1325 @@
+"""Immutable Plan Versioning & Mid-Project Change Impact Service.
+
+Never edits an approved live plan in place.
+Creates proposed plan v(N+1), preserves stable training_track IDs, attendance, assessments,
+certifications, prior approvals, and financial ledger entries without duplicate charges.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Optional, Tuple
+
+from relay.approvals import compute_content_hash, record_approval
+from relay.database import Database, rows_to_dicts, utc_now_iso
+from relay.ledger import append_ledger_entry, charge_enrolment_fees_for_track
+from relay.rules import evaluate_plan_rules
+from relay.states import compute_derived_overall_stage
+from relay.tools.cost_calculator import calculate_plan_forecast, format_inr
+from relay.tools.vendor_optimizer import optimize_vendor_allocations
+from relay.tracing import record_rule_evaluations
+
+
+def _load_catalog_batches(db: Database, project_scope: str = "GLOBAL") -> List[Dict[str, Any]]:
+    with db.read() as conn:
+        rows = conn.execute(
+            """
+            SELECT vb.id AS vendor_batch_id, vb.vendor_id, vb.skill, vb.batch_code,
+                   vb.start_date, vb.end_date, vb.sessions_schedule, vb.test_day,
+                   vb.cert_exam_date, vb.retest_day, vb.seats_total, vb.seats_left, vb.notes,
+                   v.vendor_code, v.vendor_name, v.city, v.mode, v.contact_email,
+                   vs.fee_per_trainee_paise, vs.certification_offered, vs.certification_fee_paise
+            FROM vendor_batches vb
+            JOIN vendors v ON v.id = vb.vendor_id
+            JOIN vendor_skills vs ON vs.vendor_id = vb.vendor_id AND LOWER(vs.skill) = LOWER(vb.skill)
+            WHERE v.project_scope IN ('GLOBAL', ?)
+            ORDER BY v.vendor_code, vb.batch_code
+            """,
+            (project_scope,),
+        ).fetchall()
+    return rows_to_dicts(rows)
+
+
+def _load_confirmed_reservations(db: Database, exclude_plan_version_id: Optional[int] = None) -> Dict[int, int]:
+    with db.read() as conn:
+        if exclude_plan_version_id is not None:
+            rows = conn.execute(
+                "SELECT vendor_batch_id, SUM(seats_reserved) AS s FROM capacity_reservations WHERE status = 'CONFIRMED' AND plan_version_id != ? GROUP BY vendor_batch_id",
+                (exclude_plan_version_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT vendor_batch_id, SUM(seats_reserved) AS s FROM capacity_reservations WHERE status = 'CONFIRMED' GROUP BY vendor_batch_id"
+            ).fetchall()
+    return {int(r["vendor_batch_id"]): int(r["s"] or 0) for r in rows}
+
+
+def get_consent_summary(db: Database, project_id: int, skill: str) -> Dict[str, Any]:
+    with db.read() as conn:
+        track = conn.execute(
+            "SELECT id FROM training_tracks WHERE project_id = ? AND LOWER(skill) = LOWER(?)",
+            (project_id, skill),
+        ).fetchone()
+        active_trainees = conn.execute(
+            """
+            SELECT t.id, t.trainee_code, t.full_name, pm.overall_stage
+            FROM trainees t
+            JOIN project_memberships pm ON pm.trainee_id = t.id AND pm.project_id = t.project_id
+            WHERE t.project_id = ? AND pm.overall_stage != 'DROPPED'
+            ORDER BY t.trainee_code
+            """,
+            (project_id,),
+        ).fetchall()
+        latest_by_tid: Dict[int, Dict[str, Any]] = {}
+        consent_history: List[Dict[str, Any]] = []
+        if track:
+            crows = conn.execute(
+                """
+                SELECT cr.*, t.trainee_code, t.full_name, sd.logical_name AS source_filename
+                FROM consent_records cr
+                JOIN trainees t ON t.id = cr.trainee_id
+                LEFT JOIN source_documents sd ON sd.id = cr.source_document_id
+                WHERE cr.project_id = ? AND cr.training_track_id = ?
+                ORDER BY cr.id ASC
+                """,
+                (project_id, track["id"]),
+            ).fetchall()
+            for cr in crows:
+                crd = dict(cr)
+                latest_by_tid[int(crd["trainee_id"])] = crd
+                consent_history.append({
+                    "id": crd["id"],
+                    "trainee_id": crd["trainee_id"],
+                    "trainee_code": crd["trainee_code"],
+                    "full_name": crd["full_name"],
+                    "plan_version_id": crd.get("plan_version_id"),
+                    "status": crd["status"],
+                    "channel": crd.get("channel"),
+                    "quote": crd.get("quote"),
+                    "source_filename": crd.get("source_filename"),
+                    "effective_at": crd.get("effective_at"),
+                })
+
+    counts = {
+        "CONSENT_GIVEN": 0,
+        "CONSENT_REFUSED": 0,
+        "CONSENT_WITHDRAWN": 0,
+        "UNCONFIRMED_QUESTION": 0,
+        "UNDECIDED": 0,
+        "CONDITIONAL": 0,
+        "PENDING": 0,
+    }
+    details: List[Dict[str, Any]] = []
+    for tr in active_trainees:
+        tid = int(tr["id"])
+        rec = latest_by_tid.get(tid)
+        st = rec["status"] if rec else "PENDING"
+        counts[st] = counts.get(st, 0) + 1
+        details.append({
+            "trainee_id": tid,
+            "trainee_code": tr["trainee_code"],
+            "full_name": tr["full_name"],
+            "overall_stage": tr["overall_stage"],
+            "status": st,
+            "channel": rec["channel"] if rec else None,
+            "quote": rec["quote"] if rec else None,
+            "source_filename": rec.get("source_filename") if rec else None,
+            "effective_at": rec["effective_at"] if rec else None,
+        })
+    return {
+        "skill": skill,
+        "active_trainees": len(active_trainees),
+        "counts": counts,
+        "details": details,
+        "history_count": len(consent_history),
+        "history": consent_history,
+    }
+
+
+def propose_add_track_version(
+    db: Database,
+    *,
+    project_id: int,
+    new_skill: str,
+    proposed_payer: str,
+    certification_required: bool = False,
+    change_reason: str = "",
+    effective_date: Optional[str] = None,
+    source_document_id: Optional[int] = None,
+    earliest_start: Optional[str] = None,
+    run_id: Optional[str] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Create (or return idempotently / refresh) a proposed new immutable plan version adding a required track."""
+    policy = db.get_active_policy()
+    with db.read() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            return False, "Project not found.", None
+        proj_d = dict(proj)
+        if not proj_d.get("active_plan_version_id"):
+            return False, "No active approved plan exists yet; approve Plan v1 first.", None
+        active_pv = dict(conn.execute("SELECT * FROM plan_versions WHERE id = ?", (proj_d["active_plan_version_id"],)).fetchone())
+        existing_pending = conn.execute(
+            """
+            SELECT * FROM plan_versions
+            WHERE project_id = ? AND version_number > ? AND status IN ('DRAFT','BLOCKED','AWAITING_APPROVAL')
+            ORDER BY version_number DESC LIMIT 1
+            """,
+            (project_id, active_pv["version_number"]),
+        ).fetchone()
+        existing_tracks = rows_to_dicts(conn.execute(
+            """
+            SELECT tt.*, pvt.payer AS version_payer, pvt.certification_required AS version_cert
+            FROM plan_version_tracks pvt
+            JOIN training_tracks tt ON tt.id = pvt.training_track_id
+            WHERE pvt.plan_version_id = ?
+            """,
+            (active_pv["id"],),
+        ).fetchall())
+        existing_allocs = rows_to_dicts(conn.execute(
+            """
+            SELECT va.*, tt.skill, v.vendor_code, v.vendor_name, v.city, v.mode,
+                   vb.batch_code, vb.start_date, vb.end_date, vb.sessions_schedule, vb.test_day, vb.cert_exam_date,
+                   vs.fee_per_trainee_paise, vs.certification_offered, vs.certification_fee_paise
+            FROM vendor_allocations va
+            JOIN training_tracks tt ON tt.id = va.training_track_id
+            JOIN vendors v ON v.id = va.vendor_id
+            JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+            JOIN vendor_skills vs ON vs.vendor_id = va.vendor_id AND LOWER(vs.skill) = LOWER(tt.skill)
+            WHERE va.plan_version_id = ? AND va.allocation_status IN ('ACTIVE','RESERVED','PROPOSED')
+            """,
+            (active_pv["id"],),
+        ).fetchall())
+        active_trainee_rows = rows_to_dicts(conn.execute(
+            """
+            SELECT t.id, t.trainee_code, t.full_name, pm.overall_stage
+            FROM trainees t
+            JOIN project_memberships pm ON pm.trainee_id = t.id AND pm.project_id = t.project_id
+            WHERE t.project_id = ? AND pm.overall_stage != 'DROPPED'
+            ORDER BY t.trainee_code
+            """,
+            (project_id,),
+        ).fetchall())
+        abc_incurred_row = conn.execute(
+            "SELECT COALESCE(SUM(amount_paise), 0) AS s FROM financial_ledger_entries WHERE project_id = ? AND payer = 'ABC' AND charge_status IN ('COMMITTED','INCURRED','ADJUSTED')",
+            (project_id,),
+        ).fetchone()
+        abc_incurred = int(abc_incurred_row["s"] or 0)
+
+    # Active non-dropped count (fallback to v1 headcount if roster not imported)
+    active_hc = len(active_trainee_rows) or int(active_pv.get("headcount") or 0)
+    payer_u = proposed_payer.strip().upper()
+    if payer_u not in {"ABC", "CLIENT", "TRAINEE"}:
+        payer_u = "UNKNOWN"
+
+    # Prevent duplicate identical change requests if the pending version already proposes same skill & payer
+    if existing_pending:
+        pend_sum = json.loads(existing_pending["summary_json"] or "{}")
+        if (
+            str(pend_sum.get("added_skill", "")).casefold() == new_skill.casefold()
+            and str(pend_sum.get("proposed_payer", "")).upper() == payer_u
+            and int(pend_sum.get("active_headcount", -1)) == active_hc
+        ):
+            # Re-evaluate consent & rules cleanly without creating v3 duplicate!
+            return _refresh_proposed_version(db, project_id, int(existing_pending["id"]), payer_u, run_id=run_id)
+
+    now = utc_now_iso()
+    stable_key = f"track_{new_skill.strip().lower().replace(' ', '_')}"
+    with db.write() as conn:
+        tr_row = conn.execute(
+            "SELECT * FROM training_tracks WHERE project_id = ? AND stable_track_key = ?",
+            (project_id, stable_key),
+        ).fetchone()
+        if tr_row:
+            # IMPORTANT (PV-01): Never mutate training_tracks.payer or certification_required
+            # when proposing an UNAPPROVED plan version! The proposed payer is stored strictly
+            # on plan_version_tracks and synced to training_tracks ONLY upon approval & activation.
+            new_track_id = int(tr_row["id"])
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, created_at)
+                VALUES (?, ?, ?, 0, ?, ?, ?)
+                """,
+                (project_id, stable_key, new_skill.strip().title(), payer_u, 1 if certification_required else 0, now),
+            )
+            new_track_id = int(cur.lastrowid)
+
+        max_v = int(conn.execute("SELECT COALESCE(MAX(version_number), 0) AS m FROM plan_versions WHERE project_id = ?", (project_id,)).fetchone()["m"])
+        next_v = max_v + 1
+
+    # Evaluate vendor options strictly for the new track (while checking overlap with existing active batches!)
+    catalog = _load_catalog_batches(db, project_scope=proj_d["project_code"])
+    reserved = _load_confirmed_reservations(db)
+    start_floor = earliest_start or effective_date or proj_d["simulated_date"]
+
+    new_track_spec = {
+        "skill": new_skill.strip().title(),
+        "is_required": True,
+        "payer": payer_u,
+        "certification_required": certification_required,
+        "certification_status": "KNOWN",
+        "earliest_start": start_floor,
+    }
+    alloc_res = optimize_vendor_allocations(
+        tracks=[new_track_spec],
+        catalog_batches=catalog,
+        headcount=active_hc,
+        project_location=proj_d.get("location"),
+        required_start=start_floor,
+        interview_date=active_pv.get("interview_date"),
+        training_mode_preference=proj_d.get("training_mode_preference"),
+        reserved_by_batch=reserved,
+        trainee_fee_cap_paise=int(policy.get("trainee_fee_cap_paise", 300000)),
+        fixed_existing_batches=existing_allocs,
+    )
+
+    consent_info = get_consent_summary(db, project_id, new_skill)
+    combined_tracks = [
+        {
+            "skill": t["skill"],
+            "is_required": True,
+            "payer": t["version_payer"],
+            "certification_required": bool(t["version_cert"]),
+            "certification_status": "KNOWN",
+            "already_committed": True,
+        }
+        for t in existing_tracks
+        if str(t["skill"]).casefold() != new_skill.casefold()
+    ] + [new_track_spec]
+
+    rule_results = evaluate_plan_rules(
+        policy=policy,
+        headcount=active_hc,
+        headcount_status="KNOWN",
+        start_date=active_pv.get("start_date"),
+        interview_date=active_pv.get("interview_date"),
+        tracks=combined_tracks,
+        allocations=existing_allocs + alloc_res["selected_allocations"],
+        existing_abc_committed_paise=abc_incurred,
+        consent_summary_by_track={new_skill.casefold(): consent_info["counts"]},
+    )
+
+    incremental_forecast = calculate_plan_forecast(
+        alloc_res["selected_allocations"],
+        {new_skill.casefold(): new_track_spec},
+        existing_abc_paise=abc_incurred,
+        abc_threshold_paise=int(policy.get("abc_approval_threshold_paise", 6000000)),
+    )
+    inc_cost_paise = incremental_forecast["grand_total_paise"]
+    abc_if_abc_pays = abc_incurred + (inc_cost_paise if inc_cost_paise else active_hc * 300000)
+
+    # Build payer comparison alternatives using exact summed split-allocation cost (never multiplying batch[0] fee blindly!)
+    selected_total_fee = (
+        sum(int(a["fee_per_trainee_paise"]) * int(a["allocated_seats"]) for a in alloc_res["selected_allocations"])
+        if alloc_res["selected_allocations"]
+        else active_hc * 300000
+    )
+    max_selected_unit_fee = (
+        max(int(a["fee_per_trainee_paise"]) for a in alloc_res["selected_allocations"])
+        if alloc_res["selected_allocations"]
+        else 300000
+    )
+    abc_threshold = int(policy.get("abc_approval_threshold_paise", 6000000))
+    payer_scenarios = {
+        "TRAINEE": {
+            "incremental_paise": selected_total_fee,
+            "feasible_now": (
+                alloc_res["feasibility_status"] == "FEASIBLE"
+                and consent_info["counts"]["CONSENT_GIVEN"] == active_hc
+                and consent_info["counts"]["CONSENT_REFUSED"] == 0
+                and max_selected_unit_fee <= int(policy.get("trainee_fee_cap_paise", 300000))
+            ),
+            "note": (
+                f"{consent_info['counts']['CONSENT_GIVEN']}/{active_hc} written consents; "
+                f"{consent_info['counts']['CONSENT_REFUSED']} refused; "
+                f"{consent_info['counts']['UNCONFIRMED_QUESTION'] + consent_info['counts']['UNDECIDED']} unconfirmed; "
+                f"{consent_info['counts']['PENDING']} no reply."
+            ),
+        },
+        "ABC": {
+            "incremental_paise": selected_total_fee,
+            "projected_total_abc_paise": abc_incurred + selected_total_fee,
+            "requires_account_lead": (abc_incurred + selected_total_fee) > abc_threshold,
+            "feasible_now": alloc_res["feasibility_status"] == "FEASIBLE",
+            "note": (
+                f"Total ABC spend becomes {format_inr(abc_incurred + selected_total_fee)} "
+                + (f"(EXCEEDS {format_inr(abc_threshold)} — additional Account Lead financial authorization required per PR-05)."
+                   if (abc_incurred + selected_total_fee) > abc_threshold
+                   else f"(within {format_inr(abc_threshold)} limit).")
+            ),
+        },
+        "CLIENT": {
+            "incremental_paise": selected_total_fee,
+            "feasible_now": alloc_res["feasibility_status"] == "FEASIBLE",
+            "note": f"Client pays {format_inr(selected_total_fee)} across {len(alloc_res['selected_allocations']) or 1} batch(es). Requires written client billing confirmation.",
+        },
+    }
+
+    # Check trainee-specific impact (including warning if any already post-interview)
+    impacted_trainees = [
+        {
+            "trainee_code": t["trainee_code"],
+            "full_name": t["full_name"],
+            "current_stage": t["overall_stage"],
+            "prior_progress_preserved": True,
+            "consent_status": next((c["status"] for c in consent_info["details"] if c["trainee_id"] == t["id"]), "PENDING"),
+            "stage_warning": "Already post-interview — review required!" if t["overall_stage"] in {"INTERVIEWED", "SHORTLISTED", "OFFERED", "ONBOARDED", "READY_FOR_INTERVIEW"} else None,
+        }
+        for t in active_trainee_rows
+    ]
+
+    hard_blockers = [
+        r for r in rule_results
+        if r.outcome in {"FAILED", "UNKNOWN"} and r.rule_id != "PR-05"
+    ]
+    needs_account_lead = any(r.rule_id == "PR-05" and r.outcome == "FAILED" for r in rule_results)
+    if hard_blockers or alloc_res["feasibility_status"] != "FEASIBLE":
+        pv_status = "BLOCKED"
+    else:
+        pv_status = "AWAITING_APPROVAL"
+
+    summary = {
+        "base_version": active_pv["version_number"],
+        "added_skill": new_skill.strip().title(),
+        "proposed_payer": payer_u,
+        "certification_required": certification_required,
+        "active_headcount": active_hc,
+        "incremental_cost_paise": inc_cost_paise,
+        "incremental_cost_display": format_inr(inc_cost_paise),
+        "existing_abc_incurred_paise": abc_incurred,
+        "abc_if_abc_pays_paise": abc_if_abc_pays,
+        "requires_account_lead_approval": needs_account_lead,
+        "payer_scenarios": payer_scenarios,
+        "allocation": alloc_res,
+        "consent_summary": consent_info["counts"],
+        "hard_blocker_count": len(hard_blockers),
+        "hard_blockers": [r.explanation for r in hard_blockers],
+        "impacted_trainee_count": len(impacted_trainees),
+        "impacted_trainees_sample": impacted_trainees,
+        "schedule_note": (
+            f"Interview date remains {active_pv.get('interview_date')}. "
+            + (
+                f"Selected batch {alloc_res['selected_allocations'][0]['batch_code']} ends {alloc_res['selected_allocations'][0]['end_date']} ({alloc_res['selected_allocations'][0]['sessions_schedule']})."
+                if alloc_res["selected_allocations"]
+                else "No feasible batch before interview deadline under current payer/constraints."
+            )
+        ),
+    }
+    chash = compute_content_hash({
+        "version": next_v,
+        "added_skill": summary["added_skill"],
+        "payer": payer_u,
+        "active_hc": active_hc,
+        "batches": [a["batch_code"] for a in alloc_res["selected_allocations"]],
+        "inc_cost_paise": inc_cost_paise,
+    })
+
+    with db.write() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO plan_versions (
+                project_id, version_number, status, policy_version_id, content_hash,
+                headcount, headcount_status, start_date, interview_date, offer_date, joining_date,
+                feasibility_status, summary_json, change_reason, source_document_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'KNOWN', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id, next_v, pv_status, policy["policy_version_id"], chash,
+                active_hc, active_pv.get("start_date"), active_pv.get("interview_date"),
+                active_pv.get("offer_date"), active_pv.get("joining_date"),
+                alloc_res["feasibility_status"], json.dumps(summary, default=str),
+                change_reason or f"Add {new_skill} training ({payer_u}-paid)", source_document_id, now,
+            ),
+        )
+        new_pv_id = int(cur.lastrowid)
+
+        # Link unchanged existing tracks using their STABLE training_track_id (zero duplicates!)
+        for et in existing_tracks:
+            conn.execute(
+                "INSERT OR IGNORE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'CARRIED_FORWARD')",
+                (new_pv_id, et["id"], et["version_payer"], et["version_cert"]),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO plan_version_tracks (plan_version_id, training_track_id, payer, certification_required, status) VALUES (?, ?, ?, ?, 'ADDED')",
+            (new_pv_id, new_track_id, payer_u, 1 if certification_required else 0),
+        )
+
+        # Carry forward existing allocations without recharging them
+        for ea in existing_allocs:
+            conn.execute(
+                """
+                INSERT INTO vendor_allocations (plan_version_id, training_track_id, vendor_id, vendor_batch_id, allocated_seats, allocation_status, score_metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                """,
+                (new_pv_id, ea["training_track_id"], ea["vendor_id"], ea["vendor_batch_id"], ea["allocated_seats"], json.dumps({"carried_forward": True}), now),
+            )
+        for sa in alloc_res["selected_allocations"]:
+            conn.execute(
+                """
+                INSERT INTO vendor_allocations (plan_version_id, training_track_id, vendor_id, vendor_batch_id, allocated_seats, allocation_status, score_metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, 'PROPOSED', ?, ?)
+                """,
+                (new_pv_id, new_track_id, sa["vendor_id"], sa["vendor_batch_id"], sa["allocated_seats"], json.dumps({"soft_warnings": sa.get("soft_warnings", [])}), now),
+            )
+        for rj in alloc_res["rejected_options"]:
+            if rj.get("vendor_id") and rj.get("vendor_batch_id"):
+                conn.execute(
+                    """
+                    INSERT INTO vendor_allocations (plan_version_id, training_track_id, vendor_id, vendor_batch_id, allocated_seats, allocation_status, rejection_reason, created_at)
+                    VALUES (?, ?, ?, ?, 0, 'REJECTED', ?, ?)
+                    """,
+                    (new_pv_id, new_track_id, rj["vendor_id"], rj["vendor_batch_id"], "; ".join(rj.get("rejection_reasons", [])), now),
+                )
+
+    record_rule_evaluations(db, run_id=run_id, project_id=project_id, plan_version_id=new_pv_id, results=rule_results)
+
+    # Record PROPOSED financial ledger line (NOT incurred until activated & enrolled!)
+    if inc_cost_paise > 0:
+        append_ledger_entry(
+            db,
+            project_id=project_id,
+            training_track_id=new_track_id,
+            plan_version_id=new_pv_id,
+            payer=payer_u if payer_u in {"ABC", "CLIENT", "TRAINEE"} else "PROVISIONAL",
+            amount_paise=inc_cost_paise,
+            charge_type="TRAINING_FEE",
+            charge_status="PROPOSED",
+            effective_at=effective_date or proj_d["simulated_date"],
+            notes=f"Proposed incremental {new_skill} cost ({active_hc} active trainees) for Plan v{next_v} — NOT incurred until activated.",
+            idempotency_key=f"proposed:{project_id}:pv{next_v}:{stable_key}",
+        )
+
+    return True, f"Created proposed Plan v{next_v} ({pv_status}); Plan v{active_pv['version_number']} remains active.", {
+        "plan_version_id": new_pv_id,
+        "version_number": next_v,
+        "status": pv_status,
+        "content_hash": chash,
+        "summary": summary,
+    }
+
+
+def _refresh_proposed_version(db: Database, project_id: int, plan_version_id: int, payer_u: str, run_id: Optional[str] = None) -> Tuple[bool, str, Dict[str, Any]]:
+    policy = db.get_active_policy()
+    with db.read() as conn:
+        proj_d = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        pv = dict(conn.execute("SELECT * FROM plan_versions WHERE id = ?", (plan_version_id,)).fetchone())
+        old_sum = json.loads(pv["summary_json"] or "{}")
+        added_skill = str(old_sum.get("added_skill") or "Logic")
+        cert_req = bool(old_sum.get("certification_required", False))
+        active_trainee_rows = rows_to_dicts(conn.execute(
+            "SELECT t.id, t.trainee_code, t.full_name, pm.overall_stage FROM trainees t JOIN project_memberships pm ON pm.trainee_id = t.id AND pm.project_id = t.project_id WHERE t.project_id = ? AND pm.overall_stage != 'DROPPED' ORDER BY t.trainee_code",
+            (project_id,),
+        ).fetchall())
+        abc_incurred = int(conn.execute(
+            "SELECT COALESCE(SUM(amount_paise), 0) AS s FROM financial_ledger_entries WHERE project_id = ? AND payer = 'ABC' AND charge_status IN ('COMMITTED','INCURRED','ADJUSTED')",
+            (project_id,),
+        ).fetchone()["s"] or 0)
+        pv_tracks = rows_to_dicts(conn.execute(
+            "SELECT tt.*, pvt.payer AS version_payer, pvt.certification_required AS version_cert, pvt.status AS link_status FROM plan_version_tracks pvt JOIN training_tracks tt ON tt.id = pvt.training_track_id WHERE pvt.plan_version_id = ?",
+            (plan_version_id,),
+        ).fetchall())
+        active_allocs = rows_to_dicts(conn.execute(
+            """
+            SELECT va.*, tt.skill, v.vendor_code, v.vendor_name, v.city, v.mode,
+                   vb.batch_code, vb.start_date, vb.end_date, vb.sessions_schedule, vb.test_day, vb.cert_exam_date,
+                   vs.fee_per_trainee_paise, vs.certification_offered, vs.certification_fee_paise
+            FROM vendor_allocations va
+            JOIN training_tracks tt ON tt.id = va.training_track_id
+            JOIN vendors v ON v.id = va.vendor_id
+            JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+            JOIN vendor_skills vs ON vs.vendor_id = va.vendor_id AND LOWER(vs.skill) = LOWER(tt.skill)
+            WHERE va.plan_version_id = ? AND va.allocation_status = 'ACTIVE'
+            """,
+            (plan_version_id,),
+        ).fetchall())
+
+    active_hc = len(active_trainee_rows) or int(pv.get("headcount") or 0)
+    catalog = _load_catalog_batches(db, project_scope=proj_d["project_code"])
+    reserved = _load_confirmed_reservations(db)
+    start_floor = proj_d["simulated_date"]
+    new_spec = {"skill": added_skill, "is_required": True, "payer": payer_u, "certification_required": cert_req, "certification_status": "KNOWN", "earliest_start": start_floor}
+    alloc_res = optimize_vendor_allocations(
+        tracks=[new_spec],
+        catalog_batches=catalog,
+        headcount=active_hc,
+        project_location=proj_d.get("location"),
+        required_start=start_floor,
+        interview_date=pv.get("interview_date"),
+        training_mode_preference=proj_d.get("training_mode_preference"),
+        reserved_by_batch=reserved,
+        trainee_fee_cap_paise=int(policy.get("trainee_fee_cap_paise", 300000)),
+        fixed_existing_batches=active_allocs,
+    )
+    consent_info = get_consent_summary(db, project_id, added_skill)
+    combined_tracks = [
+        {"skill": t["skill"], "is_required": True, "payer": t["version_payer"], "certification_required": bool(t["version_cert"]), "certification_status": "KNOWN", "already_committed": True}
+        for t in pv_tracks if t["link_status"] == "CARRIED_FORWARD"
+    ] + [new_spec]
+    rule_results = evaluate_plan_rules(
+        policy=policy,
+        headcount=active_hc,
+        headcount_status="KNOWN",
+        start_date=pv.get("start_date"),
+        interview_date=pv.get("interview_date"),
+        tracks=combined_tracks,
+        allocations=active_allocs + alloc_res["selected_allocations"],
+        existing_abc_committed_paise=abc_incurred,
+        consent_summary_by_track={added_skill.casefold(): consent_info["counts"]},
+    )
+    hard_blockers = [r for r in rule_results if r.outcome in {"FAILED", "UNKNOWN"} and r.rule_id != "PR-05"]
+    needs_account_lead = any(r.rule_id == "PR-05" and r.outcome == "FAILED" for r in rule_results)
+    new_status = "BLOCKED" if (hard_blockers or alloc_res["feasibility_status"] != "FEASIBLE") else "AWAITING_APPROVAL"
+    inc_cost = sum(int(a["fee_per_trainee_paise"]) * int(a["allocated_seats"]) for a in alloc_res["selected_allocations"])
+    abc_threshold = int(policy.get("abc_approval_threshold_paise", 6000000))
+    total_fee_est = inc_cost if alloc_res["selected_allocations"] else active_hc * 300000
+    max_unit_fee = max((int(a["fee_per_trainee_paise"]) for a in alloc_res["selected_allocations"]), default=300000)
+
+    old_sum.update({
+        "proposed_payer": payer_u,
+        "active_headcount": active_hc,
+        "incremental_cost_paise": inc_cost,
+        "incremental_cost_display": format_inr(inc_cost),
+        "existing_abc_incurred_paise": abc_incurred,
+        "requires_account_lead_approval": needs_account_lead,
+        "allocation": alloc_res,
+        "consent_summary": consent_info["counts"],
+        "hard_blocker_count": len(hard_blockers),
+        "hard_blockers": [r.explanation for r in hard_blockers],
+        "payer_scenarios": {
+            "TRAINEE": {
+                "incremental_paise": total_fee_est,
+                "feasible_now": (
+                    alloc_res["feasibility_status"] == "FEASIBLE"
+                    and consent_info["counts"]["CONSENT_GIVEN"] == active_hc
+                    and consent_info["counts"]["CONSENT_REFUSED"] == 0
+                    and max_unit_fee <= int(policy.get("trainee_fee_cap_paise", 300000))
+                ),
+                "note": f"{consent_info['counts']['CONSENT_GIVEN']}/{active_hc} written consents; {consent_info['counts']['CONSENT_REFUSED']} refused; {consent_info['counts']['UNCONFIRMED_QUESTION'] + consent_info['counts']['UNDECIDED']} unconfirmed; {consent_info['counts']['PENDING']} pending.",
+            },
+            "ABC": {
+                "incremental_paise": total_fee_est,
+                "projected_total_abc_paise": abc_incurred + total_fee_est,
+                "requires_account_lead": (abc_incurred + total_fee_est) > abc_threshold,
+                "feasible_now": alloc_res["feasibility_status"] == "FEASIBLE",
+                "note": f"Total ABC spend becomes {format_inr(abc_incurred + total_fee_est)} (threshold {format_inr(abc_threshold)}).",
+            },
+            "CLIENT": {
+                "incremental_paise": total_fee_est,
+                "feasible_now": alloc_res["feasibility_status"] == "FEASIBLE",
+                "note": f"Client pays {format_inr(total_fee_est)} across {len(alloc_res['selected_allocations']) or 1} batch(es).",
+            },
+        },
+    })
+    chash = compute_content_hash({
+        "version": pv["version_number"],
+        "added_skill": added_skill,
+        "payer": payer_u,
+        "active_hc": active_hc,
+        "batches": [a["batch_code"] for a in alloc_res["selected_allocations"]],
+        "inc_cost_paise": inc_cost,
+    })
+
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE plan_versions SET status = ?, content_hash = ?, headcount = ?, feasibility_status = ?, summary_json = ? WHERE id = ?",
+            (new_status, chash, active_hc, alloc_res["feasibility_status"], json.dumps(old_sum, default=str), plan_version_id),
+        )
+        added_tr = next((t for t in pv_tracks if t["link_status"] == "ADDED"), None)
+        if added_tr:
+            conn.execute(
+                "UPDATE plan_version_tracks SET payer = ? WHERE plan_version_id = ? AND training_track_id = ?",
+                (payer_u, plan_version_id, added_tr["id"]),
+            )
+            conn.execute(
+                "UPDATE vendor_allocations SET allocation_status = 'RELEASED' WHERE plan_version_id = ? AND training_track_id = ? AND allocation_status = 'PROPOSED'",
+                (plan_version_id, added_tr["id"]),
+            )
+            now = utc_now_iso()
+            for sa in alloc_res["selected_allocations"]:
+                conn.execute(
+                    "INSERT INTO vendor_allocations (plan_version_id, training_track_id, vendor_id, vendor_batch_id, allocated_seats, allocation_status, created_at) VALUES (?, ?, ?, ?, ?, 'PROPOSED', ?)",
+                    (plan_version_id, added_tr["id"], sa["vendor_id"], sa["vendor_batch_id"], sa["allocated_seats"], now),
+                )
+            conn.execute(
+                "UPDATE financial_ledger_entries SET payer = ?, amount_paise = ? WHERE project_id = ? AND plan_version_id = ? AND training_track_id = ? AND charge_status = 'PROPOSED'",
+                (payer_u if payer_u in {"ABC", "CLIENT", "TRAINEE"} else "PROVISIONAL", inc_cost, project_id, plan_version_id, added_tr["id"]),
+            )
+    record_rule_evaluations(db, run_id=run_id, project_id=project_id, plan_version_id=plan_version_id, results=rule_results)
+    return True, f"Refreshed proposed Plan v{pv['version_number']} ({new_status}).", {
+        "plan_version_id": plan_version_id,
+        "version_number": pv["version_number"],
+        "status": new_status,
+        "content_hash": chash,
+        "summary": old_sum,
+    }
+
+
+def update_proposed_version_payer(db: Database, project_id: int, plan_version_id: int, new_payer: str) -> Tuple[bool, str, Dict[str, Any]]:
+    with db.read() as conn:
+        pv = conn.execute("SELECT status FROM plan_versions WHERE id = ? AND project_id = ?", (plan_version_id, project_id)).fetchone()
+    if not pv:
+        return False, "Plan version not found.", {}
+    if pv["status"] in {"ACTIVE", "SUPERSEDED", "APPROVED"}:
+        return False, "Immutable approved/active plan versions cannot be modified in place (PV-01).", {}
+    return _refresh_proposed_version(db, project_id, plan_version_id, new_payer.strip().upper())
+
+
+def approve_and_activate_plan_version(
+    db: Database,
+    *,
+    project_id: int,
+    plan_version_id: int,
+    reviewer_name: str,
+    reviewer_role: str,
+    expected_content_hash: str = "",
+    comments: str = "",
+    confirm_enrolment_on_activation: bool = False,
+    authorize_abc_threshold: Optional[bool] = None,
+    require_content_hash: bool = True,
+    _fail_after_reservation_for_test: bool = False,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Atomically validate rules, enforce Account Lead + PR-05 sign-offs, reserve seats,
+    distribute trainees across split multi-batch allocations respecting seat limits,
+    preserve existing track batch assignments on plan versioning, and record exact per-batch
+    commitments or incurred fees.
+
+    Policy distinction:
+    - Handbook (`how_we_run_projects.md`): Account Lead checks payer rules before every initial/revised plan goes live.
+    - `payer_rules.md` #5 (PR-05): When cumulative ABC spend exceeds ₹60,000, an explicit additional
+      `FINANCIAL_COMMITMENT` approval record is written by `ACCOUNT_LEAD`/`ADMIN`.
+    - `confirm_enrolment_on_activation=False` (safe default): separates plan approval & seat reservation
+      (`PENDING` enrolment, `COMMITTED` ledger entries) from confirmed vendor enrolment & `INCURRED` charges.
+      Enrolment is then confirmed per trainee with authorization and supporting evidence.
+      Set `True` only when authorized kick-off explicitly confirms enrolment immediately at activation.
+    """
+    with db.read() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        pv = conn.execute("SELECT * FROM plan_versions WHERE id = ? AND project_id = ?", (plan_version_id, project_id)).fetchone()
+        if not proj or not pv:
+            return False, "Project or plan version not found.", {}
+        proj_d, pv_d = dict(proj), dict(pv)
+        if pv_d["status"] == "ACTIVE":
+            return False, f"Plan v{pv_d['version_number']} is already ACTIVE.", pv_d
+        if pv_d["status"] == "SUPERSEDED":
+            return False, f"Plan v{pv_d['version_number']} is SUPERSEDED and cannot be reactivated.", {}
+        rules = rows_to_dicts(conn.execute(
+            "SELECT * FROM rule_evaluations WHERE project_id = ? AND plan_version_id = ?",
+            (project_id, plan_version_id),
+        ).fetchall())
+        allocs = rows_to_dicts(conn.execute(
+            """
+            SELECT va.*, tt.skill, tt.stable_track_key, pvt.payer AS track_payer,
+                   pvt.certification_required AS track_cert, pvt.status AS link_status,
+                   vb.batch_code, vb.seats_left, vs.fee_per_trainee_paise, vs.certification_fee_paise
+            FROM vendor_allocations va
+            JOIN training_tracks tt ON tt.id = va.training_track_id
+            JOIN plan_version_tracks pvt ON pvt.plan_version_id = va.plan_version_id AND pvt.training_track_id = va.training_track_id
+            JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+            JOIN vendor_skills vs ON vs.vendor_id = va.vendor_id AND LOWER(vs.skill) = LOWER(tt.skill)
+            WHERE va.plan_version_id = ? AND va.allocation_status IN ('PROPOSED','RESERVED','ACTIVE')
+            ORDER BY va.training_track_id ASC, va.id ASC
+            """,
+            (plan_version_id,),
+        ).fetchall())
+
+    # Block activation on unresolved clarification or failed hard rules (except PR-05 which triggers extra threshold sign-off!)
+    hard_blockers = [r for r in rules if r["outcome"] in {"FAILED", "UNKNOWN"} and r["rule_id"] != "PR-05"]
+    if pv_d["status"] in {"NEEDS_CLARIFICATION", "BLOCKED"} or hard_blockers:
+        reasons = "; ".join(r["explanation"] for r in hard_blockers[:3]) or f"Plan status is {pv_d['status']}."
+        return False, f"Plan v{pv_d['version_number']} cannot be activated — unresolved rule blockers: {reasons}", {"blockers": hard_blockers}
+
+    requires_pr05_budget_auth = any(r["rule_id"] == "PR-05" and r["outcome"] == "FAILED" for r in rules)
+    if requires_pr05_budget_auth and authorize_abc_threshold is False:
+        return False, (
+            "Plan exceeds ABC ₹60,000 spend threshold (PR-05): explicit Account Lead financial commitment "
+            "authorization (authorize_abc_threshold=true) is required before activation."
+        ), {"requires_account_lead": True, "requires_financial_authorization": True}
+
+    target_type = "INITIAL_PLAN" if int(pv_d["version_number"]) == 1 else "REVISED_PLAN"
+    now = utc_now_iso()
+    eff_date = pv_d.get("start_date") or proj_d["simulated_date"]
+    charge_date = proj_d["simulated_date"] if int(pv_d["version_number"]) > 1 else eff_date
+
+    # Check if migration 002 columns exist (graceful safety for older DB instances)
+    with db.read() as rc:
+        tts_cols = {r[1] for r in rc.execute("PRAGMA table_info(trainee_track_states)").fetchall()}
+        cert_cols = {r[1] for r in rc.execute("PRAGMA table_info(certification_records)").fetchall()}
+    has_alloc_cols = "vendor_allocation_id" in tts_cols and "assigned_fee_paise" in tts_cols
+    has_cert_batch_col = "vendor_batch_id" in cert_cols
+
+    # SINGLE ATOMIC TRANSACTION: approval(s) + seat check & reservation + plan activation +
+    # per-allocation trainee assignment + exact per-batch financial ledger entries.
+    try:
+        with db.write() as conn:
+            ok, app_id, msg = record_approval(
+                db,
+                project_id=project_id,
+                target_type=target_type,
+                target_id=str(plan_version_id),
+                target_version=str(pv_d["version_number"]),
+                expected_content_hash=expected_content_hash,
+                actual_content_hash=pv_d["content_hash"],
+                reviewer_name=reviewer_name,
+                reviewer_role=reviewer_role,
+                decision="APPROVED",
+                comments=comments,
+                evidence={
+                    "handbook_payer_rule_signoff": True,
+                    "requires_pr05_financial_auth": requires_pr05_budget_auth,
+                    "confirm_enrolment_on_activation": confirm_enrolment_on_activation,
+                    "version_number": pv_d["version_number"],
+                },
+                require_account_lead=True,
+                require_content_hash=require_content_hash,
+                conn=conn,
+            )
+            if not ok:
+                return False, msg, {
+                    "requires_account_lead": True,
+                    "requires_financial_authorization": requires_pr05_budget_auth,
+                }
+
+            fin_auth_id: Optional[int] = None
+            if requires_pr05_budget_auth:
+                ok_f, fin_auth_id, msg_f = record_approval(
+                    db,
+                    project_id=project_id,
+                    target_type="FINANCIAL_COMMITMENT",
+                    target_id=str(plan_version_id),
+                    target_version=str(pv_d["version_number"]),
+                    expected_content_hash=expected_content_hash,
+                    actual_content_hash=pv_d["content_hash"],
+                    reviewer_name=reviewer_name,
+                    reviewer_role=reviewer_role,
+                    decision="APPROVED",
+                    comments=comments or "PR-05 ABC project spend threshold (> ₹60,000) authorized.",
+                    evidence={"rule_id": "PR-05", "plan_approval_id": app_id},
+                    require_account_lead=True,
+                    require_content_hash=require_content_hash,
+                    conn=conn,
+                )
+                if not ok_f:
+                    raise RuntimeError(msg_f)
+
+            # 1. Capacity reservation with strict overbooking check
+            for a in allocs:
+                if a["allocation_status"] == "ACTIVE":
+                    continue  # Carried forward from previous active version — already reserved!
+                bid = int(a["vendor_batch_id"])
+                fresh_left = int(conn.execute("SELECT seats_left FROM vendor_batches WHERE id = ?", (bid,)).fetchone()["seats_left"])
+                other_res = int(conn.execute(
+                    "SELECT COALESCE(SUM(seats_reserved), 0) AS s FROM capacity_reservations WHERE vendor_batch_id = ? AND status = 'CONFIRMED' AND plan_version_id != ?",
+                    (bid, plan_version_id),
+                ).fetchone()["s"] or 0)
+                need = int(a["allocated_seats"])
+                if fresh_left - other_res < need:
+                    raise ValueError(
+                        f"Overbooking prevented on batch {a['batch_code']}: need {need} seats, only {fresh_left - other_res} left."
+                    )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO capacity_reservations (project_id, plan_version_id, vendor_batch_id, seats_reserved, status, idempotency_key, created_at)
+                    VALUES (?, ?, ?, ?, 'CONFIRMED', ?, ?)
+                    """,
+                    (project_id, plan_version_id, bid, need, f"res:{project_id}:pv{plan_version_id}:b{bid}", now),
+                )
+                conn.execute("UPDATE vendor_allocations SET allocation_status = 'ACTIVE' WHERE id = ?", (a["id"],))
+
+            if _fail_after_reservation_for_test:
+                raise RuntimeError("Simulated mid-activation interruption for atomicity rollback test.")
+
+            # 2. Supersede previous active plan (immutable history preserved)
+            if proj_d.get("active_plan_version_id") and int(proj_d["active_plan_version_id"]) != plan_version_id:
+                conn.execute(
+                    "UPDATE plan_versions SET status = 'SUPERSEDED' WHERE id = ?",
+                    (proj_d["active_plan_version_id"],),
+                )
+
+            conn.execute(
+                "UPDATE plan_versions SET status = 'ACTIVE', approved_at = ?, activated_at = ? WHERE id = ?",
+                (now, now, plan_version_id),
+            )
+            conn.execute(
+                "UPDATE projects SET status = 'ACTIVE', active_plan_version_id = ?, updated_at = ? WHERE id = ?",
+                (plan_version_id, now, project_id),
+            )
+
+            # 3. Deterministic multi-batch trainee assignment respecting exact allocation seat caps
+            active_trainees = conn.execute(
+                """
+                SELECT t.id, t.trainee_code, pm.overall_stage FROM trainees t
+                JOIN project_memberships pm ON pm.trainee_id = t.id AND pm.project_id = t.project_id
+                WHERE t.project_id = ? AND pm.overall_stage != 'DROPPED'
+                ORDER BY t.trainee_code ASC, t.id ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            active_tids = [int(r["id"]) for r in active_trainees]
+
+            # Group allocations by training_track_id
+            allocs_by_track: Dict[int, List[Dict[str, Any]]] = {}
+            for a in allocs:
+                allocs_by_track.setdefault(int(a["training_track_id"]), []).append(a)
+
+            enrol_status_init = "CONFIRMED" if confirm_enrolment_on_activation else "PENDING"
+            ledger_status_init = "INCURRED" if confirm_enrolment_on_activation else "COMMITTED"
+            charged_count = 0
+            assignments_summary: Dict[str, Dict[str, int]] = {}
+
+            for tid_track, track_allocs in allocs_by_track.items():
+                first_a = track_allocs[0]
+                cert_init = "NOT_ELIGIBLE" if first_a["track_cert"] else "NOT_REQUIRED"
+                conn.execute(
+                    "UPDATE training_tracks SET is_required = 1, payer = ?, certification_required = ? WHERE id = ?",
+                    (first_a["track_payer"], first_a["track_cert"], tid_track),
+                )
+
+                # Load existing trainee-to-batch assignments so unchanged tracks PRESERVE their batches!
+                existing_rows = conn.execute(
+                    "SELECT trainee_id, vendor_batch_id FROM trainee_track_states WHERE project_id = ? AND training_track_id = ?",
+                    (project_id, tid_track),
+                ).fetchall()
+                existing_batch_by_tid: Dict[int, int] = {
+                    int(r["trainee_id"]): int(r["vendor_batch_id"])
+                    for r in existing_rows
+                    if r["vendor_batch_id"] is not None
+                }
+
+                # Track remaining capacity per allocation slot after accounting for preserved assignments
+                remaining_cap: Dict[int, int] = {int(a["id"]): int(a["allocated_seats"]) for a in track_allocs}
+                alloc_by_batch_id: Dict[int, Dict[str, Any]] = {int(a["vendor_batch_id"]): a for a in track_allocs}
+                assigned_tids_by_alloc: Dict[int, List[int]] = {int(a["id"]): [] for a in track_allocs}
+
+                unassigned_tids: List[int] = []
+                for tid in active_tids:
+                    prev_bid = existing_batch_by_tid.get(tid)
+                    if prev_bid is not None and prev_bid in alloc_by_batch_id:
+                        matched_a = alloc_by_batch_id[prev_bid]
+                        aid = int(matched_a["id"])
+                        remaining_cap[aid] = max(0, remaining_cap[aid] - 1)
+                        assigned_tids_by_alloc[aid].append(tid)
+                    elif prev_bid is not None:
+                        # Preserved historical batch from earlier plan version; do not overwrite silently
+                        continue
+                    else:
+                        unassigned_tids.append(tid)
+
+                total_rem = sum(remaining_cap.values())
+                if len(unassigned_tids) > total_rem:
+                    raise ValueError(
+                        f"Insufficient allocated seats on track '{first_a['skill']}': "
+                        f"{len(unassigned_tids)} unassigned trainee(s), only {total_rem} seat(s) left across allocations."
+                    )
+
+                # Fill allocations deterministically respecting each batch's allocated_seats limit
+                cursor = 0
+                for a in track_allocs:
+                    aid = int(a["id"])
+                    cap = remaining_cap[aid]
+                    if cap <= 0 or cursor >= len(unassigned_tids):
+                        continue
+                    chunk = unassigned_tids[cursor : cursor + cap]
+                    cursor += len(chunk)
+                    fee_p = int(a["fee_per_trainee_paise"])
+                    cert_fee_p = int(a["certification_fee_paise"] or 0)
+                    bid = int(a["vendor_batch_id"])
+                    enrol_eff_init = eff_date if confirm_enrolment_on_activation else None
+                    for tid in chunk:
+                        if has_alloc_cols:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO trainee_track_states (
+                                    project_id, trainee_id, training_track_id, vendor_batch_id,
+                                    vendor_allocation_id, assigned_fee_paise, assigned_cert_fee_paise,
+                                    track_state, enrolment_status, enrolled_effective_date,
+                                    certification_state, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ENROLLED', ?, ?, ?, ?)
+                                """,
+                                (project_id, tid, tid_track, bid, aid, fee_p, cert_fee_p, enrol_status_init, enrol_eff_init, cert_init, now),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO trainee_track_states (
+                                    project_id, trainee_id, training_track_id, vendor_batch_id,
+                                    track_state, enrolment_status, enrolled_effective_date,
+                                    certification_state, updated_at
+                                ) VALUES (?, ?, ?, ?, 'ENROLLED', ?, ?, ?, ?)
+                                """,
+                                (project_id, tid, tid_track, bid, enrol_status_init, enrol_eff_init, cert_init, now),
+                            )
+                        if a["track_cert"]:
+                            if has_cert_batch_col:
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO certification_records (project_id, trainee_id, training_track_id, vendor_batch_id, status, sat_exam, fee_charged, updated_at)
+                                    VALUES (?, ?, ?, ?, 'NOT_ELIGIBLE', 0, 0, ?)
+                                    """,
+                                    (project_id, tid, tid_track, bid, now),
+                                )
+                            else:
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO certification_records (project_id, trainee_id, training_track_id, status, sat_exam, fee_charged, updated_at)
+                                    VALUES (?, ?, ?, 'NOT_ELIGIBLE', 0, 0, ?)
+                                    """,
+                                    (project_id, tid, tid_track, now),
+                                )
+                    assigned_tids_by_alloc[aid].extend(chunk)
+
+                # Charge EACH trainee using THEIR OWN assigned allocation's fee & vendor_allocation_id,
+                # skipping trainees who already have an active COMMITTED/INCURRED/ADJUSTED training fee
+                # on this track (prevents duplicate or mixed charges across plan revisions).
+                already_charged_tids = {
+                    int(r["trainee_id"])
+                    for r in conn.execute(
+                        """
+                        SELECT DISTINCT trainee_id FROM financial_ledger_entries
+                        WHERE project_id = ? AND training_track_id = ?
+                          AND charge_type = 'TRAINING_FEE'
+                          AND charge_status IN ('COMMITTED','INCURRED','ADJUSTED')
+                        """,
+                        (project_id, tid_track),
+                    ).fetchall()
+                }
+                sk_name = str(first_a["skill"])
+                assignments_summary[sk_name] = {}
+                for a in track_allocs:
+                    aid = int(a["id"])
+                    batch_tids = assigned_tids_by_alloc[aid]
+                    assignments_summary[sk_name][str(a["batch_code"])] = len(batch_tids)
+                    charge_tids = [t for t in batch_tids if t not in already_charged_tids]
+                    if not charge_tids:
+                        continue
+                    charged_count += charge_enrolment_fees_for_track(
+                        db,
+                        project_id=project_id,
+                        plan_version_id=plan_version_id,
+                        training_track_id=tid_track,
+                        stable_track_key=a["stable_track_key"],
+                        vendor_allocation_id=aid,
+                        payer=a["track_payer"],
+                        fee_per_trainee_paise=int(a["fee_per_trainee_paise"]),
+                        trainee_ids=charge_tids,
+                        effective_at=charge_date,
+                        approval_id=fin_auth_id or app_id,
+                        skill_label=sk_name,
+                        charge_status=ledger_status_init,
+                        batch_code=str(a["batch_code"]),
+                        conn=conn,
+                    )
+
+            # Resolve any open pending-plan-change alert
+            conn.execute(
+                "UPDATE alerts SET status = 'RESOLVED', resolution_evidence = ?, resolved_at = ? WHERE project_id = ? AND incident_key = ?",
+                (f"Plan v{pv_d['version_number']} approved by {reviewer_name} ({reviewer_role}).", now, project_id, f"plan_change_pending:{plan_version_id}"),
+            )
+    except ValueError as exc:
+        return False, str(exc), {"rolled_back": True}
+    except RuntimeError as exc:
+        return False, str(exc), {"rolled_back": True}
+
+    mode_label = "enrolment INCURRED" if confirm_enrolment_on_activation else "reserved COMMITTED (pending enrolment confirmation)"
+    return True, (
+        f"Plan v{pv_d['version_number']} approved and activated by {reviewer_name} ({reviewer_role}). "
+        f"{charged_count} {mode_label} ledger entry(s) recorded."
+    ), {
+        "plan_version_id": plan_version_id,
+        "version_number": pv_d["version_number"],
+        "approval_id": app_id,
+        "financial_authorization_id": fin_auth_id,
+        "enrolment_mode": enrol_status_init,
+        "ledger_entries_created": charged_count,
+        "batch_assignments": assignments_summary,
+    }
+
+
+def compare_plan_versions(db: Database, project_id: int) -> Dict[str, Any]:
+    with db.read() as conn:
+        versions = rows_to_dicts(conn.execute(
+            "SELECT * FROM plan_versions WHERE project_id = ? ORDER BY version_number ASC",
+            (project_id,),
+        ).fetchall())
+        enriched = []
+        for v in versions:
+            v["summary"] = json.loads(v.pop("summary_json") or "{}")
+            v["tracks"] = rows_to_dicts(conn.execute(
+                """
+                SELECT tt.id, tt.stable_track_key, tt.skill, pvt.payer, pvt.certification_required, pvt.status AS link_status
+                FROM plan_version_tracks pvt JOIN training_tracks tt ON tt.id = pvt.training_track_id
+                WHERE pvt.plan_version_id = ?
+                """,
+                (v["id"],),
+            ).fetchall())
+            v["allocations"] = rows_to_dicts(conn.execute(
+                """
+                SELECT va.*, tt.skill, vnd.vendor_code, vnd.vendor_name, vnd.mode, vnd.city,
+                       vb.batch_code, vb.start_date, vb.end_date, vb.sessions_schedule, vb.cert_exam_date, vb.seats_left,
+                       vs.fee_per_trainee_paise, vs.certification_fee_paise
+                FROM vendor_allocations va
+                JOIN training_tracks tt ON tt.id = va.training_track_id
+                JOIN vendors vnd ON vnd.id = va.vendor_id
+                JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+                JOIN vendor_skills vs ON vs.vendor_id = va.vendor_id AND LOWER(vs.skill) = LOWER(tt.skill)
+                WHERE va.plan_version_id = ?
+                ORDER BY CASE va.allocation_status WHEN 'ACTIVE' THEN 1 WHEN 'PROPOSED' THEN 2 ELSE 3 END, tt.skill, vnd.vendor_code
+                """,
+                (v["id"],),
+            ).fetchall())
+            v["rules"] = rows_to_dicts(conn.execute(
+                "SELECT * FROM rule_evaluations WHERE project_id = ? AND plan_version_id = ? ORDER BY id ASC",
+                (project_id, v["id"]),
+            ).fetchall())
+            for r in v["rules"]:
+                r["evaluated_facts"] = json.loads(r.pop("evaluated_facts_json") or "{}")
+
+            # Enrich each track with its active/proposed allocations (supports multi-batch splits cleanly)
+            allocs_by_tid: Dict[int, List[Dict[str, Any]]] = {}
+            for a in v["allocations"]:
+                if a.get("allocation_status") in {"ACTIVE", "PROPOSED", "RESERVED"}:
+                    allocs_by_tid.setdefault(int(a["training_track_id"]), []).append(a)
+            for trk in v["tracks"]:
+                t_allocs = allocs_by_tid.get(int(trk["id"]), [])
+                trk["allocations"] = t_allocs
+                trk["seats_allocated"] = sum(int(x.get("allocated_seats") or 0) for x in t_allocs)
+                if t_allocs:
+                    first_a = t_allocs[0]
+                    if len(t_allocs) == 1:
+                        trk["vendor_name"] = first_a.get("vendor_name")
+                        trk["vendor_code"] = first_a.get("vendor_code")
+                        trk["batch_code"] = first_a.get("batch_code")
+                        trk["start_date"] = first_a.get("start_date")
+                        trk["end_date"] = first_a.get("end_date")
+                        trk["sessions_schedule"] = first_a.get("sessions_schedule")
+                        trk["fee_per_trainee_paise"] = int(first_a.get("fee_per_trainee_paise") or 0)
+                        trk["certification_fee_paise"] = int(first_a.get("certification_fee_paise") or 0)
+                        trk["allocation_status"] = first_a.get("allocation_status")
+                    else:
+                        trk["vendor_name"] = " + ".join(str(x.get("vendor_name") or "") for x in t_allocs)
+                        trk["vendor_code"] = " + ".join(str(x.get("vendor_code") or "") for x in t_allocs)
+                        trk["batch_code"] = " + ".join(f"{x.get('batch_code')} ({x.get('allocated_seats')})" for x in t_allocs)
+                        trk["start_date"] = min((str(x.get("start_date") or "") for x in t_allocs if x.get("start_date")), default=None)
+                        trk["end_date"] = max((str(x.get("end_date") or "") for x in t_allocs if x.get("end_date")), default=None)
+                        trk["sessions_schedule"] = " | ".join(f"{x.get('batch_code')}: {x.get('sessions_schedule') or ''}" for x in t_allocs)
+                        total_seats = max(1, trk["seats_allocated"])
+                        total_train_p = sum(int(x.get("fee_per_trainee_paise") or 0) * int(x.get("allocated_seats") or 0) for x in t_allocs)
+                        trk["fee_per_trainee_paise"] = total_train_p // total_seats
+                        trk["total_training_fee_paise"] = total_train_p
+                        trk["certification_fee_paise"] = int(first_a.get("certification_fee_paise") or 0)
+                        trk["allocation_status"] = "SPLIT_" + str(first_a.get("allocation_status") or "PROPOSED")
+                    trk["total_training_fee_paise"] = sum(
+                        int(x.get("fee_per_trainee_paise") or 0) * int(x.get("allocated_seats") or 0)
+                        for x in t_allocs
+                    )
+                else:
+                    trk["vendor_name"] = None
+                    trk["vendor_code"] = None
+                    trk["batch_code"] = None
+                    trk["fee_per_trainee_paise"] = 0
+                    trk["total_training_fee_paise"] = 0
+                    trk["certification_fee_paise"] = 0
+                    trk["allocation_status"] = "UNALLOCATED"
+            enriched.append(v)
+
+    active = next((v for v in enriched if v["status"] == "ACTIVE"), None)
+    proposed = next((v for v in reversed(enriched) if v["status"] in {"DRAFT", "BLOCKED", "AWAITING_APPROVAL", "NEEDS_CLARIFICATION"}), None)
+    diff: Dict[str, Any] = {"has_proposed_change": proposed is not None and active is not None}
+    if active and proposed:
+        a_skills = {t["skill"] for t in active["tracks"]}
+        p_skills = {t["skill"] for t in proposed["tracks"]}
+        diff["added_tracks"] = sorted(p_skills - a_skills)
+        diff["removed_tracks"] = sorted(a_skills - p_skills)
+        diff["unchanged_tracks"] = sorted(a_skills.intersection(p_skills))
+        diff["active_version"] = active["version_number"]
+        diff["proposed_version"] = proposed["version_number"]
+        if diff["added_tracks"]:
+            diff["consent"] = get_consent_summary(db, project_id, diff["added_tracks"][0])
+        payer_changes = []
+        a_map = {t["skill"]: t["payer"] for t in active["tracks"]}
+        for pt in proposed["tracks"]:
+            if pt["skill"] in a_map and a_map[pt["skill"]] != pt["payer"]:
+                payer_changes.append({"skill": pt["skill"], "from_payer": a_map[pt["skill"]], "to_payer": pt["payer"]})
+        diff["payer_changes"] = payer_changes
+    return {"versions": enriched, "active": active, "proposed": proposed, "diff": diff}
+
+
+def select_alternative_vendor_batch(
+    db: Database,
+    *,
+    project_id: int,
+    plan_version_id: int,
+    skill: str,
+    vendor_batch_id: int,
+    reviewer_name: str = "",
+    reviewer_role: str = "COORDINATOR",
+    reason: str = "",
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Switch a track's allocation on an UNAPPROVED plan version to an alternative feasible catalog batch.
+
+    Revalidates seats, business rules, forecast, and updates content_hash (invalidating stale approvals).
+    """
+    policy = db.get_active_policy()
+    with db.read() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        pv = conn.execute("SELECT * FROM plan_versions WHERE id = ? AND project_id = ?", (plan_version_id, project_id)).fetchone()
+        if not proj or not pv:
+            return False, "Project or plan version not found.", {}
+        proj_d, pv_d = dict(proj), dict(pv)
+        if pv_d["status"] in {"ACTIVE", "SUPERSEDED", "APPROVED"}:
+            return False, "Immutable approved/active plan versions cannot be modified in place (PV-01). Create a new proposed revision instead.", {}
+        pv_tracks = rows_to_dicts(conn.execute(
+            """
+            SELECT tt.*, pvt.payer AS version_payer, pvt.certification_required AS version_cert, pvt.status AS link_status
+            FROM plan_version_tracks pvt JOIN training_tracks tt ON tt.id = pvt.training_track_id
+            WHERE pvt.plan_version_id = ?
+            """,
+            (plan_version_id,),
+        ).fetchall())
+        target_trk = next((t for t in pv_tracks if str(t["skill"]).casefold() == skill.strip().casefold()), None)
+        if not target_trk:
+            return False, f"Track '{skill}' not found in Plan v{pv_d['version_number']}.", {}
+        if target_trk["link_status"] == "CARRIED_FORWARD":
+            return False, f"Carried-forward active track '{skill}' cannot have its live batch swapped mid-flight here.", {}
+
+        other_allocs = rows_to_dicts(conn.execute(
+            """
+            SELECT va.*, tt.skill, v.vendor_code, v.vendor_name, v.city, v.mode,
+                   vb.batch_code, vb.start_date, vb.end_date, vb.sessions_schedule, vb.test_day, vb.cert_exam_date,
+                   vs.fee_per_trainee_paise, vs.certification_offered, vs.certification_fee_paise
+            FROM vendor_allocations va
+            JOIN training_tracks tt ON tt.id = va.training_track_id
+            JOIN vendors v ON v.id = va.vendor_id
+            JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+            JOIN vendor_skills vs ON vs.vendor_id = va.vendor_id AND LOWER(vs.skill) = LOWER(tt.skill)
+            WHERE va.plan_version_id = ? AND va.training_track_id != ? AND va.allocation_status IN ('ACTIVE','PROPOSED','RESERVED')
+            """,
+            (plan_version_id, target_trk["id"]),
+        ).fetchall())
+        abc_incurred = int(conn.execute(
+            "SELECT COALESCE(SUM(amount_paise), 0) AS s FROM financial_ledger_entries WHERE project_id = ? AND payer = 'ABC' AND charge_status IN ('COMMITTED','INCURRED','ADJUSTED')",
+            (project_id,),
+        ).fetchone()["s"] or 0)
+
+    catalog = _load_catalog_batches(db, project_scope=proj_d["project_code"])
+    reserved = _load_confirmed_reservations(db, exclude_plan_version_id=plan_version_id)
+    chosen = next((b for b in catalog if int(b["vendor_batch_id"]) == int(vendor_batch_id)), None)
+    if not chosen:
+        return False, f"Vendor batch #{vendor_batch_id} not found in catalog.", {}
+    if str(chosen["skill"]).casefold() != skill.strip().casefold():
+        return False, f"Batch {chosen['batch_code']} teaches '{chosen['skill']}', not '{skill}'.", {}
+
+    hc = int(pv_d.get("headcount") or 0)
+    avail_seats = max(0, int(chosen["seats_left"]) - reserved.get(int(vendor_batch_id), 0))
+    if hc > 0 and avail_seats < hc:
+        return False, f"Batch {chosen['batch_code']} has only {avail_seats} available seat(s), need {hc}.", {}
+    if bool(target_trk["version_cert"]) and not bool(chosen.get("certification_offered")):
+        return False, f"Vendor {chosen['vendor_name']} does not offer required certification for '{skill}'.", {}
+
+    new_alloc = {
+        **chosen,
+        "training_track_id": int(target_trk["id"]),
+        "allocated_seats": max(hc, 1) if hc > 0 else 0,
+        "allocation_status": "PROPOSED",
+        "manual_selection": True,
+        "selected_by": reviewer_name or "coordinator",
+    }
+    all_allocs = other_allocs + [new_alloc]
+    combined_tracks = [
+        {
+            "skill": t["skill"],
+            "is_required": True,
+            "payer": t["version_payer"],
+            "certification_required": bool(t["version_cert"]),
+            "certification_status": "KNOWN",
+            "already_committed": t["link_status"] == "CARRIED_FORWARD",
+        }
+        for t in pv_tracks
+    ]
+    consent_map: Dict[str, Dict[str, int]] = {}
+    for t in pv_tracks:
+        if str(t["version_payer"]).upper() == "TRAINEE":
+            consent_map[str(t["skill"]).casefold()] = get_consent_summary(db, project_id, t["skill"])["counts"]
+
+    rule_results = evaluate_plan_rules(
+        policy=policy,
+        headcount=hc or None,
+        headcount_status=str(pv_d.get("headcount_status") or ("KNOWN" if hc else "MISSING")),
+        start_date=pv_d.get("start_date"),
+        interview_date=pv_d.get("interview_date"),
+        tracks=combined_tracks,
+        allocations=all_allocs,
+        existing_abc_committed_paise=abc_incurred if any(t["link_status"] == "CARRIED_FORWARD" for t in pv_tracks) else 0,
+        consent_summary_by_track=consent_map,
+    )
+    forecast = calculate_plan_forecast(
+        all_allocs,
+        {str(t["skill"]).casefold(): t for t in combined_tracks},
+        existing_abc_paise=0,
+        abc_threshold_paise=int(policy.get("abc_approval_threshold_paise", 6000000)),
+    )
+    hard_blockers = [r for r in rule_results if r.outcome == "FAILED" and r.rule_id != "PR-05"]
+    any_unknown = any(r.outcome == "UNKNOWN" for r in rule_results)
+    needs_al = any(r.rule_id == "PR-05" and r.outcome == "FAILED" for r in rule_results)
+    new_status = "NEEDS_CLARIFICATION" if any_unknown else ("BLOCKED" if hard_blockers else "AWAITING_APPROVAL")
+
+    summary = json.loads(pv_d.get("summary_json") or "{}")
+    summary["forecast"] = forecast
+    summary["requires_account_lead_approval"] = needs_al
+    summary["manual_vendor_selection"] = {
+        "skill": skill,
+        "batch_code": chosen["batch_code"],
+        "vendor_name": chosen["vendor_name"],
+        "selected_by": reviewer_name or "coordinator",
+        "reviewer_role": reviewer_role,
+        "reason": reason,
+        "selected_at": utc_now_iso(),
+    }
+    chash = compute_content_hash({
+        "project_id": project_id,
+        "version": pv_d["version_number"],
+        "hc": hc,
+        "tracks": [(t["skill"], t["version_payer"], bool(t["version_cert"])) for t in pv_tracks],
+        "batches": sorted(str(a["batch_code"]) for a in all_allocs),
+        "forecast": forecast["grand_total_paise"],
+    })
+    now = utc_now_iso()
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE vendor_allocations SET allocation_status = 'RELEASED' WHERE plan_version_id = ? AND training_track_id = ? AND allocation_status IN ('PROPOSED','RESERVED')",
+            (plan_version_id, target_trk["id"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO vendor_allocations (plan_version_id, training_track_id, vendor_id, vendor_batch_id, allocated_seats, allocation_status, score_metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, 'PROPOSED', ?, ?)
+            """,
+            (plan_version_id, target_trk["id"], chosen["vendor_id"], chosen["vendor_batch_id"], hc, json.dumps({"manual_selection": True, "reason": reason, "selected_by": reviewer_name}), now),
+        )
+        conn.execute(
+            "UPDATE plan_versions SET status = ?, content_hash = ?, feasibility_status = ?, summary_json = ? WHERE id = ?",
+            (new_status, chash, "BLOCKED" if hard_blockers else "FEASIBLE", json.dumps(summary, default=str), plan_version_id),
+        )
+        # Update FORECAST / PROPOSED ledger rows strictly for this unapproved plan version
+        new_train_cost = int(chosen["fee_per_trainee_paise"]) * hc
+        conn.execute(
+            "UPDATE financial_ledger_entries SET amount_paise = ?, notes = ? WHERE project_id = ? AND plan_version_id = ? AND training_track_id = ? AND charge_type = 'TRAINING_FEE' AND charge_status IN ('FORECAST','PROPOSED')",
+            (new_train_cost, f"Updated batch {chosen['batch_code']} ({hc} × {format_inr(int(chosen['fee_per_trainee_paise']))}) — manual selection.", project_id, plan_version_id, target_trk["id"]),
+        )
+        if bool(target_trk["version_cert"]):
+            new_cert_cost = int(chosen.get("certification_fee_paise") or 0) * hc
+            conn.execute(
+                "UPDATE financial_ledger_entries SET amount_paise = ? WHERE project_id = ? AND plan_version_id = ? AND training_track_id = ? AND charge_type = 'CERTIFICATION_FEE' AND charge_status IN ('FORECAST','PROPOSED')",
+                (new_cert_cost, project_id, plan_version_id, target_trk["id"]),
+            )
+    record_rule_evaluations(db, run_id=None, project_id=project_id, plan_version_id=plan_version_id, results=rule_results)
+    return True, f"Selected {chosen['vendor_name']} ({chosen['batch_code']}) for {skill} on Plan v{pv_d['version_number']} ({new_status}).", {
+        "plan_version_id": plan_version_id,
+        "status": new_status,
+        "content_hash": chash,
+        "batch_code": chosen["batch_code"],
+        "vendor_name": chosen["vendor_name"],
+        "forecast": forecast,
+        "rules": [r.to_dict() for r in rule_results],
+    }
+

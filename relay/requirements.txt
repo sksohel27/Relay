@@ -1,0 +1,11 @@
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.30.0,<1.0.0
+pydantic>=2.8.0,<3.0.0
+python-multipart>=0.0.9,<1.0.0
+pymupdf>=1.24.0,<2.0.0
+Pillow>=10.4.0,<12.0.0
+pytest>=8.3.0,<9.0.0
+httpx>=0.27.0,<1.0.0
+psutil>=5.9.0,<7.0.0
+# Optional local OCR fallback (requires system Tesseract binary if enabled):
+# pytesseract>=0.3.13

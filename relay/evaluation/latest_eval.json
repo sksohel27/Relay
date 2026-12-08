@@ -1,0 +1,613 @@
+{
+  "generated_at": "2026-12-08T09:32:38.327389+00:00",
+  "platform": "linux",
+  "memory_snapshot": {
+    "platform": "linux",
+    "current_rss_mb": 38.67,
+    "peak_working_set_mb": 38.84,
+    "memory_method": "proc_status+posix_rusage"
+  },
+  "ollama_live_status": "offline",
+  "requested_models": null,
+  "summary": {
+    "total_cases": 16,
+    "deterministic_total": 15,
+    "passed": 15,
+    "failed": 0,
+    "skipped_live_ollama": 1,
+    "pass_rate_executed_pct": 100.0,
+    "ev16_probe_status": "SKIPPED_OLLAMA_OFFLINE",
+    "ev16_note": "EV-16 is an Ollama availability probe only, excluded from extraction accuracy counts.",
+    "live_llm_status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+    "real_ocr_status": "NOT_EXECUTED_OLLAMA_OFFLINE"
+  },
+  "cases": [
+    {
+      "id": "EV-01",
+      "category": "Brief Extraction",
+      "title": "Clear brief extraction & allocation (fallback parser)",
+      "mode": "deterministic_fallback",
+      "status": "PASSED",
+      "duration_ms": 83,
+      "details": "Extracted headcount=18, mode=on-site, Computer (CLIENT, cert=True), allocated NV-1"
+    },
+    {
+      "id": "EV-02",
+      "category": "Missing Fields",
+      "title": "Vague brief emits clarifications & blocks activation",
+      "mode": "deterministic_fallback",
+      "status": "PASSED",
+      "duration_ms": 66,
+      "details": "Flagged 7 missing fields and generated 8 clarification questions"
+    },
+    {
+      "id": "EV-03",
+      "category": "Clarification",
+      "title": "Multi-round clarification merges into v2",
+      "mode": "deterministic_fallback",
+      "status": "PASSED",
+      "duration_ms": 94,
+      "details": "Merged clarification round v1 -> v2 (NEEDS_CLARIFICATION)"
+    },
+    {
+      "id": "EV-04",
+      "category": "Identity",
+      "title": "Generic fuzzy spelling resolution",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 1,
+      "details": "Resolved spelling variant via tier=FUZZY_FUZZY_TOKENS, confidence=0.917"
+    },
+    {
+      "id": "EV-05",
+      "category": "Identity",
+      "title": "Ambiguous close-pair escalates to review",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Escalated close pair cleanly to AMBIGUOUS (2 candidates)"
+    },
+    {
+      "id": "EV-06",
+      "category": "Identity",
+      "title": "Exact ID vs email conflict guard",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Blocked silent ID overwrite on email conflict (status=CONFLICTING_ID)"
+    },
+    {
+      "id": "EV-07",
+      "category": "Modality",
+      "title": "WhatsApp consent YES/NO/QUESTION/UNDECIDED split",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "4/4 consent modalities separated strictly"
+    },
+    {
+      "id": "EV-08",
+      "category": "Vendor Optimizer",
+      "title": "Trainee fee cap rejection (>\u20b93,000)",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Rejected \u20b93,500 trainee-paid batch (> \u20b93,000 cap)"
+    },
+    {
+      "id": "EV-09",
+      "category": "Vendor Optimizer",
+      "title": "Overlapping timetable rejection",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Rejected overlapping Mon-Fri 10:00-13:00 vs 11:00-14:00 pair (PARTIALLY_FEASIBLE, 1 conflict)"
+    },
+    {
+      "id": "EV-10",
+      "category": "Business Rules",
+      "title": "Exact 80% attendance BP & 60/59 score boundaries",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Verified 80.0% / 75.0% basis-point attendance and 60 / 59 score thresholds"
+    },
+    {
+      "id": "EV-11",
+      "category": "State Machines",
+      "title": "Forbidden jump transition & cert gating",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Blocked illegal stage jump and unpassed certification attempt"
+    },
+    {
+      "id": "EV-12",
+      "category": "Approvals",
+      "title": "Unapproved send block & edit hash invalidation",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 55,
+      "details": "Blocked unapproved dispatch and invalidated approval on body edit"
+    },
+    {
+      "id": "EV-13",
+      "category": "Plan Versioning",
+      "title": "Account Lead & PR-05 enforcement + no double charge",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 153,
+      "details": "Blocked Coordinator on v1 & v2; enforced Account Lead + PR-05 at \u20b91,00,000 COMMITTED ABC spend (\u20b90 premature INCURRED); zero double-charging"
+    },
+    {
+      "id": "EV-14",
+      "category": "Security",
+      "title": "Prompt injection scanner & PDF magic-byte check",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Detected 1 injection pattern(s) and blocked spoofed PDF magic bytes"
+    },
+    {
+      "id": "EV-15",
+      "category": "Document OCR",
+      "title": "Synthetic native PDF page extraction",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 1,
+      "details": "Extracted 41 chars natively from synthetic PDF (pages=1)"
+    },
+    {
+      "id": "EV-16",
+      "category": "Live Ollama Probe",
+      "title": "Ollama runtime availability probe (qwen3:4b) \u2014 NOT accuracy",
+      "mode": "availability_probe",
+      "is_health_probe": true,
+      "status": "SKIPPED_OLLAMA_OFFLINE",
+      "duration_ms": 7,
+      "details": "Ollama not reachable or qwen3:4b not ready at http://127.0.0.1:11434; live inference not executed."
+    }
+  ],
+  "deterministic_cases": [
+    {
+      "id": "EV-01",
+      "category": "Brief Extraction",
+      "title": "Clear brief extraction & allocation (fallback parser)",
+      "mode": "deterministic_fallback",
+      "status": "PASSED",
+      "duration_ms": 83,
+      "details": "Extracted headcount=18, mode=on-site, Computer (CLIENT, cert=True), allocated NV-1"
+    },
+    {
+      "id": "EV-02",
+      "category": "Missing Fields",
+      "title": "Vague brief emits clarifications & blocks activation",
+      "mode": "deterministic_fallback",
+      "status": "PASSED",
+      "duration_ms": 66,
+      "details": "Flagged 7 missing fields and generated 8 clarification questions"
+    },
+    {
+      "id": "EV-03",
+      "category": "Clarification",
+      "title": "Multi-round clarification merges into v2",
+      "mode": "deterministic_fallback",
+      "status": "PASSED",
+      "duration_ms": 94,
+      "details": "Merged clarification round v1 -> v2 (NEEDS_CLARIFICATION)"
+    },
+    {
+      "id": "EV-04",
+      "category": "Identity",
+      "title": "Generic fuzzy spelling resolution",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 1,
+      "details": "Resolved spelling variant via tier=FUZZY_FUZZY_TOKENS, confidence=0.917"
+    },
+    {
+      "id": "EV-05",
+      "category": "Identity",
+      "title": "Ambiguous close-pair escalates to review",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Escalated close pair cleanly to AMBIGUOUS (2 candidates)"
+    },
+    {
+      "id": "EV-06",
+      "category": "Identity",
+      "title": "Exact ID vs email conflict guard",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Blocked silent ID overwrite on email conflict (status=CONFLICTING_ID)"
+    },
+    {
+      "id": "EV-07",
+      "category": "Modality",
+      "title": "WhatsApp consent YES/NO/QUESTION/UNDECIDED split",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "4/4 consent modalities separated strictly"
+    },
+    {
+      "id": "EV-08",
+      "category": "Vendor Optimizer",
+      "title": "Trainee fee cap rejection (>\u20b93,000)",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Rejected \u20b93,500 trainee-paid batch (> \u20b93,000 cap)"
+    },
+    {
+      "id": "EV-09",
+      "category": "Vendor Optimizer",
+      "title": "Overlapping timetable rejection",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Rejected overlapping Mon-Fri 10:00-13:00 vs 11:00-14:00 pair (PARTIALLY_FEASIBLE, 1 conflict)"
+    },
+    {
+      "id": "EV-10",
+      "category": "Business Rules",
+      "title": "Exact 80% attendance BP & 60/59 score boundaries",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Verified 80.0% / 75.0% basis-point attendance and 60 / 59 score thresholds"
+    },
+    {
+      "id": "EV-11",
+      "category": "State Machines",
+      "title": "Forbidden jump transition & cert gating",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Blocked illegal stage jump and unpassed certification attempt"
+    },
+    {
+      "id": "EV-12",
+      "category": "Approvals",
+      "title": "Unapproved send block & edit hash invalidation",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 55,
+      "details": "Blocked unapproved dispatch and invalidated approval on body edit"
+    },
+    {
+      "id": "EV-13",
+      "category": "Plan Versioning",
+      "title": "Account Lead & PR-05 enforcement + no double charge",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 153,
+      "details": "Blocked Coordinator on v1 & v2; enforced Account Lead + PR-05 at \u20b91,00,000 COMMITTED ABC spend (\u20b90 premature INCURRED); zero double-charging"
+    },
+    {
+      "id": "EV-14",
+      "category": "Security",
+      "title": "Prompt injection scanner & PDF magic-byte check",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 0,
+      "details": "Detected 1 injection pattern(s) and blocked spoofed PDF magic bytes"
+    },
+    {
+      "id": "EV-15",
+      "category": "Document OCR",
+      "title": "Synthetic native PDF page extraction",
+      "mode": "deterministic",
+      "status": "PASSED",
+      "duration_ms": 1,
+      "details": "Extracted 41 chars natively from synthetic PDF (pages=1)"
+    }
+  ],
+  "availability_probe": {
+    "id": "EV-16",
+    "category": "Live Ollama Probe",
+    "title": "Ollama runtime availability probe (qwen3:4b) \u2014 NOT accuracy",
+    "mode": "availability_probe",
+    "is_health_probe": true,
+    "status": "SKIPPED_OLLAMA_OFFLINE",
+    "duration_ms": 7,
+    "details": "Ollama not reachable or qwen3:4b not ready at http://127.0.0.1:11434; live inference not executed."
+  },
+  "live_llm_eval": {
+    "execution_status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+    "reason": "Ollama unreachable at http://127.0.0.1:11434: <urlopen error [Errno 111] Connection refused>",
+    "configured_primary_model": "qwen3:4b",
+    "configured_fallback_model": "",
+    "models_evaluated": [],
+    "model_comparison": null
+  },
+  "real_ocr_eval": {
+    "ocr_model": "glm-ocr:q8_0",
+    "fixtures_dir": "relay/evaluation/fixtures",
+    "fixture_count": 8,
+    "execution_status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+    "native_pdf_pages_verified": "1/1",
+    "measured_ocr_pages": 0,
+    "mean_cer": null,
+    "mean_wer": null,
+    "mean_critical_field_accuracy": null,
+    "fixture_results": [
+      {
+        "id": "OCR-01",
+        "filename": "attendance_clean.png",
+        "kind": "image_png",
+        "condition": "clean_printed_attendance",
+        "byte_size": 2395,
+        "ocr_model": "glm-ocr:q8_0",
+        "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+        "cer": null,
+        "wer": null,
+        "critical_field_accuracy": null
+      },
+      {
+        "id": "OCR-02",
+        "filename": "scores_clean.png",
+        "kind": "image_png",
+        "condition": "clean_printed_scores",
+        "byte_size": 2948,
+        "ocr_model": "glm-ocr:q8_0",
+        "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+        "cer": null,
+        "wer": null,
+        "critical_field_accuracy": null
+      },
+      {
+        "id": "OCR-03",
+        "filename": "fee_note.png",
+        "kind": "image_png",
+        "condition": "clean_financial_memo",
+        "byte_size": 2963,
+        "ocr_model": "glm-ocr:q8_0",
+        "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+        "cer": null,
+        "wer": null,
+        "critical_field_accuracy": null
+      },
+      {
+        "id": "OCR-04",
+        "filename": "attendance_rotated_90.png",
+        "kind": "image_png",
+        "condition": "rotated_90_cw_scan",
+        "byte_size": 2619,
+        "ocr_model": "glm-ocr:q8_0",
+        "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+        "cer": null,
+        "wer": null,
+        "critical_field_accuracy": null
+      },
+      {
+        "id": "OCR-05",
+        "filename": "scores_low_quality.png",
+        "kind": "image_png",
+        "condition": "low_contrast_noisy_scan",
+        "byte_size": 10664,
+        "ocr_model": "glm-ocr:q8_0",
+        "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+        "cer": null,
+        "wer": null,
+        "critical_field_accuracy": null
+      },
+      {
+        "id": "OCR-06",
+        "filename": "uncertain_digits.png",
+        "kind": "image_png",
+        "condition": "smudged_uncertain_digits",
+        "byte_size": 6329,
+        "ocr_model": "glm-ocr:q8_0",
+        "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+        "cer": null,
+        "wer": null,
+        "critical_field_accuracy": null
+      },
+      {
+        "id": "OCR-07",
+        "filename": "mixed_native_and_scan.pdf",
+        "kind": "pdf_mixed",
+        "condition": "mixed_page1_native_page2_scanned",
+        "byte_size": 4183,
+        "page_count": 2,
+        "status": "PARTIAL_NATIVE_ONLY_OLLAMA_OFFLINE",
+        "pages": [
+          {
+            "page_number": 1,
+            "expected_method": "native_text",
+            "actual_method": "native_stdlib",
+            "status": "PASSED",
+            "cer": 0.0,
+            "wer": 0.0,
+            "critical_field_accuracy": 1.0,
+            "missing_critical_fields": []
+          },
+          {
+            "page_number": 2,
+            "expected_method": "glm_ocr",
+            "actual_method": "native_stdlib",
+            "ocr_needed_detected": true,
+            "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+            "cer": null,
+            "wer": null,
+            "critical_field_accuracy": null
+          }
+        ]
+      },
+      {
+        "id": "OCR-08",
+        "filename": "scanned_only.pdf",
+        "kind": "pdf_scanned",
+        "condition": "scanned_only_financial_pdf",
+        "byte_size": 3901,
+        "page_count": 1,
+        "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+        "pages": [
+          {
+            "page_number": 1,
+            "expected_method": "glm_ocr",
+            "actual_method": "native_stdlib",
+            "ocr_needed_detected": true,
+            "status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+            "cer": null,
+            "wer": null,
+            "critical_field_accuracy": null
+          }
+        ]
+      }
+    ],
+    "metric_unit_checks": [
+      {
+        "name": "exact_match_formula",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0,
+        "wer": 0.0,
+        "status": "PASSED"
+      },
+      {
+        "name": "single_char_sub_0_O",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0455,
+        "wer": 0.25,
+        "status": "PASSED"
+      },
+      {
+        "name": "single_char_sub_1_I",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0476,
+        "wer": 0.25,
+        "status": "PASSED"
+      }
+    ],
+    "metric_unit_checks_note": "Levenshtein CER/WER math unit checks ONLY \u2014 never reported as measured GLM-OCR accuracy."
+  },
+  "cached_inference_checks": {
+    "note": "Live LLM evaluation always executes with use_cache=False; inference cache behavior is tested independently in relay/tests/test_relay_suite.py."
+  },
+  "mocked_inference_checks": {
+    "note": "Deterministic mocked-transport LLM/OOM/timeout/retry tests run in relay/tests/test_relay_suite.py and are never blended into live Ollama scores."
+  },
+  "ocr_eval": {
+    "execution_status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+    "measured_ocr_pages": 0,
+    "mean_cer": null,
+    "mean_wer": null,
+    "mean_critical_field_accuracy": null,
+    "metric_unit_checks": [
+      {
+        "name": "exact_match_formula",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0,
+        "wer": 0.0,
+        "status": "PASSED"
+      },
+      {
+        "name": "single_char_sub_0_O",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0455,
+        "wer": 0.25,
+        "status": "PASSED"
+      },
+      {
+        "name": "single_char_sub_1_I",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0476,
+        "wer": 0.25,
+        "status": "PASSED"
+      }
+    ],
+    "synthetic_cases": [
+      {
+        "name": "exact_match_formula",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0,
+        "wer": 0.0,
+        "status": "PASSED"
+      },
+      {
+        "name": "single_char_sub_0_O",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0455,
+        "wer": 0.25,
+        "status": "PASSED"
+      },
+      {
+        "name": "single_char_sub_1_I",
+        "method": "levenshtein_formula_unit_check",
+        "is_measured_ocr_accuracy": false,
+        "cer": 0.0476,
+        "wer": 0.25,
+        "status": "PASSED"
+      }
+    ]
+  },
+  "scale_benchmarks": [
+    {
+      "trainees": 20,
+      "seed_ms": 16,
+      "attendance_ingest_ms": 1,
+      "recalc_ms": 3,
+      "paginated_query_ms": 2,
+      "ledger_reconcile_ms": 2,
+      "db_size_kb": 428,
+      "current_rss_mb": 38.79,
+      "peak_working_set_mb": 39.05,
+      "rss_mb": 38.79,
+      "memory_method": "proc_status+posix_rusage",
+      "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
+    },
+    {
+      "trainees": 100,
+      "seed_ms": 51,
+      "attendance_ingest_ms": 3,
+      "recalc_ms": 5,
+      "paginated_query_ms": 2,
+      "ledger_reconcile_ms": 3,
+      "db_size_kb": 484,
+      "current_rss_mb": 38.89,
+      "peak_working_set_mb": 39.14,
+      "rss_mb": 38.89,
+      "memory_method": "proc_status+posix_rusage",
+      "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
+    },
+    {
+      "trainees": 1000,
+      "seed_ms": 79,
+      "attendance_ingest_ms": 16,
+      "recalc_ms": 26,
+      "paginated_query_ms": 2,
+      "ledger_reconcile_ms": 19,
+      "db_size_kb": 1148,
+      "current_rss_mb": 41.98,
+      "peak_working_set_mb": 42.49,
+      "rss_mb": 41.98,
+      "memory_method": "proc_status+posix_rusage",
+      "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
+    },
+    {
+      "trainees": 10000,
+      "seed_ms": 824,
+      "attendance_ingest_ms": 136,
+      "recalc_ms": 238,
+      "paginated_query_ms": 9,
+      "ledger_reconcile_ms": 189,
+      "db_size_kb": 7572,
+      "current_rss_mb": 68.07,
+      "peak_working_set_mb": 75.2,
+      "rss_mb": 68.07,
+      "memory_method": "proc_status+posix_rusage",
+      "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
+    }
+  ]
+}

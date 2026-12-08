@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-brand: #FFA500;
+  --color-brand-dark: #FF7900;
+  --color-brand-ink: #A34E00;
+  --color-canvas: #F5F5F5;
+  --color-surface: #FFFFFF;
+  --color-surface-muted: #EEEEEE;
+  --color-border: #DDDDDD;
+  --color-ink: #303030;
+  --color-ink-muted: #666666;
+  --color-ok: #16843A;
+  --color-warn: #B45309;
+  --color-warn-bar: #D97706;
+  --color-err: #C62828;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #F5F5F5;
+    color: #303030;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    color: #303030;
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .relay-card {
+    background-color: #FFFFFF;
+    border: 1px solid #DDDDDD;
+    border-radius: 6px;
+  }
+
+  .heading-accent {
+    position: relative;
+    display: inline-block;
+    padding-bottom: 6px;
+  }
+
+  .heading-accent::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 36px;
+    height: 3px;
+    background-color: #FFA500;
+    border-radius: 1px;
+  }
+
+  .btn-brand {
+    background-color: #FFA500;
+    color: #1F1F1F;
+    font-weight: 600;
+    border: 1px solid #E59400;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .btn-brand:hover:not(:disabled) {
+    background-color: #FF7900;
+    border-color: #E06B00;
+    color: #111111;
+  }
+
+  .btn-brand:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .btn-dark {
+    background-color: #303030;
+    color: #FFFFFF;
+    font-weight: 600;
+    border: 1px solid #303030;
+    transition: background-color 120ms ease;
+  }
+
+  .btn-dark:hover:not(:disabled) {
+    background-color: #1A1A1A;
+  }
+
+  .btn-dark:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .btn-secondary {
+    background-color: #FFFFFF;
+    color: #303030;
+    font-weight: 500;
+    border: 1px solid #DDDDDD;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    background-color: #EEEEEE;
+    border-color: #CCCCCC;
+  }
+
+  .btn-secondary:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .relay-input {
+    background-color: #FFFFFF;
+    color: #303030;
+    border: 1px solid #DDDDDD;
+    border-radius: 5px;
+    padding: 0.45rem 0.65rem;
+    font-size: 0.85rem;
+  }
+
+  .relay-input:focus {
+    outline: none;
+    border-color: #FF7900;
+    box-shadow: 0 0 0 2px rgba(255, 165, 0, 0.2);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

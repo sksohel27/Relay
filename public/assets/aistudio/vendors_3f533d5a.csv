@@ -1,0 +1,9 @@
+vendor_id,vendor_name,city,mode,skill,fee_per_trainee_inr,certification_offered,certification_fee_inr,seats_per_batch,contact_email
+V1,SkillCraft Academy,Kolkata,classroom,Computer,4000,yes,1500,25,batches@skillcraft.example.com
+V1,SkillCraft Academy,Kolkata,classroom,Business,2500,no,,25,batches@skillcraft.example.com
+V2,LogicLeap Institute,Kolkata,classroom,Logic,3500,no,,12,admissions@logicleap.example.com
+V3,BizTalk Trainers,Kolkata,classroom,Business,2000,no,,30,ops@biztalk.example.com
+V4,CodeNest Online,(online),online,Computer,3200,no,,50,hello@codenest.example.com
+V4,CodeNest Online,(online),online,Logic,3000,no,,50,hello@codenest.example.com
+V5,Eastern Skills Hub,Bhubaneswar,classroom,Computer,3800,yes,1500,15,info@easternskills.example.com
+V5,Eastern Skills Hub,Bhubaneswar,classroom,Business,2400,no,,15,info@easternskills.example.com

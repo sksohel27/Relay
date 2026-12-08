@@ -1,0 +1,193 @@
+{
+  "schema_version": "ocr_fixtures.v1",
+  "note": "Independent synthetic binary PNG & PDF fixtures (non-sample entities) for GLM-OCR and selective PDF OCR evaluation.",
+  "fixtures": [
+    {
+      "filename": "attendance_clean.png",
+      "sha256": "58fbf04e97a6024761fd6564e1adab6e368906d4f9a2a1adeba21ef03d4960b8",
+      "byte_size": 2395,
+      "id": "OCR-01",
+      "kind": "image_png",
+      "condition": "clean_printed_attendance",
+      "ocr_mode": "table",
+      "expect_review": false,
+      "ground_truth_text": "ATTENDANCE SHEET - BATCH NV-C-10\nDATE: 2027-07-05\nID | NAME | STATUS\nHL01 | KAVYA IYER | P\nHL02 | ROHIT DESAI | A\nHL03 | MEERA NAIR | P\nHL04 | VARUN MENON | P",
+      "critical_fields": [
+        "NV-C-10",
+        "2027-07-05",
+        "HL01",
+        "KAVYA IYER",
+        "HL02",
+        "ROHIT DESAI",
+        "HL03",
+        "HL04"
+      ]
+    },
+    {
+      "filename": "scores_clean.png",
+      "sha256": "accf7b835fb2b3e281b225daba2e5c8531a51b204b7c4373b3ff59648c8e543f",
+      "byte_size": 2948,
+      "id": "OCR-02",
+      "kind": "image_png",
+      "condition": "clean_printed_scores",
+      "ocr_mode": "table",
+      "expect_review": false,
+      "ground_truth_text": "ASSESSMENT RESULTS - BATCH NV-C-10\nTEST DATE: 2027-07-09\nID | NAME | SCORE | RESULT\nHL01 | KAVYA IYER | 78 | PASS\nHL02 | ROHIT DESAI | 54 | FAIL\nHL03 | MEERA NAIR | 60 | PASS\nHL04 | VARUN MENON | 91 | PASS",
+      "critical_fields": [
+        "NV-C-10",
+        "2027-07-09",
+        "78",
+        "54",
+        "60",
+        "91",
+        "PASS",
+        "FAIL"
+      ]
+    },
+    {
+      "filename": "fee_note.png",
+      "sha256": "6a812ce846d638d2a1fcd2c2a3dd158a4478d9be7a94127b7d2a1d29e9569848",
+      "byte_size": 2963,
+      "id": "OCR-03",
+      "kind": "image_png",
+      "condition": "clean_financial_memo",
+      "ocr_mode": "text",
+      "expect_review": false,
+      "ground_truth_text": "VENDOR FEE SCHEDULE - HELIOS LABS\nEFFECTIVE: 2027-07-12\nCOMPUTER TRAINING: INR 4000 PER TRAINEE\nCERTIFICATION EXAM: INR 1200 PER CANDIDATE\nCOHORT LIMIT: 20 SEATS\nTHRESHOLD CHECK: INR 60000",
+      "critical_fields": [
+        "2027-07-12",
+        "4000",
+        "1200",
+        "20",
+        "60000"
+      ]
+    },
+    {
+      "filename": "attendance_rotated_90.png",
+      "sha256": "b32dd236c41c187e4bde25a8022a4ac1d5d65b4f0d24a4c1dec3220fe445d955",
+      "byte_size": 2619,
+      "id": "OCR-04",
+      "kind": "image_png",
+      "condition": "rotated_90_cw_scan",
+      "ocr_mode": "table",
+      "expect_review": true,
+      "ground_truth_text": "ATTENDANCE SHEET - BATCH NV-C-10\nDATE: 2027-07-05\nID | NAME | STATUS\nHL01 | KAVYA IYER | P\nHL02 | ROHIT DESAI | A\nHL03 | MEERA NAIR | P\nHL04 | VARUN MENON | P",
+      "critical_fields": [
+        "NV-C-10",
+        "2027-07-05",
+        "HL01",
+        "HL02",
+        "HL03",
+        "HL04"
+      ]
+    },
+    {
+      "filename": "scores_low_quality.png",
+      "sha256": "2060897c09e1e8e0abe101a5c3de114bbeb2e78f2c976fda090d87a1f3644a3b",
+      "byte_size": 10664,
+      "id": "OCR-05",
+      "kind": "image_png",
+      "condition": "low_contrast_noisy_scan",
+      "ocr_mode": "table",
+      "expect_review": true,
+      "ground_truth_text": "ASSESSMENT RESULTS - BATCH NV-C-10\nTEST DATE: 2027-07-09\nID | NAME | SCORE | RESULT\nHL01 | KAVYA IYER | 78 | PASS\nHL02 | ROHIT DESAI | 54 | FAIL\nHL03 | MEERA NAIR | 60 | PASS\nHL04 | VARUN MENON | 91 | PASS",
+      "critical_fields": [
+        "2027-07-09",
+        "78",
+        "54",
+        "60",
+        "91"
+      ]
+    },
+    {
+      "filename": "uncertain_digits.png",
+      "sha256": "8615f14788dd6c4f42986fbf6659545be032f48c75919d87e6ca8532881e5eed",
+      "byte_size": 6329,
+      "id": "OCR-06",
+      "kind": "image_png",
+      "condition": "smudged_uncertain_digits",
+      "ocr_mode": "text",
+      "expect_review": true,
+      "ground_truth_text": "MANUAL RETEST SLIP - 2027-07-14\nID HL08 SCORE 60 PASS\nID HL10 SCORE 58 FAIL\nFEE REF: INR 3000",
+      "critical_fields": [
+        "2027-07-14",
+        "HL08",
+        "60",
+        "HL10",
+        "58",
+        "3000"
+      ]
+    },
+    {
+      "filename": "mixed_native_and_scan.pdf",
+      "sha256": "cc28eaad42b7ccdc9010b90aba916b8ad8555bc8ef75bc688f3c07cf665ba073",
+      "byte_size": 4183,
+      "id": "OCR-07",
+      "kind": "pdf_mixed",
+      "condition": "mixed_page1_native_page2_scanned",
+      "page_count": 2,
+      "native_pages": [
+        1
+      ],
+      "scanned_pages": [
+        2
+      ],
+      "expect_review": false,
+      "pages": [
+        {
+          "page_number": 1,
+          "expected_method": "native_text",
+          "ground_truth_text": "CLIENT PROJECT BRIEF - ORION SYSTEMS\nDATE: 2027-08-01\nHEADCOUNT: 16 TRAINEES IN CHENNAI ON-SITE\nSKILL: COMPUTER TRAINING PAID BY CLIENT\nCERTIFICATION: MANDATORY BEFORE INTERVIEW 2027-08-20",
+          "critical_fields": [
+            "ORION SYSTEMS",
+            "2027-08-01",
+            "16",
+            "CHENNAI",
+            "2027-08-20"
+          ]
+        },
+        {
+          "page_number": 2,
+          "expected_method": "glm_ocr",
+          "ground_truth_text": "ASSESSMENT RESULTS - BATCH NV-C-10\nTEST DATE: 2027-07-09\nID | NAME | SCORE | RESULT\nHL01 | KAVYA IYER | 78 | PASS\nHL02 | ROHIT DESAI | 54 | FAIL\nHL03 | MEERA NAIR | 60 | PASS\nHL04 | VARUN MENON | 91 | PASS",
+          "critical_fields": [
+            "NV-C-10",
+            "2027-07-09",
+            "78",
+            "54",
+            "60",
+            "91"
+          ]
+        }
+      ]
+    },
+    {
+      "filename": "scanned_only.pdf",
+      "sha256": "3dda4101da02d46664c32158fc9cadd7f266e7fc72706dd7964326f846286387",
+      "byte_size": 3901,
+      "id": "OCR-08",
+      "kind": "pdf_scanned",
+      "condition": "scanned_only_financial_pdf",
+      "page_count": 1,
+      "native_pages": [],
+      "scanned_pages": [
+        1
+      ],
+      "expect_review": false,
+      "pages": [
+        {
+          "page_number": 1,
+          "expected_method": "glm_ocr",
+          "ground_truth_text": "VENDOR FEE SCHEDULE - HELIOS LABS\nEFFECTIVE: 2027-07-12\nCOMPUTER TRAINING: INR 4000 PER TRAINEE\nCERTIFICATION EXAM: INR 1200 PER CANDIDATE\nCOHORT LIMIT: 20 SEATS\nTHRESHOLD CHECK: INR 60000",
+          "critical_fields": [
+            "2027-07-12",
+            "4000",
+            "1200",
+            "20",
+            "60000"
+          ]
+        }
+      ]
+    }
+  ]
+}

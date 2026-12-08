@@ -1,0 +1,8 @@
+From: SkillCraft Batches <batches@skillcraft.example.com>
+To: Neha Kapoor <neha.kapoor@abccorp.example.com>
+Date: Thu, 19 Nov 2026 11:05 IST
+Subject: resending Wednesday attendance
+
+Hi Neha, resending yesterday's (18 Nov) attendance sheet as the earlier file had a formatting issue on our side. Please use this one.
+Also, Nikhil Prasad has been added to SC-C-46 from Tuesday. Sorry for the Monday mix-up.
+Regards, SkillCraft
