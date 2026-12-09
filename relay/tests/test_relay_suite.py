@@ -7878,5 +7878,1582 @@ class TestTenPointTargetedCorrectionsSuite(unittest.TestCase):
         self.assertEqual(rep["live_summary"]["execution_status"], "SKIPPED_BY_FLAG")
 
 
+class TestAttributeEvidenceRecoveryAndValidation(unittest.TestCase):
+    """Verify attribute-level evidence recovery, semantic validation, conflict escalation, and bounded efficiency."""
+
+    @staticmethod
+    def _empty_fields() -> Dict[str, Any]:
+        return {
+            k: {"value": None, "extraction_status": "UNKNOWN", "supporting_quote": "", "confidence_estimate": 0.0}
+            for k in (
+                "client_name", "contact_name", "contact_email", "role_title",
+                "location", "headcount", "work_mode", "training_mode_preference",
+                "preferred_vendor", "start_date", "interview_date", "offer_date", "joining_date",
+            )
+        }
+
+    @staticmethod
+    def _make_catalog() -> List[Dict[str, Any]]:
+        return [
+            {
+                "vendor_batch_id": 801, "vendor_id": 81, "vendor_code": "V-KCH", "vendor_name": "Malabar Skill Works",
+                "city": "Kochi", "mode": "on-site", "skill": "Computer", "batch_code": "MSW-C1",
+                "start_date": "2027-01-04", "end_date": "2027-01-08", "sessions_schedule": "Mon-Fri 10:00-13:00",
+                "seats_left": 30, "seats_total": 30, "fee_per_trainee_paise": 250000, "certification_offered": 1, "certification_fee_paise": 50000,
+            },
+            {
+                "vendor_batch_id": 802, "vendor_id": 82, "vendor_code": "V-BZA", "vendor_name": "Coastal Skills",
+                "city": "Kochi", "mode": "on-site", "skill": "Business", "batch_code": "CS-B1",
+                "start_date": "2027-01-11", "end_date": "2027-01-15", "sessions_schedule": "Mon-Fri 10:00-13:00",
+                "seats_left": 30, "seats_total": 30, "fee_per_trainee_paise": 300000, "certification_offered": 0, "certification_fee_paise": 0,
+            },
+        ]
+
+    @staticmethod
+    def _policy() -> Dict[str, Any]:
+        return {
+            "version_tag": "test-pol-v1",
+            "min_attendance_pct": 80,
+            "pass_score": 60,
+            "max_assessment_attempts": 2,
+            "trainee_fee_cap_paise": 300000,
+            "abc_approval_threshold_paise": 6000000,
+        }
+
+    def test_01_correct_value_with_reused_quote_recovers_without_regen_and_skips_cache(self) -> None:
+        from relay.agents.planner import run_planner_agent
+
+        brief = (
+            "Meridian Health needs 14 trainees in Kochi on-site.\n"
+            "Computer and Business training are mandatory for all 14 trainees.\n"
+            "Logic training is not required.\n"
+            "Computer certification is mandatory for all 14 trainees.\n"
+            "Business certification is not required.\n"
+            "Meridian Health will pay for Computer training and certification.\n"
+            "ABC Corp will pay for Business training.\n"
+            "Training start: 2027-01-04. Interviews: 2027-01-14."
+        )
+        calls: List[int] = []
+
+        def _t(endpoint: str, payload: Any, _tmo: int) -> Dict[str, Any]:
+            if endpoint.endswith("/api/version"):
+                return {"version": "0.9.0"}
+            if endpoint.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:t01"}]}
+            if endpoint.endswith("/api/ps"):
+                return {"models": []}
+            calls.append(1)
+            f = self._empty_fields()
+            f["client_name"] = {"value": "Meridian Health", "extraction_status": "KNOWN", "supporting_quote": "Meridian Health needs 14 trainees in Kochi", "confidence_estimate": 0.96}
+            f["location"] = {"value": "Kochi", "extraction_status": "KNOWN", "supporting_quote": "in Kochi on-site", "confidence_estimate": 0.96}
+            f["headcount"] = {"value": 14, "extraction_status": "KNOWN", "supporting_quote": "needs 14 trainees", "confidence_estimate": 0.96}
+            f["work_mode"] = {"value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "in Kochi on-site", "confidence_estimate": 0.95}
+            f["start_date"] = {"value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Training start: 2027-01-04", "confidence_estimate": 0.96}
+            f["interview_date"] = {"value": "2027-01-14", "extraction_status": "KNOWN", "supporting_quote": "Interviews: 2027-01-14", "confidence_estimate": 0.96}
+            return {
+                "model": "qwen3:4b",
+                "done_reason": "stop",
+                "prompt_eval_count": 510,
+                "eval_count": 190,
+                "message": {"content": json.dumps({
+                    "fields": f,
+                    "tracks": [
+                        {
+                            "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                            "certification_required": True, "certification_status": "KNOWN", "certification_scope": "ALL_TRAINEES",
+                            "supporting_quote": "Computer and Business training are mandatory for all 14 trainees.",
+                            "requirement_quote": "Computer and Business training are mandatory for all 14 trainees.",
+                            "payer_quote": "Meridian Health will pay for Computer training and certification.",
+                            "certification_quote": "Computer certification is mandatory for all 14 trainees.",
+                            "certification_scope_quote": "Computer certification is mandatory for all 14 trainees.",
+                            "confidence_estimate": 0.96,
+                        },
+                        {
+                            "skill": "Business", "required": True, "payer": "ABC", "payer_status": "KNOWN",
+                            "certification_required": False, "certification_status": "KNOWN", "certification_scope": "NONE",
+                            "supporting_quote": "ABC Corp will pay for Business training.",
+                            "requirement_quote": "Computer and Business training are mandatory for all 14 trainees.",
+                            "payer_quote": "ABC Corp will pay for Business training.",
+                            # Reproduces exact real-model single-quote reuse failure!
+                            "certification_quote": "ABC Corp will pay for Business training.",
+                            "certification_scope_quote": "ABC Corp will pay for Business training.",
+                            "confidence_estimate": 0.94,
+                        },
+                        {
+                            "skill": "Logic", "required": False, "payer": "UNKNOWN", "payer_status": "UNKNOWN",
+                            "certification_required": None, "certification_status": "UNKNOWN", "certification_scope": "UNKNOWN",
+                            "supporting_quote": "Logic training is not required.",
+                            "requirement_quote": "Logic training is not required.",
+                            "confidence_estimate": 0.96,
+                        },
+                    ],
+                    "contradictions": [],
+                    "client_questions": [],
+                })},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_t, allow_fallback=False)
+            res = run_planner_agent(
+                brief_text=brief, catalog_batches=self._make_catalog(), reserved_by_batch={},
+                policy=self._policy(), model_manager=orch.model_manager, doc_id=1, allow_fallback=False, use_cache=True, default_year=2027,
+            )
+            self.assertTrue(res["ok"], res.get("error_message"))
+            self.assertEqual(len(calls), 1, "Single-quote attribute mismatch should recover deterministically in 1 LLM call!")
+            self.assertTrue(res.get("attribute_recovery_applied"))
+            self.assertEqual(res.get("attribute_recovery_failures"), [])
+            po = res["planner_output"]
+            biz = [t for t in po.tracks if t.skill == "Business"][0]
+            self.assertEqual(biz.certification_required, False)
+            self.assertEqual(biz.certification_status, "KNOWN")
+            self.assertEqual(biz.evidence_by_attribute.get("certification"), "Business certification is not required.")
+            with orch.db.read() as conn:
+                cache_cnt = int(conn.execute("SELECT COUNT(*) FROM inference_cache").fetchone()[0])
+            self.assertEqual(cache_cnt, 0, "Invalid/recovered raw LLM output must NOT be committed to cache!")
+
+    def test_02_correct_evidence_with_incorrect_value_targeted_repair(self) -> None:
+        from relay.agents.planner import run_planner_agent
+
+        brief = (
+            "Cedar MedTech needs 12 trainees in Kochi.\n"
+            "Business training is mandatory.\n"
+            "ABC Corp will pay for Business training.\n"
+            "Business certification is not required.\n"
+            "Start 2027-01-04."
+        )
+        call_prompts: List[str] = []
+
+        def _t(endpoint: str, payload: Any, _tmo: int) -> Dict[str, Any]:
+            if endpoint.endswith("/api/version"):
+                return {"version": "0.9.0"}
+            if endpoint.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:t02"}]}
+            if endpoint.endswith("/api/ps"):
+                return {"models": []}
+            u_msg = str((payload.get("messages") or [{}])[-1].get("content") or "")
+            call_prompts.append(u_msg)
+            if "Targeted Track Attribute Repair" in u_msg:
+                return {
+                    "model": "qwen3:4b",
+                    "done_reason": "stop",
+                    "prompt_eval_count": 210,
+                    "eval_count": 48,
+                    "message": {"content": json.dumps({
+                        "skill": "Business",
+                        "certification_required": False,
+                        "certification_status": "KNOWN",
+                        "certification_scope": "NONE",
+                        "certification_count": None,
+                        "certification_quote": "Business certification is not required.",
+                        "certification_scope_quote": "Business certification is not required.",
+                    })},
+                }
+            f = self._empty_fields()
+            f["client_name"] = {"value": "Cedar MedTech", "extraction_status": "KNOWN", "supporting_quote": "Cedar MedTech needs 12 trainees", "confidence_estimate": 0.95}
+            f["location"] = {"value": "Kochi", "extraction_status": "KNOWN", "supporting_quote": "in Kochi.", "confidence_estimate": 0.95}
+            f["headcount"] = {"value": 12, "extraction_status": "KNOWN", "supporting_quote": "needs 12 trainees", "confidence_estimate": 0.95}
+            f["start_date"] = {"value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Start 2027-01-04.", "confidence_estimate": 0.95}
+            return {
+                "model": "qwen3:4b",
+                "done_reason": "stop",
+                "prompt_eval_count": 420,
+                "eval_count": 150,
+                "message": {"content": json.dumps({
+                    "fields": f,
+                    "tracks": [{
+                        "skill": "Business", "required": True, "payer": "ABC", "payer_status": "KNOWN",
+                        # Wrong boolean value despite correct quote!
+                        "certification_required": True, "certification_status": "KNOWN", "certification_scope": "ALL_TRAINEES",
+                        "supporting_quote": "Business training is mandatory.",
+                        "requirement_quote": "Business training is mandatory.",
+                        "payer_quote": "ABC Corp will pay for Business training.",
+                        "certification_quote": "Business certification is not required.",
+                        "certification_scope_quote": "Business certification is not required.",
+                        "confidence_estimate": 0.9,
+                    }],
+                    "contradictions": [],
+                    "client_questions": [],
+                })},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_t, allow_fallback=False)
+            res = run_planner_agent(
+                brief_text=brief, catalog_batches=self._make_catalog(), reserved_by_batch={},
+                policy=self._policy(), model_manager=orch.model_manager, doc_id=1, allow_fallback=False, use_cache=False, default_year=2027,
+            )
+            self.assertTrue(res["ok"], res.get("error_message"))
+            self.assertEqual(len(call_prompts), 2, f"Expected 1 initial + 1 targeted attribute repair call, got {len(call_prompts)}")
+            biz = [t for t in res["planner_output"].tracks if t.skill == "Business"][0]
+            self.assertEqual(biz.certification_required, False)
+            self.assertEqual(biz.certification_status, "KNOWN")
+            self.assertEqual(res["planner_output"].headcount.value, 12)
+
+    def test_03_negative_cert_vs_negative_training_varied_phrasing(self) -> None:
+        from relay.agents.planner import validate_tracks_semantic
+        from relay.schemas import TrackRequirement
+
+        src1 = (
+            "Computer training is mandatory.\n"
+            "Certification for Business training is not required.\n"
+            "Business training is mandatory.\n"
+            "Logic training is not required."
+        )
+        t_good = [
+            TrackRequirement(
+                skill="Computer", required=True, payer="UNKNOWN", payer_status="UNKNOWN",
+                certification_required=None, certification_status="UNKNOWN",
+                supporting_quote="Computer training is mandatory.",
+                evidence_by_attribute={"required": "Computer training is mandatory."},
+            ),
+            TrackRequirement(
+                skill="Business", required=True, payer="UNKNOWN", payer_status="UNKNOWN",
+                certification_required=False, certification_status="KNOWN", certification_scope="NONE",
+                supporting_quote="Business training is mandatory.",
+                evidence_by_attribute={
+                    "required": "Business training is mandatory.",
+                    "certification": "Certification for Business training is not required.",
+                    "certification_scope": "Certification for Business training is not required.",
+                },
+            ),
+            TrackRequirement(
+                skill="Logic", required=False, payer="UNKNOWN", payer_status="UNKNOWN",
+                certification_required=None, certification_status="UNKNOWN",
+                supporting_quote="Logic training is not required.",
+                evidence_by_attribute={"required": "Logic training is not required."},
+            ),
+        ]
+        h_ok, _ = validate_tracks_semantic(t_good, src1, known_skills=["Computer", "Business", "Logic"])
+        self.assertEqual(h_ok, [])
+
+        # Mistaking cert exclusion quote for training exclusion must fail validation!
+        t_confused = [
+            TrackRequirement(
+                skill="Business", required=False, payer="UNKNOWN", payer_status="UNKNOWN",
+                supporting_quote="Certification for Business training is not required.",
+                evidence_by_attribute={"required": "Certification for Business training is not required."},
+            )
+        ]
+        h_bad, _ = validate_tracks_semantic(t_confused, src1, known_skills=["Computer", "Business", "Logic"])
+        self.assertTrue(len(h_bad) >= 1)
+
+    def test_04_cross_track_evidence_contamination_rejected_and_recovered(self) -> None:
+        from relay.agents.planner import validate_tracks_semantic
+        from relay.schemas import TrackRequirement
+
+        src = (
+            "Computer training is mandatory. Meridian will pay for Computer training.\n"
+            "Computer certification is mandatory for all 12 trainees.\n"
+            "Business training is mandatory. ABC Corp will pay for Business training.\n"
+            "Business certification is not required."
+        )
+        contaminated = [
+            TrackRequirement(
+                skill="Business", required=True, payer="ABC", payer_status="KNOWN",
+                certification_required=False, certification_status="KNOWN",
+                supporting_quote="Business training is mandatory.",
+                evidence_by_attribute={
+                    "required": "Business training is mandatory.",
+                    "payer": "ABC Corp will pay for Business training.",
+                    # Contaminated with Computer's quote!
+                    "certification": "Computer certification is mandatory for all 12 trainees.",
+                },
+            )
+        ]
+        h_cont, _ = validate_tracks_semantic(contaminated, src, known_skills=["Computer", "Business"], client_name="Meridian")
+        self.assertTrue(any("unrelated skill" in e.lower() or "cert" in e.lower() for e in h_cont), h_cont)
+
+    def test_05_valid_multi_attribute_single_quote_accepted(self) -> None:
+        from relay.agents.planner import validate_tracks_semantic
+        from relay.schemas import TrackRequirement
+
+        src = "Meridian Health mandates Computer training paid by Meridian Health with certification for all 12 trainees."
+        t_multi = [
+            TrackRequirement(
+                skill="Computer", required=True, payer="CLIENT", payer_status="KNOWN",
+                certification_required=True, certification_status="KNOWN", certification_scope="ALL_TRAINEES",
+                supporting_quote=src,
+                evidence_by_attribute={
+                    "required": src,
+                    "payer": src,
+                    "certification": src,
+                    "certification_scope": src,
+                },
+            )
+        ]
+        h_ok, _ = validate_tracks_semantic(t_multi, src, known_skills=["Computer"], client_name="Meridian Health")
+        self.assertEqual(h_ok, [])
+
+    def test_06_missing_evidence_and_ambiguous_certification_scope(self) -> None:
+        from relay.agents.planner import run_planner_agent
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            src = "Banyan FinServe needs 16 trainees in Kochi. Computer training required, client pays. Business certification is optional."
+            res = run_planner_agent(
+                brief_text=src, catalog_batches=self._make_catalog(), reserved_by_batch={},
+                policy=self._policy(), model_manager=orch.model_manager, doc_id=1, allow_fallback=True, default_year=2027,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["needs_clarification"])
+            po = res["planner_output"]
+            biz = [t for t in po.tracks if t.skill == "Business"][0]
+            self.assertEqual(biz.certification_status, "UNCONFIRMED")
+            self.assertTrue(any("certification:Business".casefold() == q.field_key.casefold() for q in po.clarification_questions))
+
+    def test_07_conflicting_certification_statements_escalate_human_review(self) -> None:
+        from relay.services.review_service import list_review_items
+
+        src = (
+            b"From: Priya <p@kestrel.example.com>\n\n"
+            b"Kestrel needs 10 trainees in Kochi on-site. Start 2027-01-04. Interviews 2027-01-14.\n"
+            b"Computer training is mandatory. Kestrel will pay for Computer training.\n"
+            b"Computer certification is not required.\n"
+            b"Business training is mandatory. ABC Corp will pay for Business training.\n"
+            b"Business certification is mandatory for all 10 trainees.\n"
+            b"Business certification is not required.\n"
+        )
+
+        def _t(endpoint: str, _p: Any, _tmo: int) -> Dict[str, Any]:
+            if endpoint.endswith("/api/version"):
+                return {"version": "0.9.0"}
+            if endpoint.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:t07"}]}
+            if endpoint.endswith("/api/ps"):
+                return {"models": []}
+            f = self._empty_fields()
+            f["client_name"] = {"value": "Kestrel", "extraction_status": "KNOWN", "supporting_quote": "Kestrel needs 10 trainees in Kochi", "confidence_estimate": 0.95}
+            f["location"] = {"value": "Kochi", "extraction_status": "KNOWN", "supporting_quote": "in Kochi on-site", "confidence_estimate": 0.95}
+            f["headcount"] = {"value": 10, "extraction_status": "KNOWN", "supporting_quote": "needs 10 trainees", "confidence_estimate": 0.95}
+            f["work_mode"] = {"value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "in Kochi on-site", "confidence_estimate": 0.95}
+            f["start_date"] = {"value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Start 2027-01-04.", "confidence_estimate": 0.95}
+            f["interview_date"] = {"value": "2027-01-14", "extraction_status": "KNOWN", "supporting_quote": "Interviews 2027-01-14.", "confidence_estimate": 0.95}
+            return {
+                "model": "qwen3:4b",
+                "done_reason": "stop",
+                "prompt_eval_count": 480,
+                "eval_count": 170,
+                "message": {"content": json.dumps({
+                    "fields": f,
+                    "tracks": [
+                        {
+                            "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                            "certification_required": False, "certification_status": "KNOWN", "certification_scope": "NONE",
+                            "supporting_quote": "Computer training is mandatory.",
+                            "requirement_quote": "Computer training is mandatory.",
+                            "payer_quote": "Kestrel will pay for Computer training.",
+                            "certification_quote": "Computer certification is not required.",
+                            "certification_scope_quote": "Computer certification is not required.",
+                            "confidence_estimate": 0.95,
+                        },
+                        {
+                            "skill": "Business", "required": True, "payer": "ABC", "payer_status": "KNOWN",
+                            # Model arbitrarily picked True while both mandatory & not required appear in source!
+                            "certification_required": True, "certification_status": "KNOWN", "certification_scope": "ALL_TRAINEES",
+                            "supporting_quote": "Business training is mandatory.",
+                            "requirement_quote": "Business training is mandatory.",
+                            "payer_quote": "ABC Corp will pay for Business training.",
+                            "certification_quote": "Business certification is mandatory for all 10 trainees.",
+                            "certification_scope_quote": "Business certification is mandatory for all 10 trainees.",
+                            "confidence_estimate": 0.85,
+                        },
+                    ],
+                    "contradictions": [],
+                    "client_questions": [],
+                })},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_t, allow_fallback=False)
+            p = orch.create_project(client_name="Kestrel", project_code="KS-07", title="Conflict Test", simulated_date="2026-12-20", location="Kochi")
+            r = orch.ingest_brief_and_plan(project_id=int(p["id"]), filename="conflict.txt", raw_bytes=src)
+            self.assertTrue(r["ok"], r.get("error"))
+            self.assertEqual(r["status"], "NEEDS_CLARIFICATION")
+            self.assertTrue(any("conflict" in c.lower() or "contradict" in c.lower() for c in r["contradictions"]), r["contradictions"])
+            revs = list_review_items(orch.db, int(p["id"]), status="OPEN")
+            self.assertTrue(any(rv["category"] == "CONFLICTING_RECORD" for rv in revs), revs)
+
+    def test_08_failed_attribute_recovery_preserves_valid_attrs_and_plan_v1(self) -> None:
+        from relay.services.review_service import list_review_items
+
+        b1 = b"Kestrel needs 10 trainees in Kochi on-site. Start 2027-01-04. Interviews 2027-01-14. Computer training required paid by Kestrel no cert."
+        # Clarification mentions Business track payer/cert ambiguity while model fails recovery on Business payer quote!
+        b2 = b"Business training is also required for all 10 trainees in Kochi. Computer stays client paid without cert."
+
+        def _t(endpoint: str, payload: Any, _tmo: int) -> Dict[str, Any]:
+            if endpoint.endswith("/api/version"):
+                return {"version": "0.9.0"}
+            if endpoint.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:t08"}]}
+            if endpoint.endswith("/api/ps"):
+                return {"models": []}
+            u_msg = str((payload.get("messages") or [{}])[-1].get("content") or "")
+            if "Targeted Track Attribute Repair" in u_msg:
+                # Targeted repair fails to return valid payer quote -> triggers Case D graceful downgrade!
+                return {
+                    "model": "qwen3:4b", "done_reason": "stop", "prompt_eval_count": 120, "eval_count": 20,
+                    "message": {"content": "not valid json"},
+                }
+            f = self._empty_fields()
+            f["client_name"] = {"value": "Kestrel", "extraction_status": "KNOWN", "supporting_quote": "Kestrel needs 10 trainees in Kochi", "confidence_estimate": 0.95}
+            f["location"] = {"value": "Kochi", "extraction_status": "KNOWN", "supporting_quote": "in Kochi on-site.", "confidence_estimate": 0.95}
+            f["headcount"] = {"value": 10, "extraction_status": "KNOWN", "supporting_quote": "needs 10 trainees", "confidence_estimate": 0.95}
+            f["work_mode"] = {"value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "in Kochi on-site.", "confidence_estimate": 0.95}
+            f["start_date"] = {"value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Start 2027-01-04.", "confidence_estimate": 0.95}
+            f["interview_date"] = {"value": "2027-01-14", "extraction_status": "KNOWN", "supporting_quote": "Interviews 2027-01-14.", "confidence_estimate": 0.95}
+            if "Business training is also required" in u_msg:
+                f = self._empty_fields()
+                tracks = [
+                    {
+                        "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                        "certification_required": False, "certification_status": "KNOWN", "certification_scope": "NONE",
+                        "supporting_quote": "Computer stays client paid without cert.",
+                        "requirement_quote": "Computer stays client paid without cert.",
+                        "payer_quote": "Computer stays client paid without cert.",
+                        "certification_quote": "Computer stays client paid without cert.",
+                        "certification_scope_quote": "Computer stays client paid without cert.",
+                        "confidence_estimate": 0.94,
+                    },
+                    {
+                        "skill": "Business", "required": True, "payer": "ABC", "payer_status": "KNOWN",
+                        "certification_required": None, "certification_status": "UNKNOWN",
+                        "supporting_quote": "Business training is also required for all 10 trainees in Kochi.",
+                        "requirement_quote": "Business training is also required for all 10 trainees in Kochi.",
+                        # Invalid/non-payer quote & no payer candidate in source + broken targeted repair!
+                        "payer_quote": "Business training is also required for all 10 trainees in Kochi.",
+                        "confidence_estimate": 0.88,
+                    },
+                ]
+            else:
+                tracks = [
+                    {
+                        "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                        "certification_required": False, "certification_status": "KNOWN", "certification_scope": "NONE",
+                        "supporting_quote": "Computer training required paid by Kestrel no cert.",
+                        "requirement_quote": "Computer training required paid by Kestrel no cert.",
+                        "payer_quote": "Computer training required paid by Kestrel no cert.",
+                        "certification_quote": "Computer training required paid by Kestrel no cert.",
+                        "certification_scope_quote": "Computer training required paid by Kestrel no cert.",
+                        "confidence_estimate": 0.95,
+                    }
+                ]
+            return {
+                "model": "qwen3:4b", "done_reason": "stop", "prompt_eval_count": 400, "eval_count": 150,
+                "message": {"content": json.dumps({"fields": f, "tracks": tracks, "contradictions": [], "client_questions": []})},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_t, allow_fallback=False)
+            p = orch.create_project(client_name="Kestrel", project_code="KS-08", title="Preserve V1", simulated_date="2026-12-20", location="Kochi")
+            pid = int(p["id"])
+            r1 = orch.ingest_brief_and_plan(project_id=pid, filename="b1.txt", raw_bytes=b1)
+            self.assertTrue(r1["ok"], r1.get("error"))
+            r2 = orch.ingest_brief_and_plan(project_id=pid, filename="b2.txt", raw_bytes=b2, is_clarification_reply=True)
+            self.assertTrue(r2["ok"], f"Failed attribute recovery must NOT cause whole-job permanent failure: {r2}")
+            self.assertEqual(r2["version_number"], 2)
+            self.assertEqual(r2["status"], "NEEDS_CLARIFICATION")
+            self.assertTrue(r2.get("attribute_recovery_failures"))
+            revs = list_review_items(orch.db, pid, status="OPEN")
+            self.assertTrue(any(rv["category"] == "UNCERTAIN_EVENT" for rv in revs), revs)
+            with orch.db.read() as conn:
+                pv1 = conn.execute("SELECT id, status FROM plan_versions WHERE project_id = ? AND version_number = 1", (pid,)).fetchone()
+                self.assertIsNotNone(pv1)
+                self.assertEqual(pv1["status"], r1["status"])
+
+    def test_09_retryable_vs_permanent_job_status_classification(self) -> None:
+        import time
+        from relay.api import RelayRouter
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            _, r_retry = router._submit_async_job(
+                project_id=None,
+                job_type="BRIEF_PROCESS",
+                step_label="Retryable Fail",
+                idempotency_key="test_retryable_key_1",
+                payload_hash="hash_retry_1",
+                work_fn=lambda: {"ok": False, "error_category": "MODEL_TIMEOUT", "error": "Timed out waiting for Ollama"},
+            )
+            j1_id = r_retry["job"]["id"]
+            _, r_perm = router._submit_async_job(
+                project_id=None,
+                job_type="BRIEF_PROCESS",
+                step_label="Perm Fail",
+                idempotency_key="test_perm_key_1",
+                payload_hash="hash_perm_1",
+                work_fn=lambda: {"ok": False, "error_category": "UNSUPPORTED_OUTPUT", "error": "Blatant contradiction"},
+            )
+            j2_id = r_perm["job"]["id"]
+            deadline = time.monotonic() + 5.0
+            j1 = j2 = None
+            while time.monotonic() < deadline:
+                with orch.db.read() as conn:
+                    j1 = conn.execute("SELECT status, error_category FROM processing_jobs WHERE id = ?", (j1_id,)).fetchone()
+                    j2 = conn.execute("SELECT status, error_category FROM processing_jobs WHERE id = ?", (j2_id,)).fetchone()
+                if j1 and j2 and j1["status"] not in {"QUEUED", "IN_PROGRESS"} and j2["status"] not in {"QUEUED", "IN_PROGRESS"}:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(j1["status"], "FAILED_RETRYABLE")
+            self.assertEqual(j1["error_category"], "MODEL_TIMEOUT")
+            self.assertEqual(j2["status"], "FAILED_PERMANENT")
+            self.assertEqual(j2["error_category"], "UNSUPPORTED_OUTPUT")
+
+    def test_10_live_eval_semantic_verifier_enforces_semantic_accuracy(self) -> None:
+        from relay.evaluation.run_eval import _live_probe_specs, evaluate_live_planner_semantic_case
+        from relay.schemas import ExtractedField, PlannerOutput, TrackRequirement
+
+        specs = {s["id"]: s for s in _live_probe_specs()}
+        s1 = specs["LIVE-GEN-01"]
+        po_wrong_cert = TestTenPointTargetedCorrectionsSuite._make_po(
+            headcount=ExtractedField(value=16, extraction_status="KNOWN", supporting_quote="16 trainees in Kochi"),
+            location=ExtractedField(value="Kochi", extraction_status="KNOWN", supporting_quote="16 trainees in Kochi"),
+            work_mode=ExtractedField(value="on_site", extraction_status="KNOWN", supporting_quote="Kochi on-site"),
+            start_date=ExtractedField(value="2027-01-04", extraction_status="KNOWN", supporting_quote="Start 2027-01-04"),
+            interview_date=ExtractedField(value="2027-01-14", extraction_status="KNOWN", supporting_quote="interview 2027-01-14"),
+            tracks=[
+                TrackRequirement(
+                    skill="Computer", required=True, payer="CLIENT", payer_status="KNOWN",
+                    certification_required=True, certification_status="KNOWN",
+                    supporting_quote="Computer training required, client pays, no cert.",
+                    evidence_by_attribute={"required": "Computer training required", "payer": "client pays", "certification": "no cert"},
+                )
+            ],
+        )
+        sem_bad = evaluate_live_planner_semantic_case(
+            s1, {"ok": True, "planner_output": po_wrong_cert}, s1["text"],
+            known_skills=["Computer", "Business", "Logic"], known_vendors=[], known_cities=["Kochi"],
+        )
+        self.assertFalse(sem_bad["semantic_ok"], "Bare ok=True with wrong cert requirement must fail live semantic evaluator!")
+
+    def test_11_lumen_health_v1_to_v2_mocked_qwen3_recovers_exact_failure(self) -> None:
+        assets_dir = ROOT_DIR / "public" / "assets" / "aistudio"
+        brief_bytes = (assets_dir / "brief_B_lumen_2a6afb16.txt").read_bytes()
+        clar_bytes = (ROOT_DIR / "relay" / "data" / "uploads" / "project_2" / "f611ee61f95c1083_lh01_clarification.txt").read_bytes()
+        clar_calls: List[int] = []
+
+        def _t(endpoint: str, payload: Any, _tmo: int) -> Dict[str, Any]:
+            if endpoint.endswith("/api/version"):
+                return {"version": "0.9.0"}
+            if endpoint.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:lh_qwen"}]}
+            if endpoint.endswith("/api/ps"):
+                return {"models": []}
+            u_msg = str((payload.get("messages") or [{}])[-1].get("content") or "")
+            if "Lumen Health will pay for Computer training and certification." in u_msg:
+                clar_calls.append(1)
+                f = self._empty_fields()
+                f["client_name"] = {"value": "Lumen Health", "extraction_status": "KNOWN", "supporting_quote": "Lumen Health will pay for Computer training and certification.", "confidence_estimate": 0.96}
+                f["location"] = {"value": "Bhubaneswar", "extraction_status": "KNOWN", "supporting_quote": "billing back-office positions in Bhubaneswar.", "confidence_estimate": 0.96}
+                f["headcount"] = {"value": 15, "extraction_status": "KNOWN", "supporting_quote": "We require exactly 15 trainees", "confidence_estimate": 0.98}
+                f["work_mode"] = {"value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "Employment will be on-site.", "confidence_estimate": 0.96}
+                f["training_mode_preference"] = {"value": "classroom", "extraction_status": "KNOWN", "supporting_quote": "We prefer classroom-based training in Bhubaneswar.", "confidence_estimate": 0.96}
+                f["start_date"] = {"value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Training start: 4 January 2027", "confidence_estimate": 0.97}
+                f["interview_date"] = {"value": "2027-01-18", "extraction_status": "KNOWN", "supporting_quote": "Interviews: 18 January 2027", "confidence_estimate": 0.97}
+                f["offer_date"] = {"value": "2027-01-22", "extraction_status": "KNOWN", "supporting_quote": "Offers: 22 January 2027", "confidence_estimate": 0.97}
+                f["joining_date"] = {"value": "2027-02-01", "extraction_status": "KNOWN", "supporting_quote": "Joining: 1 February 2027", "confidence_estimate": 0.97}
+                return {
+                    "model": "qwen3:4b", "done_reason": "stop", "prompt_eval_count": 720, "eval_count": 260,
+                    "message": {"content": json.dumps({
+                        "fields": f,
+                        "tracks": [
+                            {
+                                "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                                "certification_required": True, "certification_status": "KNOWN", "certification_scope": "ALL_TRAINEES",
+                                "supporting_quote": "Computer and Business training are mandatory for all 15 trainees.",
+                                "requirement_quote": "Computer and Business training are mandatory for all 15 trainees.",
+                                "payer_quote": "Lumen Health will pay for Computer training and certification.",
+                                "certification_quote": "Computer certification is mandatory for all 15 trainees.",
+                                "certification_scope_quote": "Computer certification is mandatory for all 15 trainees.",
+                                "confidence_estimate": 0.97,
+                            },
+                            {
+                                "skill": "Business", "required": True, "payer": "ABC", "payer_status": "KNOWN",
+                                "certification_required": False, "certification_status": "KNOWN", "certification_scope": "NONE",
+                                "supporting_quote": "ABC Corp will pay for Business training.",
+                                "requirement_quote": "Computer and Business training are mandatory for all 15 trainees.",
+                                "payer_quote": "ABC Corp will pay for Business training.",
+                                # Reproduces exact job_47fa4617084846c4 error!
+                                "certification_quote": "ABC Corp will pay for Business training.",
+                                "certification_scope_quote": "ABC Corp will pay for Business training.",
+                                "confidence_estimate": 0.95,
+                            },
+                            {
+                                "skill": "Logic", "required": False, "payer": "UNKNOWN", "payer_status": "UNKNOWN",
+                                "certification_required": None, "certification_status": "UNKNOWN", "certification_scope": "UNKNOWN",
+                                "supporting_quote": "Logic training is not required.",
+                                "requirement_quote": "Logic training is not required.",
+                                "confidence_estimate": 0.98,
+                            },
+                        ],
+                        "contradictions": [],
+                        "client_questions": [],
+                    })},
+                }
+            # Brief 1 initial pass -> return accurate brief_B_lumen.txt v1 extraction
+            f1 = self._empty_fields()
+            f1["contact_name"] = {"value": "Anita Rao", "extraction_status": "KNOWN", "supporting_quote": "From: Anita Rao <anita@lumenhealth.example.com>", "confidence_estimate": 0.96}
+            f1["contact_email"] = {"value": "anita@lumenhealth.example.com", "extraction_status": "KNOWN", "supporting_quote": "From: Anita Rao <anita@lumenhealth.example.com>", "confidence_estimate": 0.96}
+            f1["location"] = {"value": "Bhubaneswar", "extraction_status": "KNOWN", "supporting_quote": "billing back-office in Bhubaneswar", "confidence_estimate": 0.95}
+            f1["headcount"] = {"value": 15, "extraction_status": "UNCONFIRMED", "supporting_quote": "around 15 freshers", "confidence_estimate": 0.7}
+            f1["start_date"] = {"value": "early Jan", "extraction_status": "UNCONFIRMED", "supporting_quote": "ideally starting early Jan.", "confidence_estimate": 0.7}
+            return {
+                "model": "qwen3:4b", "done_reason": "stop", "prompt_eval_count": 510, "eval_count": 180,
+                "message": {"content": json.dumps({
+                    "fields": f1,
+                    "tracks": [
+                        {
+                            "skill": "Computer", "required": None, "payer": "UNKNOWN", "payer_status": "UNKNOWN",
+                            "certification_required": None, "certification_status": "UNCONFIRMED", "certification_scope": "SUBSET",
+                            "supporting_quote": "They should know computers well and be good with customers on the phone.",
+                            "requirement_quote": "They should know computers well",
+                            "certification_quote": "Some of them may need certification, our auditors like that.",
+                        },
+                        {
+                            "skill": "Business", "required": None, "payer": "UNKNOWN", "payer_status": "UNKNOWN",
+                            "certification_required": None, "certification_status": "UNCONFIRMED", "certification_scope": "SUBSET",
+                            "supporting_quote": "be good with customers on the phone.",
+                            "requirement_quote": "good with customers on the phone",
+                            "certification_quote": "Some of them may need certification, our auditors like that.",
+                        },
+                    ],
+                    "contradictions": [],
+                    "client_questions": [],
+                })},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_t, allow_fallback=False)
+            orch.import_vendors_csv((assets_dir / "vendors_3f533d5a.csv").read_bytes())
+            orch.import_vendor_batches_csv((assets_dir / "vendor_batches_21d64297.csv").read_bytes())
+            p = orch.create_project(client_name="Lumen Health", project_code="LH-01", title="Lumen Ops", simulated_date="2026-11-10", location="Bhubaneswar")
+            pid = int(p["id"])
+            r1 = orch.ingest_brief_and_plan(project_id=pid, filename="brief_B_lumen.txt", raw_bytes=brief_bytes)
+            self.assertTrue(r1["ok"], r1.get("error"))
+            r2 = orch.ingest_brief_and_plan(project_id=pid, filename="lh01_clarification.txt", raw_bytes=clar_bytes, is_clarification_reply=True)
+            self.assertTrue(r2["ok"], f"Lumen clarification reply must succeed without FAILED_PERMANENT: {r2}")
+            self.assertEqual(len(clar_calls), 1, f"Expected <=1 LLM call on clarification reply, got {len(clar_calls)}")
+            self.assertEqual(r2["version_number"], 2)
+            self.assertNotEqual(r2["status"], "NEEDS_CLARIFICATION")
+            self.assertEqual(r2["temporal_conflicts"], [])
+            with orch.db.read() as conn:
+                pv1 = conn.execute("SELECT id, status FROM plan_versions WHERE project_id = ? AND version_number = 1", (pid,)).fetchone()
+                pv2 = conn.execute("SELECT * FROM plan_versions WHERE project_id = ? AND version_number = 2", (pid,)).fetchone()
+                self.assertEqual(pv1["status"], r1["status"])
+                self.assertEqual(pv2["headcount"], 15)
+                self.assertEqual(pv2["start_date"], "2027-01-04")
+                self.assertEqual(pv2["interview_date"], "2027-01-18")
+                self.assertEqual(pv2["offer_date"], "2027-01-22")
+                self.assertEqual(pv2["joining_date"], "2027-02-01")
+                tr_rows = {
+                    r["skill"].casefold(): dict(r)
+                    for r in conn.execute(
+                        "SELECT tt.skill, pvt.payer, pvt.certification_required, pvt.certification_status, pvt.certification_scope "
+                        "FROM plan_version_tracks pvt JOIN training_tracks tt ON tt.id = pvt.training_track_id "
+                        "WHERE pvt.plan_version_id = ?",
+                        (pv2["id"],),
+                    ).fetchall()
+                }
+                self.assertEqual(tr_rows["computer"]["payer"], "CLIENT")
+                self.assertEqual(tr_rows["computer"]["certification_required"], 1)
+                self.assertEqual(tr_rows["computer"]["certification_scope"], "ALL_TRAINEES")
+                self.assertEqual(tr_rows["business"]["payer"], "ABC")
+                self.assertEqual(tr_rows["business"]["certification_required"], 0)
+                self.assertEqual(tr_rows["business"]["certification_status"], "KNOWN")
+                self.assertNotIn("logic", tr_rows)
+
+
+class TestGeneralizedReconciliationAndRecovery(unittest.TestCase):
+    """Comprehensive unseen-domain reconciliation, consent deferral, date disambiguation,
+    granular document diagnostics, safe recovery without DB reset, and E2E acceptance tests.
+    """
+
+    def _bootstrap_unseen_project(self, orch: RelayOrchestrator) -> Dict[str, Any]:
+        vendors_csv = (
+            "vendor_id,vendor_name,city,mode,skill,fee_per_trainee,certification_offered,certification_fee,seats_per_batch,contact_email\n"
+            "X1,Kestrel Academy,Kochi,on-site,Computer,3500,yes,800,15,ops@kestrel.example.com\n"
+            "X2,Verve Guild,Kochi,online,Business,1800,yes,400,20,ops@verve.example.com\n"
+            "X3,Orion Labs,Kochi,online,Logic,2200,no,0,20,ops@orion.example.com\n"
+            "X4,Nimbus Tech,Kochi,on-site,Analytics,2500,yes,500,15,ops@nimbus.example.com\n"
+        ).encode("utf-8")
+        batches_csv = (
+            "vendor_id,skill,batch_code,start_date,end_date,sessions,test_day,seats_left,notes\n"
+            "X1,Computer,KA-C1,2027-08-02,2027-08-06,Mon-Fri 09:00-12:00,2027-08-06,15,Cert exam 2027-08-09\n"
+            "X2,Business,VG-B1,2027-08-02,2027-08-05,Mon-Thu 14:00-17:00,2027-08-05,20,Cert exam 2027-08-09\n"
+            "X3,Logic,OL-L1,2027-08-04,2027-08-07,Wed-Sat 17:30-19:30,2027-08-07,20,\n"
+            "X4,Analytics,NT-A1,2027-08-04,2027-08-07,Wed-Sat 10:00-12:00,2027-08-07,15,Cert exam 2027-08-10\n"
+        ).encode("utf-8")
+        orch.import_vendors_csv(vendors_csv, project_scope="GLOBAL")
+        orch.import_vendor_batches_csv(batches_csv, project_scope="GLOBAL")
+
+        proj = orch.create_project(
+            client_name="Cobalt Transit",
+            project_code="CT-01",
+            title="Dispatch Ops Cohort",
+            simulated_date="2027-08-01",
+            contact_name="Maya Krishnan",
+            contact_email="maya@cobalt.example.com",
+            location="Kochi",
+        )
+        pid = int(proj["id"])
+        roster_csv = (
+            "trainee_id,name,phone,email,city,sourced_from\n"
+            "C01,Ananya Iyer,91001,ananya@ct.example.com,Kochi,Campus\n"
+            "C02,Devika Menon,91002,devika@ct.example.com,Kochi,Portal\n"
+            "C03,Harish Nair,91003,harish@ct.example.com,Kochi,Campus\n"
+            "C04,Pranav Das,91004,pranav@ct.example.com,Kochi,Referral\n"
+        ).encode("utf-8")
+        orch.import_roster_csv(pid, roster_csv)
+        brief = (
+            "Hi Ops,\n"
+            "We need 4 trainees on-site in Kochi starting 2027-08-02.\n"
+            "Trainings needed:\n"
+            "- Computer: client will pay, certification required.\n"
+            "- Business: ABC will pay, no certification.\n"
+            "- Logic is not needed.\n"
+            "Interviews on 2027-08-16, offers on 2027-08-20, joining on 2027-08-25.\n"
+        ).encode("utf-8")
+        pr = orch.ingest_brief_and_plan(project_id=pid, filename="brief_cobalt.txt", raw_bytes=brief)
+        self.assertTrue(pr["ok"], pr)
+        ok_act, msg_act, _ = approve_and_activate_plan_version(
+            orch.db,
+            project_id=pid,
+            plan_version_id=int(pr["plan_version_id"]),
+            reviewer_name="Ops Lead",
+            reviewer_role="ACCOUNT_LEAD",
+            expected_content_hash=pr["content_hash"],
+        )
+        self.assertTrue(ok_act, msg_act)
+        return {"project_id": pid, "v1_id": int(pr["plan_version_id"]), "v1_hash": pr["content_hash"]}
+
+    def _mock_qwen3_extractor(self, event_list: List[Dict[str, Any]], warnings: Optional[List[str]] = None):
+        calls = {"n": 0}
+
+        def _transport(endpoint: str, payload: Any, _tmo: int) -> Dict[str, Any]:
+            if endpoint.endswith("/api/version"):
+                return {"version": "0.9.0"}
+            if endpoint.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:gen_q3"}]}
+            if endpoint.endswith("/api/ps"):
+                return {"models": []}
+            calls["n"] += 1
+            return {
+                "model": "qwen3:4b",
+                "done_reason": "stop",
+                "prompt_eval_count": 480,
+                "eval_count": 160,
+                "message": {"content": json.dumps({"events": event_list, "warnings": warnings or []})},
+            }
+
+        return _transport, calls
+
+    def test_01_client_add_track_via_mocked_qwen3_creates_v2_keeping_v1_active(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            orch.config.allow_deterministic_fallback = False
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 10:00 +0530\n"
+                "Subject: Additional requirement\n\n"
+                "Cobalt Transit wants this batch to have Analytics training too for all 4 trainees. Client will pay.\n"
+            )
+            tr, calls = self._mock_qwen3_extractor([{
+                "event_type": "CLIENT_REQUIREMENTS_CHANGED",
+                "entity_type": "project",
+                "raw_entity_ref": "Maya Krishnan",
+                "effective_date": "2027-08-04",
+                "values": {
+                    "operation": "ADD_TRACK",
+                    "skill": "Analytics",
+                    "proposed_payer": "CLIENT",
+                    "is_required": True,
+                    "certification_required": False,
+                },
+                "certainty": "CONFIRMED",
+                "supporting_quote": "Cobalt Transit wants this batch to have Analytics training too for all 4 trainees. Client will pay.",
+                "source_location": "email_body",
+                "confidence_estimate": 0.95,
+                "review_required": True,
+            }])
+            orch.model_manager = OllamaModelManager(orch.config, orch.db, transport_fn=tr)
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_add_analytics_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt.encode("utf-8")}],
+                generate_daily_drafts=False,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(res["file_reports"][0]["status"], "PLAN_REVISION_GENERATED")
+            cmp_res = compare_plan_versions(orch.db, pid)
+            self.assertEqual(cmp_res["active"]["version_number"], 1)
+            self.assertEqual(cmp_res["proposed"]["version_number"], 2)
+            v2_skills = {t["skill"]: t for t in cmp_res["proposed"]["tracks"]}
+            self.assertIn("Analytics", v2_skills)
+            self.assertEqual(v2_skills["Analytics"]["payer"], "CLIENT")
+
+    def test_02_client_remove_track_creates_v2_without_mutating_v1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 10:15 +0530\n"
+                "Subject: Drop Business track\n\n"
+                "Please remove Business training from this cohort, it is no longer needed.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_drop_biz_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["file_reports"][0]["status"], "PLAN_REVISION_GENERATED")
+            cmp_res = compare_plan_versions(orch.db, pid)
+            v1_skills = {t["skill"] for t in cmp_res["active"]["tracks"]}
+            v2_skills = {t["skill"] for t in cmp_res["proposed"]["tracks"]}
+            self.assertIn("Business", v1_skills)
+            self.assertNotIn("Business", v2_skills)
+            self.assertIn("Computer", v2_skills)
+
+    def test_03_client_modify_payer_switches_track_payer_in_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 11:00 +0530\n"
+                "Subject: Payer update for Business\n\n"
+                "Update: change payer for Business training — client will pay for Business training too.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_payer_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            cmp_res = compare_plan_versions(orch.db, pid)
+            v1_biz = next(t for t in cmp_res["active"]["tracks"] if t["skill"] == "Business")
+            v2_biz = next(t for t in cmp_res["proposed"]["tracks"] if t["skill"] == "Business")
+            self.assertEqual(v1_biz["payer"], "ABC")
+            self.assertEqual(v2_biz["payer"], "CLIENT")
+
+    def test_04_client_modify_certification_reevaluates_vendor_and_cert_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 11:20 +0530\n"
+                "Subject: Business certification now mandatory\n\n"
+                "Business certification is mandatory for all 4 trainees.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_cert_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            cmp_res = compare_plan_versions(orch.db, pid)
+            v2_biz = next(t for t in cmp_res["proposed"]["tracks"] if t["skill"] == "Business")
+            self.assertTrue(v2_biz["certification_required"])
+
+    def test_05_client_modify_mode_updates_delivery_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 11:30 +0530\n"
+                "Subject: Switch delivery mode\n\n"
+                "Please switch Computer delivery mode to online for this batch.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_mode_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            v2 = compare_plan_versions(orch.db, pid)["proposed"]
+            self.assertIsNotNone(v2)
+            self.assertEqual(v2["summary"]["delivery_mode"], "online")
+
+    def test_06_client_modify_dates_updates_interview_date(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 12:00 +0530\n"
+                "Subject: Interview date move\n\n"
+                "Confirmed: move interview date to 2027-08-19.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_dates_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            v2 = compare_plan_versions(orch.db, pid)["proposed"]
+            self.assertEqual(v2["interview_date"], "2027-08-19")
+
+    def test_07_client_modify_headcount_updates_proposed_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 12:15 +0530\n"
+                "Subject: Headcount increase\n\n"
+                "Confirmed: increase batch to 6 trainees.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_hc_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            v2 = compare_plan_versions(orch.db, pid)["proposed"]
+            self.assertEqual(v2["headcount"], 6)
+            self.assertEqual(compare_plan_versions(orch.db, pid)["active"]["headcount"], 4)
+
+    def test_08_client_modify_vendor_preference_records_preference(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 12:30 +0530\n"
+                "Subject: Vendor preference\n\n"
+                "We prefer vendor Verve Guild for Business training.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_vpref_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            v2 = compare_plan_versions(orch.db, pid)["proposed"]
+            self.assertEqual(v2["summary"]["preferred_vendor"], "Verve Guild")
+
+    def test_09_followup_modify_payer_on_pending_added_track_preserves_new_track(self) -> None:
+        from relay.versioning import reconcile_client_requirement_change
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            ok1, m1, p1 = reconcile_client_requirement_change(
+                orch.db, project_id=pid, operation="ADD_TRACK",
+                values={"skill": "Logic", "proposed_payer": "TRAINEE", "is_required": True, "certification_required": False},
+                certainty="CONFIRMED", supporting_quote="Add Logic training, trainee pays.", effective_date="2027-08-03",
+            )
+            self.assertTrue(ok1, m1)
+            ok2, m2, _ = reconcile_client_requirement_change(
+                orch.db, project_id=pid, operation="MODIFY_PAYER",
+                values={"skill": "Logic", "proposed_payer": "CLIENT"},
+                certainty="CONFIRMED", supporting_quote="Client will pay for Logic training instead.", effective_date="2027-08-04",
+            )
+            self.assertTrue(ok2, m2)
+            v_latest = compare_plan_versions(orch.db, pid)["proposed"]
+            t_map = {t["skill"]: t for t in v_latest["tracks"]}
+            self.assertIn("Logic", t_map)
+            self.assertEqual(t_map["Logic"]["payer"], "CLIENT")
+
+    def test_10_tentative_hypothetical_client_email_opens_review_and_does_not_create_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 13:00 +0530\n"
+                "Subject: Question about Logic?\n\n"
+                "We might want Logic training later, could we check cost first?\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_hypo_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertIsNone(compare_plan_versions(orch.db, pid).get("proposed"))
+            self.assertEqual(res["file_reports"][0]["status"], "NEEDS_REVIEW")
+            revs = list_review_items(orch.db, pid, status="OPEN")
+            self.assertTrue(any("Unconfirmed client requirement" in r["title"] for r in revs))
+
+    def test_11_infeasible_client_change_persists_blocked_proposed_v2_with_blockers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            # Move interview earlier than end dates so schedule becomes infeasible -> BLOCKED proposed v2 still saved!
+            email_txt = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Wed, 04 Aug 2027 13:30 +0530\n"
+                "Subject: Shift interview earlier\n\n"
+                "Confirmed: move interview date to 2027-08-03.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_blocked_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["file_reports"][0]["status"], "PLAN_REVISION_GENERATED")
+            v2 = compare_plan_versions(orch.db, pid)["proposed"]
+            self.assertIsNotNone(v2)
+            self.assertEqual(v2["status"], "BLOCKED")
+            summary = v2["summary"]
+            self.assertGreater(summary["hard_blocker_count"], 0)
+
+    def test_12_missing_skill_client_change_marks_plan_revision_failed_not_parsed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            orch.config.allow_deterministic_fallback = False
+            pid = meta["project_id"]
+            tr, _ = self._mock_qwen3_extractor([{
+                "event_type": "CLIENT_REQUIREMENTS_CHANGED",
+                "entity_type": "project",
+                "raw_entity_ref": "Maya Krishnan",
+                "effective_date": "2027-08-04",
+                "values": {"operation": "ADD_TRACK", "skill": "UNKNOWN", "proposed_payer": "CLIENT"},
+                "certainty": "CONFIRMED",
+                "supporting_quote": "Please add the extra module this week.",
+                "source_location": "email_body",
+                "confidence_estimate": 0.9,
+                "review_required": True,
+            }])
+            orch.model_manager = OllamaModelManager(orch.config, orch.db, transport_fn=tr)
+            email_txt = b"From: Maya Krishnan <maya@cobalt.example.com>\nSubject: Module\n\nPlease add the extra module this week.\n"
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_amb_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["file_reports"][0]["status"], "PLAN_REVISION_FAILED")
+
+    def test_13_conditional_consent_parsed_distinctly_and_blocks_pr02b(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            from relay.versioning import reconcile_client_requirement_change
+            reconcile_client_requirement_change(
+                orch.db, project_id=pid, operation="ADD_TRACK",
+                values={"skill": "Logic", "proposed_payer": "TRAINEE", "is_required": True},
+                certainty="CONFIRMED", supporting_quote="Add Logic training, trainees pay.", effective_date="2027-08-03",
+            )
+            wa = (
+                "WhatsApp replies to Logic consent prompt of 04 Aug 2027:\n"
+                "[04/08/27, 10:01] Ananya Iyer: Yes I agree\n"
+                "[04/08/27, 10:02] Devika Menon: Yes, if the fee is under Rs 2000\n"
+                "[04/08/27, 10:03] Harish Nair: Not sure, will let you know\n"
+                "[04/08/27, 10:04] Pranav Das: How much is it?\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "whatsapp_logic_2027-08-04.txt", "doc_type": "whatsapp_log", "bytes": wa}],
+            )
+            self.assertTrue(res["ok"], res)
+            cons = get_consent_summary(orch.db, pid, "Logic")
+            self.assertEqual(cons["counts"].get("CONSENT_GIVEN", 0), 1)
+            self.assertEqual(cons["counts"].get("CONDITIONAL", 0), 1)
+            self.assertEqual(cons["counts"].get("UNDECIDED", 0), 1)
+            self.assertEqual(cons["counts"].get("UNCONFIRMED_QUESTION", 0), 1)
+            v2 = compare_plan_versions(orch.db, pid)["proposed"]
+            self.assertEqual(v2["status"], "BLOCKED")
+
+    def test_14_deferred_consent_stored_before_plan_and_auto_reconciled_on_add_track(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            # Day 3: WhatsApp arrives BEFORE Logic track exists in any plan
+            wa = (
+                "WhatsApp replies about Logic module (Rs 2200):\n"
+                "[03/08/27, 11:00] Ananya Iyer: Yes I agree\n"
+                "[03/08/27, 11:05] Devika Menon: Yes ok\n"
+            ).encode("utf-8")
+            r1 = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-03",
+                files=[{"filename": "whatsapp_early_logic_2027-08-03.txt", "doc_type": "whatsapp_log", "bytes": wa}],
+            )
+            self.assertTrue(r1["ok"], r1)
+            self.assertEqual(r1["file_reports"][0]["consents_deferred"], 2)
+            with orch.db.read() as conn:
+                pc_cnt = conn.execute("SELECT COUNT(*) FROM pending_consents WHERE project_id = ? AND reconciliation_state = 'PENDING_PLAN'", (pid,)).fetchone()[0]
+                self.assertEqual(pc_cnt, 2)
+
+            # Day 4: Client ADD_TRACK Logic arrives -> pending consents must auto-reconcile!
+            client_email = (
+                "From: Maya Krishnan <maya@cobalt.example.com>\n"
+                "Date: Thu, 04 Aug 2027 09:30 +0530\n"
+                "Subject: Add Logic\n\n"
+                "Cobalt Transit wants this batch to have Logic training too. Trainees can bear the cost.\n"
+            ).encode("utf-8")
+            r2 = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_logic_2027-08-04.txt", "doc_type": "client_email", "bytes": client_email}],
+            )
+            self.assertTrue(r2["ok"], r2)
+            cons = get_consent_summary(orch.db, pid, "Logic")
+            self.assertEqual(cons["counts"].get("CONSENT_GIVEN", 0), 2)
+            with orch.db.read() as conn:
+                rem = conn.execute("SELECT COUNT(*) FROM pending_consents WHERE project_id = ? AND reconciliation_state = 'PENDING_PLAN'", (pid,)).fetchone()[0]
+                self.assertEqual(rem, 0)
+
+    def test_15_material_fee_divergence_blocks_silent_consent_transfer_to_review(self) -> None:
+        from relay.versioning import reconcile_client_requirement_change, store_or_apply_trainee_consent
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            # Deferred consent quoted Rs 1500, but batch OL-L1 fee is Rs 2200 (divergence > Rs 100!)
+            wa = (
+                "WhatsApp replies about Logic module (Rs 1500):\n"
+                "[03/08/27, 11:00] Ananya Iyer: Yes I agree\n"
+            ).encode("utf-8")
+            run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-03",
+                files=[{"filename": "whatsapp_quote1500_2027-08-03.txt", "doc_type": "whatsapp_log", "bytes": wa}],
+            )
+            reconcile_client_requirement_change(
+                orch.db, project_id=pid, operation="ADD_TRACK",
+                values={"skill": "Logic", "proposed_payer": "TRAINEE", "is_required": True},
+                certainty="CONFIRMED", supporting_quote="Add Logic training, trainees pay.", effective_date="2027-08-04",
+            )
+            with orch.db.read() as conn:
+                pc = conn.execute("SELECT reconciliation_state FROM pending_consents WHERE project_id = ?", (pid,)).fetchone()
+                self.assertEqual(pc["reconciliation_state"], "CONFLICT_REVIEW")
+            cons = get_consent_summary(orch.db, pid, "Logic")
+            self.assertEqual(cons["counts"].get("CONSENT_GIVEN", 0), 0)
+            revs = list_review_items(orch.db, pid, status="OPEN")
+            self.assertTrue(any(r["category"] == "POLICY_AMBIGUITY" and "fee mismatch" in r["title"].lower() for r in revs))
+            # Direct store_or_apply also guards material fee divergence
+            with orch.db.read() as conn:
+                t2 = conn.execute("SELECT id FROM trainees WHERE project_id = ? AND trainee_code = 'C02'", (pid,)).fetchone()
+            direct_res = store_or_apply_trainee_consent(
+                orch.db, project_id=pid, trainee_id=int(t2["id"]), trainee_label="C02 Devika Menon",
+                skill="Logic", consent_status="CONSENT_GIVEN", channel="whatsapp",
+                quote="Yes ok at Rs 1500", effective_at="2027-08-04", source_document_id=None, quoted_fee_paise=150000,
+            )
+            self.assertTrue(direct_res.get("fee_conflict"))
+            self.assertFalse(direct_res.get("applied"))
+
+    def test_16_confirmed_vendor_email_updates_catalog_and_refreshes_proposed_v2(self) -> None:
+        from relay.versioning import reconcile_client_requirement_change
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            reconcile_client_requirement_change(
+                orch.db, project_id=pid, operation="ADD_TRACK",
+                values={"skill": "Logic", "proposed_payer": "CLIENT", "is_required": True},
+                certainty="CONFIRMED", supporting_quote="Add Logic training, client pays.", effective_date="2027-08-03",
+            )
+            v_email = (
+                "From: Orion Labs <ops@orion.example.com>\n"
+                "Date: Thu, 05 Aug 2027 09:00 +0530\n"
+                "Subject: Batch OL-L1 fee and seat update\n\n"
+                "Confirmed update for Logic batch OL-L1: 12 seats left and revised fee is Rs 2,400 per trainee. We don't offer certification.\n"
+            ).encode("utf-8")
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-05",
+                files=[{"filename": "email_from_vendor_orion_2027-08-05.txt", "doc_type": "vendor_email", "bytes": v_email}],
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["file_reports"][0]["status"], "EXTRACTED_APPLIED")
+            with orch.db.read() as conn:
+                vs = conn.execute(
+                    "SELECT vs.fee_per_trainee_paise, vs.certification_offered, vb.seats_left "
+                    "FROM vendor_skills vs JOIN vendors v ON v.id = vs.vendor_id JOIN vendor_batches vb ON vb.vendor_id = v.id "
+                    "WHERE v.vendor_code = 'X3' AND vb.batch_code = 'OL-L1'"
+                ).fetchone()
+                self.assertEqual(vs["fee_per_trainee_paise"], 240000)
+                self.assertEqual(vs["certification_offered"], 0)
+                self.assertEqual(vs["seats_left"], 12)
+                # Active Plan v1 must be untouched!
+                v1_cnt = conn.execute("SELECT COUNT(*) FROM plan_versions WHERE project_id = ? AND version_number = 1 AND status = 'ACTIVE'", (pid,)).fetchone()[0]
+                self.assertEqual(v1_cnt, 1)
+
+    def test_17_tentative_vendor_update_ignored_and_routed_to_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            orch.config.allow_deterministic_fallback = False
+            pid = meta["project_id"]
+            tr, _ = self._mock_qwen3_extractor([{
+                "event_type": "VENDOR_AVAILABILITY_CHANGED",
+                "entity_type": "vendor",
+                "raw_entity_ref": "X3",
+                "effective_date": "2027-08-05",
+                "values": {"vendor_name": "Orion Labs", "skill": "Logic", "fee_inr": 2900, "batch_codes": ["OL-L1"]},
+                "certainty": "HYPOTHETICAL",
+                "supporting_quote": "We might increase Logic fee to Rs 2,900 next month.",
+                "source_location": "email_body",
+                "confidence_estimate": 0.72,
+                "review_required": True,
+            }])
+            orch.model_manager = OllamaModelManager(orch.config, orch.db, transport_fn=tr)
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-05",
+                files=[{"filename": "email_from_vendor_tent_2027-08-05.txt", "doc_type": "vendor_email", "bytes": b"From: Orion Labs <ops@orion.example.com>\n\nWe might increase Logic fee to Rs 2,900 next month.\n"}],
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["file_reports"][0]["status"], "NEEDS_REVIEW")
+            with orch.db.read() as conn:
+                fee_p = conn.execute("SELECT vs.fee_per_trainee_paise FROM vendor_skills vs JOIN vendors v ON v.id = vs.vendor_id WHERE v.vendor_code = 'X3'").fetchone()[0]
+                self.assertEqual(fee_p, 220000)
+
+    def test_18_multiday_whatsapp_effective_date_disambiguation(self) -> None:
+        from relay.ingestion.email_parser import parse_text_or_email
+        raw = (
+            "WhatsApp replies to Ops message of Wed 10 Jun 2027:\n"
+            "[10/06/27, 16:15] Ananya Iyer: Yes I agree\n"
+            "[11/06/27, 09:05] Devika Menon: Not sure, will confirm tomorrow\n"
+        ).encode("utf-8")
+        pt = parse_text_or_email(raw, ext=".txt", default_year=2027)
+        self.assertEqual(pt.prompt_date_iso, "2027-06-10")
+        self.assertEqual(pt.message_dates_iso, ["2027-06-10", "2027-06-11"])
+        self.assertEqual(pt.document_date_iso, "2027-06-11")
+        self.assertTrue(pt.is_multi_day_log)
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-06-11",
+                files=[{"filename": "wa_multiday.txt", "doc_type": "whatsapp_log", "bytes": raw}],
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["file_reports"][0]["effective_date"], "2027-06-11")
+            tctx = res["file_reports"][0]["diagnostics"]["temporal_context"]
+            self.assertEqual(tctx["prompt_date"], "2027-06-10")
+            self.assertTrue(tctx["is_multi_day_log"])
+            self.assertEqual(tctx["message_dates"], ["2027-06-10", "2027-06-11"])
+
+    def test_19_no_contact_outreach_classified_contact_attempted_never_dropout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            note_txt = "Thu 5 Aug\n- Pranav Das still not answering. 2nd WhatsApp sent 11am\n"
+            orch_off = _make_temp_orch(td, allow_fallback=True)
+            m_off = self._bootstrap_unseen_project(orch_off)
+            res = run_daily_batch(
+                db=orch_off.db, config=orch_off.config, model_manager=orch_off.model_manager,
+                project_id=m_off["project_id"], project_date="2027-08-05",
+                files=[{"filename": "coordinator_notes_2027-08-05.txt", "doc_type": "coordinator_note", "bytes": note_txt.encode("utf-8")}],
+            )
+            self.assertTrue(res["ok"], res)
+            with orch_off.db.read() as conn:
+                evs = conn.execute("SELECT event_type FROM update_events WHERE project_id = ?", (m_off["project_id"],)).fetchall()
+                ce_cnt = conn.execute("SELECT COUNT(*) FROM contact_events WHERE project_id = ? AND direction = 'OUTBOUND'", (m_off["project_id"],)).fetchone()[0]
+                stage = conn.execute("SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = (SELECT id FROM trainees WHERE project_id = ? AND trainee_code = 'C04')", (m_off["project_id"], m_off["project_id"])).fetchone()[0]
+            self.assertTrue(all(e["event_type"] == "CONTACT_ATTEMPTED" for e in evs))
+            self.assertGreaterEqual(ce_cnt, 1)
+            self.assertNotEqual(stage, "DROPPED")
+
+    def test_20_rumour_classified_suspected_dropout_never_drops_trainee(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            note_txt = b"Thu 5 Aug\n- Rumour Harish Nair may drop out soon, need to confirm.\n"
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-05",
+                files=[{"filename": "coordinator_notes_rumour_2027-08-05.txt", "doc_type": "coordinator_note", "bytes": note_txt}],
+            )
+            self.assertTrue(res["ok"], res)
+            revs = list_review_items(orch.db, pid, status="OPEN")
+            self.assertTrue(any(r["category"] == "UNCERTAIN_EVENT" and "rumour" in r["title"].lower() for r in revs))
+            with orch.db.read() as conn:
+                stage = conn.execute("SELECT overall_stage FROM project_memberships WHERE project_id = ? AND trainee_id = (SELECT id FROM trainees WHERE project_id = ? AND trainee_code = 'C03')", (pid, pid)).fetchone()[0]
+                self.assertNotEqual(stage, "DROPPED")
+
+    def test_21_substantive_doc_empty_events_triggers_retry_and_no_actionable_events_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            orch.config.allow_deterministic_fallback = False
+            pid = meta["project_id"]
+            tr, calls = self._mock_qwen3_extractor([])
+            orch.model_manager = OllamaModelManager(orch.config, orch.db, transport_fn=tr)
+            email_txt = b"From: Maya Krishnan <maya@cobalt.example.com>\nSubject: Training schedule\n\nPlease confirm training fee and batch dates for Logic track.\n"
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-05",
+                files=[{"filename": "email_from_client_empty_2027-08-05.txt", "doc_type": "client_email", "bytes": email_txt}],
+                generate_daily_drafts=False,
+            )
+            self.assertTrue(res["ok"], res)
+            # 1 initial call + 1 uncached empty-event retry
+            self.assertEqual(calls["n"], 2)
+            fr = res["file_reports"][0]
+            self.assertEqual(fr["status"], "NO_ACTIONABLE_EVENTS")
+            self.assertTrue(fr["diagnostics"]["empty_extraction_suspect"])
+
+    def test_22_offline_no_fallback_sets_pending_inference_and_exposes_diagnostics_api(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            orch.config.allow_deterministic_fallback = False
+            pid = meta["project_id"]
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-05",
+                files=[{"filename": "email_from_client_off_2027-08-05.txt", "doc_type": "client_email", "bytes": b"From: Maya <maya@cobalt.example.com>\n\nCobalt Transit wants this batch to have Logic training. Client will pay.\n"}],
+                generate_daily_drafts=False,
+            )
+            self.assertTrue(res["ok"], res)
+            router = RelayRouter(orch)
+            code, body, _ = router.dispatch("GET", f"/api/projects/{pid}/documents", {})
+            self.assertEqual(code, 200)
+            doc_row = next(d for d in body["data"] if d["logical_name"] == "email_from_client_off_2027-08-05.txt")
+            self.assertEqual(doc_row["extraction_status"], "OLLAMA_OFFLINE")
+            self.assertIn("processing_diagnostics", doc_row)
+            self.assertTrue(doc_row["last_processed_at"])
+            # Recovery with deterministic fallback enabled cleanly recovers OLLAMA_OFFLINE docs
+            orch.config.allow_deterministic_fallback = True
+            c_rec, b_rec, _ = router.dispatch("POST", f"/api/projects/{pid}/documents/recover", {}, {})
+            self.assertEqual(c_rec, 200, b_rec)
+            self.assertEqual(b_rec["documents_recovered"], 1)
+            self.assertIsNotNone(compare_plan_versions(orch.db, pid).get("proposed"))
+
+    def test_23_reprocess_preserves_resolved_reviews_and_prevents_duplicate_events_or_ledger(self) -> None:
+        from relay.runner import reprocess_source_document
+        from relay.services.review_service import open_review_item, resolve_review_item
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            email_txt = b"From: Maya Krishnan <maya@cobalt.example.com>\nSubject: Add Logic\n\nCobalt Transit wants this batch to have Logic training. Client will pay.\n"
+            res = run_daily_batch(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, project_date="2027-08-04",
+                files=[{"filename": "email_from_client_reproc_2027-08-04.txt", "doc_type": "client_email", "bytes": email_txt}],
+            )
+            doc_id = int(res["file_reports"][0]["document_id"])
+            _, rev_id = open_review_item(
+                orch.db, project_id=pid, category="POLICY_AMBIGUITY", severity="MEDIUM",
+                title="Resolved coordinator check", description="Checked.",
+                source_document_id=doc_id, idempotency_key=f"fixed_res:{doc_id}",
+            )
+            resolve_review_item(orch.db, review_id=rev_id, action="DISMISS", payload={}, reviewer_name="Ops", reviewer_role="COORDINATOR")
+            snap_before = orch.db.snapshot_counts(pid)
+
+            rep = reprocess_source_document(
+                db=orch.db, config=orch.config, model_manager=orch.model_manager,
+                project_id=pid, document_id=doc_id, use_cache=False,
+            )
+            self.assertTrue(rep["ok"], rep)
+            snap_after = orch.db.snapshot_counts(pid)
+            self.assertEqual(snap_before["update_events"], snap_after["update_events"])
+            self.assertEqual(snap_before["financial_ledger_entries"], snap_after["financial_ledger_entries"])
+            with orch.db.read() as conn:
+                r_st = conn.execute("SELECT status FROM review_items WHERE id = ?", (rev_id,)).fetchone()["status"]
+                self.assertEqual(r_st, "DISMISSED")
+
+    def test_24_recover_project_documents_recovers_legacy_parsed_offline_and_online_via_api(self) -> None:
+        from relay.runner import recover_project_documents
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            # Simulate legacy PARSED doc with 0 extracted events (e.g. from pre-fix run) + offline stored-event doc
+            with orch.db.write() as conn:
+                cur1 = conn.execute(
+                    """
+                    INSERT INTO source_documents (project_id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, storage_path, effective_date, extraction_status, content_text, metadata_json, ingested_at)
+                    VALUES (?, 'legacy_client.txt', 'legacy_client.txt', 'client_email', 'text/plain', 120, 'h_leg_1', '', '2027-08-04', 'PARSED', ?, '{}', '2027-08-04T10:00:00Z')
+                    """,
+                    (pid, "From: Maya Krishnan <maya@cobalt.example.com>\nSubject: Add Logic\n\nCobalt Transit wants this batch to have Logic training. Client will pay.\n"),
+                )
+                doc1_id = int(cur1.lastrowid)
+                cur2 = conn.execute(
+                    """
+                    INSERT INTO source_documents (project_id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, storage_path, effective_date, extraction_status, content_text, metadata_json, ingested_at)
+                    VALUES (?, 'legacy_stored_vendor.txt', 'legacy_stored_vendor.txt', 'vendor_email', 'text/plain', 80, 'h_leg_2', '', '2027-08-05', 'PARSED', '', '{}', '2027-08-05T10:00:00Z')
+                    """,
+                    (pid,),
+                )
+                doc2_id = int(cur2.lastrowid)
+                conn.execute(
+                    """
+                    INSERT INTO update_events (project_id, run_id, canonical_event_key, event_type, entity_type, entity_id, raw_entity_ref, effective_at, payload_json, certainty, event_state, confidence_estimate, review_required, source_document_id, ingested_at)
+                    VALUES (?, 'run_old', 'ck_leg_v2', 'VENDOR_AVAILABILITY_CHANGED', 'vendor', 'X3', 'X3', '2027-08-05', ?, 'CONFIRMED', 'VALIDATED', 0.95, 0, ?, '2027-08-05T10:00:00Z')
+                    """,
+                    (pid, json.dumps({"vendor_name": "Orion Labs", "skill": "Logic", "fee_inr": 2300, "batch_codes": ["OL-L1"], "seats_mentioned": [14]}), doc2_id),
+                )
+
+            router = RelayRouter(orch)
+            code, body, _ = router.dispatch("POST", f"/api/projects/{pid}/documents/recover", {}, {})
+            self.assertEqual(code, 200, body)
+            self.assertTrue(body["ok"], body)
+            self.assertEqual(body["documents_recovered"], 2)
+            cmp_res = compare_plan_versions(orch.db, pid)
+            self.assertIsNotNone(cmp_res.get("proposed"))
+            self.assertTrue(any(t["skill"] == "Logic" for t in cmp_res["proposed"]["tracks"]))
+            with orch.db.read() as conn:
+                st1 = conn.execute("SELECT extraction_status FROM source_documents WHERE id = ?", (doc1_id,)).fetchone()[0]
+                st2 = conn.execute("SELECT extraction_status FROM source_documents WHERE id = ?", (doc2_id,)).fetchone()[0]
+                fee_x3 = conn.execute("SELECT vs.fee_per_trainee_paise FROM vendor_skills vs JOIN vendors v ON v.id = vs.vendor_id WHERE v.vendor_code = 'X3'").fetchone()[0]
+                self.assertEqual(st1, "PLAN_REVISION_GENERATED")
+                self.assertEqual(st2, "EXTRACTED_APPLIED")
+                self.assertEqual(fee_x3, 230000)
+
+    def test_25_recovery_idempotency_no_duplicate_versions_or_ledger_rows(self) -> None:
+        from relay.runner import recover_project_documents
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            meta = self._bootstrap_unseen_project(orch)
+            pid = meta["project_id"]
+            with orch.db.write() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO source_documents (project_id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, storage_path, effective_date, extraction_status, content_text, metadata_json, ingested_at)
+                    VALUES (?, 'idem_c.txt', 'idem_c.txt', 'client_email', 'text/plain', 100, 'h_idem', '', '2027-08-04', 'PARSED', ?, '{}', '2027-08-04T10:00:00Z')
+                    """,
+                    (pid, "From: Maya Krishnan <maya@cobalt.example.com>\nSubject: Add Logic\n\nPlease add Logic training. Client will pay.\n"),
+                )
+            r1 = recover_project_documents(db=orch.db, config=orch.config, model_manager=orch.model_manager, project_id=pid)
+            self.assertTrue(r1["ok"])
+            snap1 = orch.db.snapshot_counts(pid)
+            r2 = recover_project_documents(db=orch.db, config=orch.config, model_manager=orch.model_manager, project_id=pid)
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["documents_scanned"], 0)
+            snap2 = orch.db.snapshot_counts(pid)
+            for k in ("plan_versions", "financial_ledger_entries", "consent_records", "update_events"):
+                self.assertEqual(snap1[k], snap2[k])
+
+    def test_26_northstar_day1_to_day5_recovery_and_full_e2e_acceptance(self) -> None:
+        """Full Northstar NL-01 Day 1-5 E2E reproducing the exact Day 3 PARSED bug & proving safe recovery + Lumen regression intact."""
+        if not SAMPLE_PACK_DIR.exists():
+            self.skipTest("Sample pack directory not present.")
+
+        from relay.runner import recover_project_documents
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, allow_fallback=True)
+            imp = orch.import_sample_pack()
+            self.assertTrue(imp["ok"], imp)
+            nl_id = int(imp["northstar"]["project_id"])
+            nl_cmp = compare_plan_versions(orch.db, nl_id)
+            v1 = nl_cmp["versions"][0]
+            ok_act, _, _ = approve_and_activate_plan_version(
+                orch.db, project_id=nl_id, plan_version_id=int(v1["id"]),
+                reviewer_name="Vikram Sethi", reviewer_role="ACCOUNT_LEAD", expected_content_hash=v1["content_hash"],
+            )
+            self.assertTrue(ok_act)
+
+            # Simulate observed bug: Day 1-2 normal, Day 3 LLM returns 0 events on initial call + retry -> marked NO_ACTIONABLE_EVENTS (or pre-fix PARSED),
+            # then Day 4-5 execute, leaving Logic unproposed and consents deferred!
+            phase = {"buggy": True}
+
+            def _t_nl(endpoint: str, payload: Any, _tmo: int) -> Dict[str, Any]:
+                if endpoint.endswith("/api/version"):
+                    return {"version": "0.9.0"}
+                if endpoint.endswith("/api/tags"):
+                    return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:nl_qwen"}]}
+                if endpoint.endswith("/api/ps"):
+                    return {"models": []}
+                u_msg = str((payload.get("messages") or [{}])[-1].get("content") or "")
+                if phase["buggy"] and '"doc_type": "client_email"' in u_msg:
+                    return {"model": "qwen3:4b", "done_reason": "stop", "message": {"content": json.dumps({"events": [], "warnings": []})}}
+                # Fallback to deterministic event payload when recovery runs ("online qwen3:4b recovery")
+                if '"doc_type": "client_email"' in u_msg and "wants this batch to have Logic training" in u_msg:
+                    return {
+                        "model": "qwen3:4b",
+                        "done_reason": "stop",
+                        "message": {"content": json.dumps({"events": [{
+                            "event_type": "CLIENT_REQUIREMENTS_CHANGED",
+                            "entity_type": "project",
+                            "raw_entity_ref": "Rajeshwari",
+                            "effective_date": "2026-11-18",
+                            "values": {"operation": "ADD_TRACK", "skill": "Logic", "proposed_payer": "TRAINEE", "is_required": True, "certification_required": False},
+                            "certainty": "CONFIRMED",
+                            "supporting_quote": "Our ops head wants this batch to have Logic training too (aptitude, problem solving) before the interviews. Please add it for all trainees. The trainees can bear this cost, it's a small amount.",
+                            "source_location": "email_body",
+                            "confidence_estimate": 0.96,
+                            "review_required": True,
+                        }], "warnings": []})},
+                    }
+                if "still not answering" in u_msg:
+                    return {
+                        "model": "qwen3:4b",
+                        "done_reason": "stop",
+                        "message": {"content": json.dumps({"events": [{
+                            "event_type": "CONTACT_ATTEMPTED",
+                            "entity_type": "trainee",
+                            "raw_entity_ref": "Farida",
+                            "effective_date": "2026-11-18",
+                            "values": {"channel": "whatsapp", "is_nudge": True, "delivery_status": "NO_REPLY"},
+                            "certainty": "CONFIRMED",
+                            "supporting_quote": "Farida still not answering. 2nd WhatsApp sent 11am",
+                            "source_location": "line:2",
+                            "confidence_estimate": 0.94,
+                            "review_required": False,
+                        }], "warnings": []})},
+                    }
+                # Defer to deterministic extractor output shape via allow_fallback if unmatched
+                raise TimeoutError("Force fallback for remaining files")
+
+            orch_det = _make_temp_orch(td, transport_fn=_t_nl, allow_fallback=True)
+            orch_det.db = orch.db
+            for d in range(1, 6):
+                r_d = orch_det.run_sample_day(nl_id, d)
+                self.assertTrue(r_d["ok"], r_d)
+
+            # Before recovery: Day 3 client email is marked NO_ACTIONABLE_EVENTS (not PARSED!) and no Plan v2 exists yet
+            self.assertIsNone(compare_plan_versions(orch.db, nl_id).get("proposed"))
+            with orch.db.read() as conn:
+                d3_doc = conn.execute(
+                    "SELECT id, extraction_status FROM source_documents WHERE project_id = ? AND doc_type = 'client_email'",
+                    (nl_id,),
+                ).fetchone()
+                self.assertEqual(d3_doc["extraction_status"], "NO_ACTIONABLE_EVENTS")
+                # Force legacy 'PARSED' simulation to verify recover_project_documents recovers legacy pre-fix rows too
+                conn.execute("UPDATE source_documents SET extraction_status = 'PARSED' WHERE id = ?", (d3_doc["id"],))
+
+            # Now recover without resetting DB!
+            phase["buggy"] = False
+            rec = recover_project_documents(db=orch.db, config=orch.config, model_manager=orch_det.model_manager, project_id=nl_id, use_cache=False)
+            self.assertTrue(rec["ok"], rec)
+            cmp_after = compare_plan_versions(orch.db, nl_id)
+            self.assertEqual(cmp_after["active"]["version_number"], 1)
+            v2 = cmp_after.get("proposed")
+            self.assertIsNotNone(v2, "Recovery must generate proposed Plan v2 with Logic track!")
+            self.assertTrue(any(t["skill"] == "Logic" for t in v2["tracks"]))
+
+            # Deferred Day 4 Logic consents must have auto-reconciled with exact counts!
+            cons = get_consent_summary(orch.db, nl_id, "Logic")
+            self.assertEqual(cons["counts"].get("CONSENT_GIVEN", 0), 6)
+            self.assertEqual(cons["counts"].get("CONSENT_REFUSED", 0), 1)
+            self.assertEqual(cons["counts"].get("UNCONFIRMED_QUESTION", 0), 1)
+            self.assertEqual(cons["counts"].get("UNDECIDED", 0), 1)
+
+            # Audit integrity check must pass cleanly!
+            aud = orch_det.audit_database_integrity()
+            self.assertTrue(aud["ok"], aud)
+
+
 if __name__ == "__main__":
     unittest.main()
+

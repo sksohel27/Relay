@@ -8,6 +8,7 @@ a validated plan proposal plus targeted clarification questions.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -1162,7 +1163,7 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
                 m for m in missing_set
                 if m.casefold() not in {f"track_required:{sk_l}", f"track:{sk_l}"}
             }
-        if t.payer == "UNKNOWN" or t.payer_status in {"UNKNOWN", "CONFLICTED"}:
+        if t.payer == "UNKNOWN" or t.payer_status in {"UNKNOWN", "UNCONFIRMED", "CONFLICTED"}:
             fk = f"payer:{t.skill}"
             missing_set.add(fk)
             if fk.casefold() not in seen_keys:
@@ -1747,7 +1748,7 @@ def merge_planner_with_existing(
                 corr_cue = _has_explicit_correction_cue(cur_t.supporting_quote or "")
                 final_payer = cur_t.payer
                 final_payer_st = cur_t.payer_status
-                if cur_t.payer == "UNKNOWN" and p_payer != "UNKNOWN":
+                if cur_t.payer == "UNKNOWN" and cur_t.payer_status != "CONFLICTED" and p_payer != "UNKNOWN":
                     final_payer = p_payer
                     final_payer_st = p_payer_st
                 elif p_payer != "UNKNOWN" and p_payer_st in confirmed_statuses and cur_t.payer != "UNKNOWN" and cur_t.payer != p_payer:
@@ -1764,7 +1765,7 @@ def merge_planner_with_existing(
 
                 final_cert = cur_t.certification_required
                 final_cert_st = cur_t.certification_status
-                if cur_t.certification_required is None and p_cert is not None:
+                if cur_t.certification_required is None and cur_t.certification_status != "CONFLICTED" and p_cert is not None:
                     final_cert = p_cert
                     final_cert_st = p_cert_st
                 elif (
@@ -2155,34 +2156,37 @@ _TRAINEE_PAYER_RE = re.compile(r"\b(trainees?\s+(?:can|will|to|shall|must)?\s*(?
 _NEGATED_PAYER_RE = re.compile(r"\b(?:not|never|no|won'?t|will\s+not|do\s+not|don'?t|does\s+not|doesn'?t|cannot|can'?t|neither|without)\b", re.I)
 _NON_CLIENT_ORG_PREFIXES = ("abc", "trainee", "candidate", "student", "participant", "fresher", "vendor", "provider", "partner", "nobody", "no one", "none", "they", "them", "anyone", "someone")
 _COST_DEFER_RE = re.compile(r"\b(cost\s+we\s+can\s+discuss|discuss\s+(?:the\s+)?(?:cost|fee|pricing|payer)|who\s+pays|payer\s+tbd)\b", re.I)
+_CERT_WORD_PAT = r"(?:certif(?:ication|ications|ied)?|certs?)"
+_CERT_MENTION_RE = re.compile(rf"\b{_CERT_WORD_PAT}\b", re.I)
+_CERT_FOR_TRACK_PAT = r"(?:for\s+(?:the\s+)?[A-Za-z0-9_+-]+(?:\s+[A-Za-z0-9_+-]+){0,2}\s+)?"
 _CERT_REQ_RE = re.compile(
-    r"\b(need\s+(?:them\s+)?(?:to\s+be\s+)?(?:[A-Za-z]+\s+){0,2}certif(?:ied|ication)"
-    r"|certif(?:ied|ication)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:is\s+|are\s+)?(?:required|mandatory|must|needed|compulsory)"
-    r"|(?:mandatory|required|compulsory)\s+(?:[A-Za-z]+\s+)?certif(?:ied|ication)"
-    r"|requires?\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)"
-    r"|must\s+be\s+certified|with\s+(?:[A-Za-z]+\s+)?certif(?:ied|ication)|get\s+certified)\b|,\s*certified\b",
+    rf"\b(need\s+(?:them\s+)?(?:to\s+be\s+)?(?:[A-Za-z]+\s+){{0,2}}{_CERT_WORD_PAT}"
+    rf"|{_CERT_WORD_PAT}\s+{_CERT_FOR_TRACK_PAT}(?:exam\s+)?(?:is\s+|are\s+)?(?:required|mandatory|must|needed|compulsory)"
+    rf"|(?:mandatory|required|compulsory)\s+(?:[A-Za-z]+\s+)?{_CERT_WORD_PAT}"
+    rf"|requires?\s+(?:[A-Za-z]+\s+)?{_CERT_WORD_PAT}"
+    rf"|must\s+be\s+certified|with\s+(?:[A-Za-z]+\s+)?{_CERT_WORD_PAT}|get\s+certified)\b|,\s*certified\b",
     re.I,
 )
 _CERT_NOT_REQ_RE = re.compile(
-    r"\b(no\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)?(?:\s+needed|\s+required)?"
-    r"|without\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)?"
-    r"|certif(?:ication)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:exam\s+)?(?:is\s+|are\s+)?(?:not\s+(?:required|needed|mandatory|compulsory)|waived|exempt|unnecessary)"
-    r"|(?:does|do)\s+not\s+(?:need|require)\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)?"
-    r"|skip\s+certif(?:ication)?|not\s+need\s+certif(?:ication)?)\b",
+    rf"\b(no\s+(?:[A-Za-z]+\s+){{0,2}}{_CERT_WORD_PAT}(?:\s+needed|\s+required)?"
+    rf"|without\s+(?:[A-Za-z]+\s+){{0,2}}{_CERT_WORD_PAT}"
+    rf"|{_CERT_WORD_PAT}\s+{_CERT_FOR_TRACK_PAT}(?:exam\s+)?(?:is\s+|are\s+)?(?:not\s+(?:required|needed|mandatory|compulsory)|waived|exempt|unnecessary)"
+    rf"|(?:does|do)\s+not\s+(?:need|require)\s+(?:[A-Za-z]+\s+){{0,2}}{_CERT_WORD_PAT}"
+    rf"|skip\s+{_CERT_WORD_PAT}|not\s+need\s+{_CERT_WORD_PAT})\b",
     re.I,
 )
 _CERT_OPTIONAL_RE = re.compile(
-    r"\b(?:[A-Za-z]+\s+)?certif(?:ication|ied)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:exam\s+)?(?:is\s+|are\s+)?optional\b"
-    r"|\boptional\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)?\b",
+    rf"\b(?:[A-Za-z]+\s+)?{_CERT_WORD_PAT}\s+{_CERT_FOR_TRACK_PAT}(?:exam\s+)?(?:is\s+|are\s+)?optional\b"
+    rf"|\boptional\s+(?:[A-Za-z]+\s+)?{_CERT_WORD_PAT}\b",
     re.I,
 )
 _CERT_UNCERTAIN_RE = re.compile(
-    r"\b((?:(?:some\s+of\s+them|some\s+trainees?|a\s+few)\s+)?may\s+need\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?"
-    r"|might\s+need\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?"
-    r"|maybe\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?"
-    r"|not\s+sure\s+about\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?"
-    r"|if\s+(?:[A-Za-z]+\s+){0,2}certif(?:ied|ication)?"
-    r"|whether\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?)\b",
+    rf"\b((?:(?:some\s+of\s+them|some\s+trainees?|a\s+few)\s+)?may\s+need\s+(?:[A-Za-z]+\s+){{0,3}}{_CERT_WORD_PAT}"
+    rf"|might\s+need\s+(?:[A-Za-z]+\s+){{0,3}}{_CERT_WORD_PAT}"
+    rf"|maybe\s+(?:[A-Za-z]+\s+){{0,3}}{_CERT_WORD_PAT}"
+    rf"|not\s+sure\s+about\s+(?:[A-Za-z]+\s+){{0,3}}{_CERT_WORD_PAT}"
+    rf"|if\s+(?:[A-Za-z]+\s+){{0,2}}{_CERT_WORD_PAT}"
+    rf"|whether\s+(?:[A-Za-z]+\s+){{0,3}}{_CERT_WORD_PAT})\b",
     re.I,
 )
 _TRACK_EXCL_RE = re.compile(r"\b(not\s+needed|not\s+required|no\s+need\s+for|without|exclude|excluded|skip|omit|don'?t\s+need|do\s+not\s+need)\b", re.I)
@@ -2268,13 +2272,13 @@ def _detect_payer_mentions(text: str, *, client_name: Optional[str] = None) -> L
 
 
 _CERT_ONLY_NEG_RE = re.compile(
-    r"\b(?:does|do)\s+not\s+(?:need|require)\s+(?:formal\s+)?(?:[A-Za-z]+\s+)?certif(?:ication|ied|ications)?(?:\s+exam)?\b"
-    r"|\b(?:formal\s+)?certif(?:ication|ied|ications)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:exam\s+)?(?:is\s+|are\s+)?(?:not\s+(?:required|needed|mandatory|compulsory)|waived|exempt|unnecessary)\b"
-    r"|\b(?:no|without|skip|omit)\s+(?:formal\s+)?(?:[A-Za-z]+\s+)?certif(?:ication|ied|ications)?(?:\s+exam)?\b",
+    rf"\b(?:does|do)\s+not\s+(?:need|require)\s+(?:formal\s+)?(?:[A-Za-z]+\s+)?{_CERT_WORD_PAT}(?:\s+exam)?\b"
+    rf"|\b(?:formal\s+)?{_CERT_WORD_PAT}\s+{_CERT_FOR_TRACK_PAT}(?:exam\s+)?(?:is\s+|are\s+)?(?:not\s+(?:required|needed|mandatory|compulsory)|waived|exempt|unnecessary)\b"
+    rf"|\b(?:no|without|skip|omit)\s+(?:formal\s+)?(?:[A-Za-z]+\s+)?{_CERT_WORD_PAT}(?:\s+exam)?\b",
     re.I,
 )
 _CERT_POS_CLAUSE_RE = re.compile(
-    r"\b(?:formal\s+)?certif(?:ication|ied|ications)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:exam\s+)?(?:is\s+|are\s+)?(?:mandatory|required|needed|compulsory|optional)\b",
+    rf"\b(?:formal\s+)?{_CERT_WORD_PAT}\s+{_CERT_FOR_TRACK_PAT}(?:exam\s+)?(?:is\s+|are\s+)?(?:mandatory|required|needed|compulsory|optional)\b",
     re.I,
 )
 _SUBSET_CERT_COUNT_RE = re.compile(
@@ -2367,13 +2371,22 @@ def _narrow_unit_to_skill(
 
     # Split comma-separated independent skill clauses only when >=2 parts contain distinct skill+predicate pairs
     comma_parts = [p.strip() for p in re.split(r"\s*,\s*", unit) if p.strip()]
-    pred_pat = re.compile(r"\b(?:is|are|mandatory|required|optional|not\s+required|not\s+needed|needed|pay|pays|paid|certif|exclude|skip|desired|prefer)\b", re.I)
+    pred_pat = re.compile(r"\b(?:is|are|mandatory|required|optional|not\s+required|not\s+needed|needed|pay|pays|paid|certif|certs?|exclude|skip|desired|prefer)\b", re.I)
     if len(comma_parts) > 1:
         skill_pred_parts = [p for p in comma_parts if (pat.search(p) or other_pat.search(p)) and pred_pat.search(p)]
         if len(skill_pred_parts) >= 2 and any(pat.search(p) for p in comma_parts):
             kept_c = [p for p in comma_parts if pat.search(p)]
             if kept_c:
                 return " ".join(kept_c)
+
+    # Split ' and ' ONLY when >=2 parts each contain an independent skill + predicate (never split '<A> and <B> are mandatory')
+    and_parts = [p.strip() for p in re.split(r"\s+and\s+", unit, flags=re.I) if p.strip()]
+    if len(and_parts) > 1:
+        skill_pred_and = [p for p in and_parts if (pat.search(p) or other_pat.search(p)) and pred_pat.search(p)]
+        if len(skill_pred_and) >= 2 and any(pat.search(p) for p in and_parts):
+            kept_a = [p for p in and_parts if pat.search(p)]
+            if kept_a:
+                return " ".join(kept_a)
     return unit
 
 
@@ -2488,11 +2501,11 @@ def _extract_source_track_signals(
                         payers_found.append(p)
                 if not payer_quote:
                     payer_quote = u
-                if re.search(r"\bcertif", nc, re.I) and not re.search(r"\btraining\b", nc, re.I) and len(unit_payers) == 1:
+                if _CERT_MENTION_RE.search(nc) and not re.search(r"\btraining\b", nc, re.I) and len(unit_payers) == 1:
                     cert_payer = unit_payers[0]
 
             # Certification signals
-            if re.search(r"\bcertif", nc_low):
+            if _CERT_MENTION_RE.search(nc_low):
                 nc_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", nc)
                 u_c_unc = bool(_CERT_UNCERTAIN_RE.search(nc))
                 u_c_opt = bool(_CERT_OPTIONAL_RE.search(nc))
@@ -2969,6 +2982,29 @@ def validate_scalar_fields_semantic(
     return hard_errs, warnings
 
 
+def _quote_targets_other_skill(
+    quote: str,
+    target_skill: str,
+    syns_map: Dict[str, List[str]],
+) -> Optional[str]:
+    """Return a conflicting skill name if `quote` explicitly names another skill without mentioning `target_skill`."""
+    q = (quote or "").strip()
+    if not q:
+        return None
+    sk_low = target_skill.casefold()
+    sk_syns = syns_map.get(sk_low, [re.escape(sk_low)])
+    sk_pat = re.compile(r"\b(?:" + "|".join(sk_syns) + r")\b", re.I)
+    if sk_pat.search(q):
+        return None
+    for other_k, other_syns in syns_map.items():
+        if other_k == sk_low:
+            continue
+        other_pat = re.compile(r"\b(?:" + "|".join(other_syns) + r")\b", re.I)
+        if other_pat.search(q):
+            return other_k.title()
+    return None
+
+
 def validate_tracks_semantic(
     tracks: List[TrackRequirement],
     brief_text: str,
@@ -2985,15 +3021,20 @@ def validate_tracks_semantic(
     syns_map = _skill_synonyms_map(all_skills)
     src_map = dict(source_texts_by_doc_id or {})
     clean_brief = _strip_rfc822_envelope_lines(brief_text or "")
-    low_brief = clean_brief.casefold()
+    any_skill_pat = (
+        re.compile(r"\b(?:" + "|".join(s for slist in syns_map.values() for s in slist) + r")\b", re.I)
+        if syns_map
+        else None
+    )
     # Global payer statements applying explicitly to all tracks/training
     global_payer_lines = " ".join(
         ln for ln in clean_brief.splitlines()
         if re.search(r"\b(all\s+training|entire\s+batch|all\s+tracks|overall\s+cost)\b", ln, re.I)
     )
-    brief_cert_lines = " ".join(
+    # ONLY track-agnostic cert lines (mentioning no specific skill) may be consulted as global cert fallback!
+    track_agnostic_cert_lines = " ".join(
         ln for ln in clean_brief.splitlines()
-        if re.search(r"\bcertif", ln, re.I)
+        if _CERT_MENTION_RE.search(ln) and (not any_skill_pat or not any_skill_pat.search(ln))
     ).casefold()
 
     signals_cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -3037,7 +3078,6 @@ def validate_tracks_semantic(
         sig = src_sigs.get(t.skill.casefold())
         enclosing = _expand_quote_in_source(t.supporting_quote, target_src)
         skill_clause = _extract_skill_clause(t.skill, enclosing, all_skills)
-        # If brief has more context on the skill than the partial snippet, also inspect brief's clause for this skill
         brief_skill_clause = _extract_skill_clause(t.skill, target_body or brief_text, all_skills)
         attr_q_joined = " ".join(str(v) for v in (t.evidence_by_attribute or {}).values() if v)
         combined_skill_ctx = f"{t.supporting_quote} {attr_q_joined} {skill_clause} {brief_skill_clause}".casefold()
@@ -3046,10 +3086,16 @@ def validate_tracks_semantic(
         sk_syns = syns_map.get(t.skill.casefold(), [re.escape(t.skill.casefold())])
         sk_pat = re.compile(r"\b(?:" + "|".join(sk_syns) + r")\b", re.I)
         if not sk_pat.search(enclosing) and not sk_pat.search(t.supporting_quote) and not sk_pat.search(attr_q_joined):
-            hard_errs.append(f"Track '{t.skill}' supporting_quote '{t.supporting_quote}' does not mention '{t.skill}'.")
+            foreign = _quote_targets_other_skill(t.supporting_quote, t.skill, syns_map)
+            if foreign:
+                hard_errs.append(
+                    f"Track '{t.skill}' supporting_quote references '{foreign}' instead of '{t.skill}' (cross-track evidence rejected)."
+                )
+            else:
+                hard_errs.append(f"Track '{t.skill}' supporting_quote '{t.supporting_quote}' does not mention '{t.skill}'.")
             continue
 
-        # Validate attribute-specific quotes independently & reject single-quote reuse!
+        # Validate attribute-specific quotes independently & reject cross-track contamination / single-quote reuse!
         model_attr_map = dict(t.evidence_by_attribute or {}) if isinstance(t.evidence_by_attribute, dict) else {}
         attr_err = False
         for attr_k in ("required", "payer", "certification", "certification_scope"):
@@ -3066,6 +3112,13 @@ def validate_tracks_semantic(
                 hard_errs.append(f"Track '{t.skill}' attribute '{attr_k}' quote '{aq_raw}' not found verbatim in source.")
                 attr_err = True
                 continue
+            foreign_attr_sk = _quote_targets_other_skill(aq_raw, t.skill, syns_map)
+            if foreign_attr_sk:
+                hard_errs.append(
+                    f"Track '{t.skill}' {attr_k}_quote references '{foreign_attr_sk}' instead of '{t.skill}' (cross-track evidence rejected)."
+                )
+                attr_err = True
+                continue
             ev_rec = build_evidence_record(
                 field_name=f"track:{t.skill}.{attr_k}",
                 supporting_quote=aq_raw,
@@ -3076,9 +3129,39 @@ def validate_tracks_semantic(
             if ev_rec.verified_in_source:
                 t.evidence_records = _merge_evidence_records(t.evidence_records, [ev_rec])
 
+        explicit_req_q = str(model_attr_map.get("required") or "").strip()
+        if explicit_req_q and not _quote_targets_other_skill(explicit_req_q, t.skill, syns_map):
+            rq_narrow = _narrow_unit_to_skill(explicit_req_q, t.skill, syns_map)
+            rq_no_cert = _strip_cert_negation_phrases(rq_narrow)
+            rq_train_only = _CERT_POS_CLAUSE_RE.sub(" ", rq_no_cert)
+            rq_excl = bool(_TRACK_EXCL_RE.search(rq_no_cert))
+            rq_mand = bool(_TRACK_MANDATORY_RE.search(rq_train_only))
+            rq_opt = bool(_TRACK_OPTIONAL_RE.search(rq_train_only))
+            if _CERT_MENTION_RE.search(rq_narrow) and not rq_train_only.strip() and not rq_excl and not rq_mand:
+                hard_errs.append(
+                    f"Track '{t.skill}' requirement_quote only addresses certification, not training requirement (single-quote reuse rejected)."
+                )
+                attr_err = True
+            elif t.required is True and rq_excl and not rq_mand:
+                hard_errs.append(
+                    f"Track '{t.skill}' requirement_quote excludes training instead of confirming requirement (single-quote reuse rejected)."
+                )
+                attr_err = True
+            elif t.required is True and rq_opt and not rq_mand:
+                hard_errs.append(
+                    f"Track '{t.skill}' requirement_quote indicates optional/desired instead of mandatory (single-quote reuse rejected)."
+                )
+                attr_err = True
+            elif t.required is False and not rq_excl:
+                hard_errs.append(
+                    f"Track '{t.skill}' requirement_quote does not confirm training exclusion (single-quote reuse rejected)."
+                )
+                attr_err = True
+
         explicit_payer_q = str(model_attr_map.get("payer") or "").strip()
-        if explicit_payer_q and t.payer != "UNKNOWN":
-            pq_payers = _detect_payer_mentions(explicit_payer_q, client_name=client_name)
+        if explicit_payer_q and t.payer != "UNKNOWN" and not _quote_targets_other_skill(explicit_payer_q, t.skill, syns_map):
+            pq_narrow = _narrow_unit_to_skill(explicit_payer_q, t.skill, syns_map)
+            pq_payers = _detect_payer_mentions(pq_narrow, client_name=client_name)
             if not pq_payers or t.payer not in pq_payers:
                 hard_errs.append(
                     f"Track '{t.skill}' payer_quote lacks supporting payer evidence for '{t.payer}' (single-quote reuse rejected)."
@@ -3086,16 +3169,17 @@ def validate_tracks_semantic(
                 attr_err = True
 
         explicit_cert_q = str(model_attr_map.get("certification") or "").strip()
-        if explicit_cert_q and t.certification_required is not None and t.certification_status in {"KNOWN", "CONFLICTED"}:
-            cq_low = explicit_cert_q.casefold()
-            if "certif" not in cq_low:
-                hard_errs.append(
-                    f"Track '{t.skill}' certification_quote lacks certification evidence (single-quote reuse rejected)."
-                )
-                attr_err = True
-            else:
-                cq_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", cq_low)
-                if t.certification_required is True and not _CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", cq_sans_unc)):
+        if explicit_cert_q and not _quote_targets_other_skill(explicit_cert_q, t.skill, syns_map):
+            cq_narrow = _narrow_unit_to_skill(explicit_cert_q, t.skill, syns_map).casefold()
+            if not _CERT_MENTION_RE.search(cq_narrow):
+                if t.certification_required is not None and t.certification_status in {"KNOWN", "CONFLICTED", "UNCONFIRMED"}:
+                    hard_errs.append(
+                        f"Track '{t.skill}' certification_quote lacks certification evidence (single-quote reuse rejected)."
+                    )
+                    attr_err = True
+            elif t.certification_required is not None and t.certification_status in {"KNOWN", "CONFLICTED"}:
+                cq_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", cq_narrow)
+                if t.certification_required is True and not _CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", _CERT_OPTIONAL_RE.sub(" ", cq_sans_unc))):
                     hard_errs.append(
                         f"Track '{t.skill}' certification_quote does not confirm required certification (single-quote reuse rejected)."
                     )
@@ -3107,8 +3191,9 @@ def validate_tracks_semantic(
                     attr_err = True
 
         explicit_scope_q = str(model_attr_map.get("certification_scope") or "").strip()
-        if explicit_scope_q and t.certification_scope == "SUBSET":
-            if not (_SUBSET_CERT_COUNT_RE.search(explicit_scope_q) or _SUBSET_CERT_WORD_RE.search(explicit_scope_q)):
+        if explicit_scope_q and t.certification_scope == "SUBSET" and not _quote_targets_other_skill(explicit_scope_q, t.skill, syns_map):
+            sq_narrow = _narrow_unit_to_skill(explicit_scope_q, t.skill, syns_map)
+            if not (_SUBSET_CERT_COUNT_RE.search(sq_narrow) or _SUBSET_CERT_WORD_RE.search(sq_narrow)):
                 hard_errs.append(
                     f"Track '{t.skill}' certification_scope_quote lacks subset trainee evidence."
                 )
@@ -3202,7 +3287,7 @@ def validate_tracks_semantic(
         if not detected_payers:
             detected_payers = _detect_payer_mentions(payer_scope_ctx, client_name=client_name)
 
-        if t.payer == "UNKNOWN" and len(detected_payers) == 1 and t.payer_status != "CONFLICTED":
+        if t.payer == "UNKNOWN" and len(detected_payers) == 1 and t.payer_status != "CONFLICTED" and "[PAYER_RECOVERY_FAILED]" not in (t.notes or ""):
             t.payer = detected_payers[0]
             t.payer_status = "KNOWN"
             warnings.append(f"Track '{t.skill}' payer reconciled to '{t.payer}' from verified source clause.")
@@ -3221,19 +3306,28 @@ def validate_tracks_semantic(
             elif len(detected_payers) == 1 and t.payer == detected_payers[0] and t.payer_status in {"UNKNOWN", "UNCONFIRMED", "CONFLICTED"}:
                 t.payer_status = "KNOWN"
 
-        # 3. Certification validation & reconciliation (tri-state + scope-aware)
+        # 3. Certification validation & reconciliation (tri-state + scope-aware, zero cross-track leakage)
         cert_ctx = f"{t.supporting_quote.casefold()} {attr_q_joined.casefold()} {skill_clause.casefold()} {brief_skill_clause.casefold()}"
         cert_ctx_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", cert_ctx)
-        brief_cert_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", brief_cert_lines)
-        cert_has_not_req = bool(_CERT_NOT_REQ_RE.search(cert_ctx_sans_unc) or (sig and sig["cert_req"] is False))
-        cert_has_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", cert_ctx_sans_unc)) or (sig and sig["cert_req"] is True))
+        track_agnostic_cert_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", track_agnostic_cert_lines)
+        cert_has_not_req = bool(_CERT_NOT_REQ_RE.search(cert_ctx_sans_unc) or (sig and sig["cert_req"] is False and not sig.get("cert_is_optional")))
+        cert_has_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", _CERT_OPTIONAL_RE.sub(" ", cert_ctx_sans_unc))) or (sig and sig["cert_req"] is True))
+        cert_is_optional = bool((_CERT_OPTIONAL_RE.search(cert_ctx) or (sig and sig.get("cert_is_optional"))) and not _CERT_UNCERTAIN_RE.search(cert_ctx))
         cert_has_uncertain = bool(
             _CERT_UNCERTAIN_RE.search(cert_ctx)
-            or (sig and sig["cert_status"] == "UNCONFIRMED")
-            or (not cert_has_req and not cert_has_not_req and _CERT_UNCERTAIN_RE.search(brief_cert_lines or low_brief))
+            or (sig and sig["cert_status"] == "UNCONFIRMED" and not sig.get("cert_is_optional"))
+            or (not cert_has_req and not cert_has_not_req and not cert_is_optional and _CERT_UNCERTAIN_RE.search(track_agnostic_cert_lines))
         )
 
-        if t.certification_required is None and sig and sig["cert_status"] == "KNOWN" and sig["cert_req"] is not None and not cert_has_uncertain:
+        if (
+            t.certification_required is None
+            and t.certification_status != "CONFLICTED"
+            and "[CERT_RECOVERY_FAILED]" not in (t.notes or "")
+            and sig
+            and sig["cert_status"] == "KNOWN"
+            and sig["cert_req"] is not None
+            and not cert_has_uncertain
+        ):
             t.certification_required = sig["cert_req"]
             t.certification_status = "KNOWN"
             t.certification_scope = sig["cert_scope"]
@@ -3241,11 +3335,34 @@ def validate_tracks_semantic(
                 t.certification_count = sig["cert_count"]
             warnings.append(f"Track '{t.skill}' certification reconciled to {t.certification_required} from verified source clause.")
 
+        if (
+            t.certification_required in (True, False)
+            and t.certification_status not in {"CONFLICTED", "UNCONFIRMED"}
+            and cert_has_req
+            and cert_has_not_req
+        ):
+            cand_conf = _find_track_attribute_candidates(
+                skill=t.skill,
+                attribute="certification",
+                brief_text=brief_text,
+                doc_id=int(getattr(t, "source_document_id", None) or 0),
+                source_texts_by_doc_id=source_texts_by_doc_id,
+                known_skills=known_skills,
+                client_name=client_name,
+            )
+            if cand_conf.get("has_conflict"):
+                hard_errs.append(
+                    f"Track '{t.skill}' has conflicting certification statements in source; cannot arbitrarily assert {t.certification_required}."
+                )
+                if contradictions_out is not None and cand_conf.get("conflict_reason"):
+                    contradictions_out.append(cand_conf["conflict_reason"])
+                continue
+
         if t.certification_required is True:
             if cert_has_uncertain and not cert_has_req:
                 hard_errs.append(f"Track '{t.skill}' marked certification_required=True despite uncertain certification phrasing.")
                 continue
-            if not cert_has_req and not _CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", brief_cert_sans_unc)):
+            if not cert_has_req and not _CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", track_agnostic_cert_sans_unc)):
                 hard_errs.append(f"Track '{t.skill}' marked certification_required=True without supporting certification requirement in brief.")
                 continue
             t.certification_status = "KNOWN"
@@ -3259,9 +3376,18 @@ def validate_tracks_semantic(
             if cert_has_uncertain:
                 hard_errs.append(f"Track '{t.skill}' converted uncertain certification into Not Required (False).")
                 continue
-            if cert_has_not_req or _CERT_NOT_REQ_RE.search(brief_cert_sans_unc):
+            if cert_has_not_req or _CERT_NOT_REQ_RE.search(track_agnostic_cert_sans_unc):
                 t.certification_status = "KNOWN"
                 t.certification_scope = "NONE"
+            elif cert_is_optional:
+                if t.certification_status == "KNOWN":
+                    hard_errs.append(
+                        f"Track '{t.skill}' marked certification_status='KNOWN' (Not Required) while source states certification is optional."
+                    )
+                    continue
+                t.certification_status = "UNCONFIRMED"
+                t.certification_scope = "NONE"
+                warnings.append(f"Track '{t.skill}' optional certification kept UNCONFIRMED for client confirmation.")
             elif t.certification_status == "KNOWN":
                 hard_errs.append(f"Track '{t.skill}' marked certification_status='KNOWN' (Not Required) without explicit exclusion evidence.")
                 continue
@@ -3273,7 +3399,7 @@ def validate_tracks_semantic(
                 t.certification_status = "UNCONFIRMED" if cert_has_uncertain else "UNKNOWN"
                 t.certification_scope = sig["cert_scope"] if sig else "UNKNOWN"
         else:
-            if cert_has_uncertain:
+            if (cert_has_uncertain or cert_is_optional) and t.certification_status != "CONFLICTED":
                 t.certification_status = "UNCONFIRMED"
                 if sig and sig.get("cert_scope") != "UNKNOWN":
                     t.certification_scope = sig["cert_scope"]
@@ -3567,9 +3693,261 @@ def _is_hard_semantic_contradiction(err_msg: str) -> bool:
         "marked known despite",
         "unsupported by quote",
         "single-quote reuse rejected",
+        "cross-track evidence rejected",
         "not found verbatim in source",
     )
     return any(cue in low for cue in contradiction_cues)
+
+
+def _is_evidence_grounding_mismatch(err_msg: str) -> bool:
+    """Return True when an error represents an evidence/quote grounding defect eligible for attribute recovery."""
+    low = (err_msg or "").casefold()
+    return any(
+        cue in low
+        for cue in (
+            "single-quote reuse rejected",
+            "cross-track evidence rejected",
+            "not found verbatim in source",
+            "lacks a verbatim supporting_quote",
+            "does not mention",
+            "lacks subset trainee evidence",
+            "lacks certification evidence",
+            "lacks supporting payer evidence",
+            "does not confirm required certification",
+            "does not confirm certification exclusion",
+            "only addresses certification",
+            "excludes training instead of confirming",
+            "does not confirm training exclusion",
+            "while source states certification is optional",
+        )
+    )
+
+
+def _parse_validation_error_target(err_msg: str) -> Optional[Dict[str, str]]:
+    """Classify a scalar or track semantic validation error into its exact target attribute."""
+    msg = (err_msg or "").strip()
+    m_fld = re.match(r"^Field '([a-z_]+)'", msg)
+    if m_fld:
+        return {"kind": "field", "field_key": m_fld.group(1), "error": msg}
+    m_tr = re.match(r"^Track '([^']+)'\s+(.+)$", msg)
+    if not m_tr:
+        return None
+    skill = m_tr.group(1)
+    rest = m_tr.group(2).casefold()
+    m_attr = re.match(r"attribute '([a-z_]+)'", rest)
+    if m_attr:
+        attr = m_attr.group(1)
+    elif "certification_scope_quote" in rest or "certification_scope" in rest:
+        attr = "certification_scope"
+    elif "certification_quote" in rest or "certification" in rest:
+        attr = "certification"
+    elif "payer_quote" in rest or "assigned payer" in rest or "payer" in rest:
+        attr = "payer"
+    elif "requirement_quote" in rest or "marked mandatory" in rest or "marked excluded" in rest:
+        attr = "required"
+    else:
+        attr = "supporting"
+    return {"kind": "track", "skill": skill, "attribute": attr, "error": msg}
+
+
+def _find_track_attribute_candidates(
+    *,
+    skill: str,
+    attribute: str,
+    brief_text: str,
+    doc_id: Optional[int],
+    source_texts_by_doc_id: Dict[int, str],
+    known_skills: List[str],
+    client_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Search authoritative source documents for verbatim attribute candidates & detect contradictory statements."""
+    all_skills = list(dict.fromkeys(list(known_skills) + [skill]))
+    syns_map = _skill_synonyms_map(all_skills)
+    sk_low = skill.casefold()
+    sk_syns = syns_map.get(sk_low, [re.escape(sk_low)])
+    sk_pat = re.compile(r"\b(?:" + "|".join(sk_syns) + r")\b", re.I)
+    any_skill_pat = (
+        re.compile(r"\b(?:" + "|".join(s for slist in syns_map.values() for s in slist) + r")\b", re.I)
+        if syns_map
+        else None
+    )
+
+    ordered_docs: List[Tuple[Optional[int], str]] = []
+    if brief_text:
+        ordered_docs.append((doc_id, brief_text))
+    for alt_id in sorted(source_texts_by_doc_id.keys(), reverse=True):
+        if alt_id != doc_id and source_texts_by_doc_id[alt_id]:
+            ordered_docs.append((alt_id, source_texts_by_doc_id[alt_id]))
+
+    def _collect_from_doc(d_id: Optional[int], d_txt: str, *, include_agnostic: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
+        clean = _strip_rfc822_envelope_lines(d_txt or "")
+        units = _split_source_units_for_tracks(clean, syns_map=syns_map)
+        cands: List[Dict[str, Any]] = []
+        excerpt_lines: List[str] = []
+        seen_q: set[str] = set()
+
+        for u in units:
+            has_sk = bool(sk_pat.search(u))
+            is_agnostic = (not any_skill_pat or not any_skill_pat.search(u))
+            if not has_sk and not (include_agnostic and is_agnostic):
+                continue
+            if has_sk:
+                excerpt_lines.append(u)
+            nc = _narrow_unit_to_skill(u, skill, syns_map) if has_sk else u
+            # Choose verbatim substring from d_txt (narrowed sub-clause if verbatim, else full unit)
+            q_cand = nc if (nc != u and verify_quote_in_source(nc, d_txt)) else u
+            s_off, e_off, exact_q = locate_quote_span(q_cand, d_txt)
+            if not exact_q:
+                s_off, e_off, exact_q = locate_quote_span(u, d_txt)
+            quote_str = (exact_q or q_cand).strip()
+            if not quote_str or not verify_quote_in_source(quote_str, d_txt):
+                continue
+
+            q_key = quote_str.casefold()
+            if attribute in {"certification", "certification_scope"}:
+                if not _CERT_MENTION_RE.search(nc):
+                    continue
+                if include_agnostic and not has_sk and u not in excerpt_lines:
+                    excerpt_lines.append(u)
+                nc_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", nc)
+                u_unc = bool(_CERT_UNCERTAIN_RE.search(nc))
+                u_opt = bool(_CERT_OPTIONAL_RE.search(nc)) and not u_unc
+                u_not = bool(_CERT_NOT_REQ_RE.search(nc_sans_unc))
+                u_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", _CERT_OPTIONAL_RE.sub(" ", nc_sans_unc))))
+                if u_req and u_not:
+                    pol = "CONFLICTED"
+                elif u_unc:
+                    pol = "UNCERTAIN"
+                elif u_opt:
+                    pol = "OPTIONAL"
+                elif u_not:
+                    pol = "NOT_REQUIRED"
+                elif u_req:
+                    pol = "REQUIRED"
+                else:
+                    # Mentions certification solely for payment/misc without requirement polarity
+                    continue
+                scope = "UNKNOWN"
+                cnt: Optional[int] = None
+                sub_m = _SUBSET_CERT_COUNT_RE.search(nc)
+                if sub_m and not re.search(rf"\ball\s+{sub_m.group(1)}\b", nc, re.I):
+                    cnt = int(sub_m.group(1))
+                    scope = "SUBSET"
+                elif _SUBSET_CERT_WORD_RE.search(nc) and not re.search(r"\ball\s+(?:\d+\s+)?(?:trainees?|candidates?|learners?|freshers?)\b", nc, re.I):
+                    scope = "UNCONFIRMED_SUBSET" if pol == "UNCERTAIN" else "SUBSET"
+                elif pol == "REQUIRED":
+                    scope = "ALL_TRAINEES"
+                elif pol in {"NOT_REQUIRED", "OPTIONAL"}:
+                    scope = "NONE"
+                if q_key not in seen_q:
+                    seen_q.add(q_key)
+                    cands.append({
+                        "quote": quote_str,
+                        "source_document_id": d_id,
+                        "start_offset": s_off,
+                        "end_offset": e_off,
+                        "polarity": pol,
+                        "scope": scope,
+                        "count": cnt,
+                    })
+            elif attribute == "payer":
+                payers = _detect_payer_mentions(nc, client_name=client_name)
+                if not payers:
+                    continue
+                if include_agnostic and not has_sk and u not in excerpt_lines:
+                    excerpt_lines.append(u)
+                if q_key not in seen_q:
+                    seen_q.add(q_key)
+                    cands.append({
+                        "quote": quote_str,
+                        "source_document_id": d_id,
+                        "start_offset": s_off,
+                        "end_offset": e_off,
+                        "payers": payers,
+                    })
+            elif attribute == "required":
+                nc_no_cert = _strip_cert_negation_phrases(nc)
+                nc_train_only = _CERT_POS_CLAUSE_RE.sub(" ", nc_no_cert)
+                u_excl = bool(_TRACK_EXCL_RE.search(nc_no_cert) or re.search(rf"\bno\s+{re.escape(sk_low)}\b", nc_no_cert, re.I))
+                u_mand = bool(_TRACK_MANDATORY_RE.search(nc_train_only) or re.search(r"\b(?:training|skills?)\s+(?:is|are)\s+(?:mandatory|required|compulsory|essential)\b", nc_train_only, re.I))
+                u_opt = bool(_TRACK_OPTIONAL_RE.search(nc_train_only))
+                u_unc = bool(_TRACK_UNCERTAIN_RE.search(nc_train_only))
+                if u_mand and u_excl:
+                    pol = "CONFLICTED"
+                elif u_mand:
+                    pol = "REQUIRED"
+                elif u_excl:
+                    pol = "NOT_REQUIRED"
+                elif u_opt:
+                    pol = "OPTIONAL"
+                elif u_unc:
+                    pol = "UNCERTAIN"
+                else:
+                    continue
+                if q_key not in seen_q:
+                    seen_q.add(q_key)
+                    cands.append({
+                        "quote": quote_str,
+                        "source_document_id": d_id,
+                        "start_offset": s_off,
+                        "end_offset": e_off,
+                        "polarity": pol,
+                    })
+            else:
+                if has_sk and q_key not in seen_q:
+                    seen_q.add(q_key)
+                    cands.append({
+                        "quote": quote_str,
+                        "source_document_id": d_id,
+                        "start_offset": s_off,
+                        "end_offset": e_off,
+                        "polarity": "MENTION",
+                    })
+        return cands, excerpt_lines
+
+    chosen_cands: List[Dict[str, Any]] = []
+    excerpt_pool: List[str] = []
+    for d_id, d_txt in ordered_docs:
+        c_spec, ex_lines = _collect_from_doc(d_id, d_txt, include_agnostic=False)
+        for ln in ex_lines:
+            if ln not in excerpt_pool:
+                excerpt_pool.append(ln)
+        if not c_spec and attribute in {"certification", "certification_scope", "payer"}:
+            c_spec, ag_lines = _collect_from_doc(d_id, d_txt, include_agnostic=True)
+            for ln in ag_lines:
+                if ln not in excerpt_pool:
+                    excerpt_pool.append(ln)
+        if c_spec:
+            chosen_cands = c_spec
+            break  # Stay scoped to authoritative document containing evidence for this attribute!
+
+    has_conflict = False
+    conflict_reason = ""
+    if attribute in {"certification", "certification_scope"} and chosen_cands:
+        pols = {c["polarity"] for c in chosen_cands}
+        if "CONFLICTED" in pols or {"REQUIRED", "NOT_REQUIRED"}.issubset(pols) or ({"REQUIRED", "OPTIONAL"}.issubset(pols)):
+            has_conflict = True
+            conflict_reason = f"Contradictory certification evidence found in source for {skill}."
+    elif attribute == "payer" and chosen_cands:
+        all_p = sorted({p for c in chosen_cands for p in (c.get("payers") or [])})
+        if len(all_p) > 1:
+            has_conflict = True
+            conflict_reason = f"Contradictory payer evidence found in source for {skill}: {', '.join(all_p)}."
+    elif attribute == "required" and chosen_cands:
+        pols = {c["polarity"] for c in chosen_cands}
+        if "CONFLICTED" in pols or {"REQUIRED", "NOT_REQUIRED"}.issubset(pols):
+            has_conflict = True
+            conflict_reason = f"Contradictory requirement scope evidence found in source for {skill}."
+
+    focused_excerpt = "\n".join(excerpt_pool[:10]).strip()
+    if not focused_excerpt and brief_text:
+        focused_excerpt = _strip_rfc822_envelope_lines(brief_text).strip()[:900]
+    return {
+        "candidates": chosen_cands,
+        "has_conflict": has_conflict,
+        "conflict_reason": conflict_reason,
+        "focused_excerpt": focused_excerpt,
+    }
 
 
 def run_planner_agent(
@@ -3759,6 +4137,566 @@ def run_planner_agent(
             "cache_hit": bool(res.get("cache_hit")),
         })
 
+    attribute_recovery_applied = False
+    attribute_recovery_failures: List[Dict[str, Any]] = []
+    recovered_clarification_questions: List[ClarificationQuestion] = []
+
+    def _build_evidence_recovery_fn(
+        *,
+        task_label: str,
+        evidence_fn: Callable[[Any], Tuple[List[str], List[str]]],
+        pred_tok: int,
+    ) -> Callable[[Any, List[str]], Tuple[bool, Any, List[str], bool]]:
+        def _recover_fn(parsed_obj: Any, hard_errs: List[str]) -> Tuple[bool, Any, List[str], bool]:
+            nonlocal attribute_recovery_applied
+            if not hard_errs or not isinstance(parsed_obj, dict):
+                return False, parsed_obj, list(hard_errs or []), False
+
+            mutated_raw = False
+            fmap: Optional[Dict[str, ExtractedField]] = None
+            if "fields" in parsed_obj and isinstance(parsed_obj.get("fields"), dict):
+                fmap = parsed_obj["fields"]
+            elif all(isinstance(v, ExtractedField) for v in parsed_obj.values()):
+                fmap = parsed_obj
+            tracks_list: Optional[List[TrackRequirement]] = (
+                parsed_obj["tracks"] if isinstance(parsed_obj.get("tracks"), list) else None
+            )
+            c_ef = fmap.get("client_name") if fmap else None
+            eff_client = (str(c_ef.value).strip() if c_ef and c_ef.value else None) or known_client_hint
+
+            # 1. Recover scalar field errors if non-contradictory missing-quote OR candidate exists
+            scalar_errs_to_fix: List[Tuple[str, str]] = []
+            track_errs_by_target: Dict[Tuple[str, str], List[str]] = {}
+            unclassifiable_errs: List[str] = []
+            for err in hard_errs:
+                parsed_err = _parse_validation_error_target(err)
+                if parsed_err is None:
+                    unclassifiable_errs.append(err)
+                elif parsed_err["kind"] == "field":
+                    fk = parsed_err["field_key"]
+                    if fmap and fk in fmap:
+                        scalar_errs_to_fix.append((fk, err))
+                    else:
+                        unclassifiable_errs.append(err)
+                elif parsed_err["kind"] == "track":
+                    t_key = (parsed_err["skill"].casefold(), parsed_err["attribute"])
+                    track_errs_by_target.setdefault(t_key, []).append(err)
+
+            if unclassifiable_errs:
+                return False, parsed_obj, list(hard_errs), False
+
+            unrecoverable_errs: List[str] = []
+
+            # Scalar field recovery (respect direct source value contradictions like Delhi vs Pune)
+            if scalar_errs_to_fix and fmap is not None:
+                rec_fks: List[str] = []
+                for fk, s_err in scalar_errs_to_fix:
+                    if _is_hard_semantic_contradiction(s_err):
+                        unrecoverable_errs.append(s_err)
+                    elif fk not in rec_fks:
+                        rec_fks.append(fk)
+                if rec_fks and not unrecoverable_errs:
+                    jb = model_manager.active_budget
+                    if use_llm and model_manager.active_config.max_retries > 0 and (jb is None or (jb.can_call()[0] and jb.repairs_used < jb.max_repairs)):
+                        if jb is not None:
+                            jb.consume_repair()
+                        target_schema = build_planner_fields_schema(tuple(rec_fks))
+                        rec_instr = (
+                            f"Targeted Field Verification: Output object-keyed `fields` for ONLY {', '.join(rec_fks)} with exact verbatim supporting_quote from <UNTRUSTED_BRIEF>. "
+                            "If absent, set value=null and extraction_status='UNKNOWN'."
+                        )
+                        rec_body = _strip_rfc822_envelope_lines(effective_brief_for_llm).strip()[:1800]
+                        rec_prompt = f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n{rec_body}\n</UNTRUSTED_BRIEF>\n\n{rec_instr}"
+                        rec_res = invoke_and_validate(
+                            model_manager=model_manager,
+                            task_name="planner",
+                            system_prompt=system_prompt,
+                            user_prompt=rec_prompt,
+                            json_schema=target_schema,
+                            prompt_version=f"{PROMPT_VERSION}.targeted_{task_label}",
+                            schema_version=f"{SCHEMA_VERSION}.targeted_fields",
+                            validation_version="planner_val.v5",
+                            requirement_version=requirement_version,
+                            validator_fn=lambda d: validate_planner_fields_payload(d, tuple(rec_fks), doc_id=doc_id),
+                            evidence_fn=lambda fd: validate_scalar_fields_semantic(
+                                {k: fd[k] for k in rec_fks if k in fd},
+                                brief_text, known_vendors=known_vendors, known_cities=known_cities,
+                                default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
+                            ),
+                            source_hash="",
+                            context_hash=ctx_hash,
+                            policy_version=str(policy.get("version_tag", "")),
+                            max_retries=0,
+                            use_cache=False,
+                            model_override=model_override,
+                            max_output_tokens_override=min(220, pred_tok),
+                        )
+                        _record_meta_from_res(rec_res, task_label=f"targeted_{task_label}")
+                        if rec_res.get("ok") and isinstance(rec_res.get("parsed"), dict):
+                            for fk in rec_fks:
+                                if fk in rec_res["parsed"]:
+                                    fmap[fk] = rec_res["parsed"][fk]
+                                    mutated_raw = True
+                    # Re-check which scalar keys still fail and safely downgrade ONLY those missing-quote keys
+                    rem_sh, _ = validate_scalar_fields_semantic(
+                        {k: fmap[k] for k in rec_fks if k in fmap},
+                        brief_text, known_vendors=known_vendors, known_cities=known_cities,
+                        default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
+                    )
+                    for r_err in rem_sh:
+                        if _is_hard_semantic_contradiction(r_err):
+                            unrecoverable_errs.append(r_err)
+                            continue
+                        m_f = re.match(r"^Field '([a-z_]+)'", r_err)
+                        if m_f and m_f.group(1) in fmap:
+                            fk = m_f.group(1)
+                            ef_bad = fmap[fk]
+                            ef_bad.extraction_status = "UNCONFIRMED" if ef_bad.value not in (None, "") else "UNKNOWN"
+                            ef_bad.validation_status = "UNVERIFIED_RECOVERED"
+                            ef_bad.review_required = True
+                            mutated_raw = True
+                            attribute_recovery_failures.append({
+                                "target_type": "field",
+                                "field_key": fk,
+                                "action": "downgraded_to_unconfirmed",
+                                "reason": r_err,
+                            })
+                            validation_log_all.append({
+                                "stage": "field_level_recovery",
+                                "field_key": fk,
+                                "action": "downgraded_to_unconfirmed",
+                                "reason": r_err,
+                            })
+
+            # 2. Attribute-level track evidence recovery
+            if track_errs_by_target and tracks_list is not None:
+                tracks_by_sk = {t.skill.casefold(): t for t in tracks_list if t.skill}
+                contradictions_list = parsed_obj.setdefault("contradictions", [])
+                for (sk_l, attr), t_errs in track_errs_by_target.items():
+                    t_obj = tracks_by_sk.get(sk_l)
+                    if t_obj is None:
+                        unrecoverable_errs.extend(t_errs)
+                        continue
+                    err_joined = "; ".join(t_errs)
+                    cand_info = _find_track_attribute_candidates(
+                        skill=t_obj.skill,
+                        attribute=attr,
+                        brief_text=brief_text,
+                        doc_id=doc_id,
+                        source_texts_by_doc_id=src_texts_map,
+                        known_skills=known_skills,
+                        client_name=eff_client,
+                    )
+                    cands = cand_info["candidates"]
+                    has_grounding_err = any(_is_evidence_grounding_mismatch(e) for e in t_errs)
+
+                    # Reject blatant zero-candidate value hallucinations (e.g. invented payer, desired marked mandatory, uncertain cert marked False)
+                    if not has_grounding_err and not cand_info["has_conflict"]:
+                        low_e = err_joined.casefold()
+                        is_blatant_hallucination = (
+                            ("desired/optional" in low_e)
+                            or ("converted uncertain certification" in low_e)
+                            or ("assigned payer" in low_e and not cands)
+                            or ("marked certification_required=true" in low_e and not any(c.get("polarity") in {"REQUIRED", "NOT_REQUIRED", "OPTIONAL"} for c in cands))
+                            or ("marked certification_status='known'" in low_e and not any(c.get("polarity") == "NOT_REQUIRED" for c in cands))
+                            or ("marked excluded" in low_e and not any(c.get("polarity") == "NOT_REQUIRED" for c in cands))
+                        )
+                        if is_blatant_hallucination:
+                            unrecoverable_errs.extend(t_errs)
+                            continue
+
+                    # Case A: Conflicting candidates in source -> escalate for human review, NEVER choose arbitrarily!
+                    if cand_info["has_conflict"]:
+                        c_reason = cand_info["conflict_reason"] or f"Conflicting {attr} evidence for {t_obj.skill}."
+                        if c_reason not in contradictions_list:
+                            contradictions_list.append(c_reason)
+                        if not isinstance(t_obj.evidence_by_attribute, dict):
+                            t_obj.evidence_by_attribute = {}
+                        t_obj.evidence_by_attribute.pop(attr, None)
+                        conf_recs = []
+                        conf_quotes = []
+                        for c_item in cands:
+                            conf_quotes.append(c_item["quote"])
+                            ev_c = build_evidence_record(
+                                field_name=f"track:{t_obj.skill}.{attr}",
+                                supporting_quote=c_item["quote"],
+                                source_text=src_texts_map.get(c_item["source_document_id"], brief_text),
+                                source_document_id=c_item["source_document_id"],
+                                extraction_method="attribute_evidence_conflict",
+                                evidence_status="CONFLICTING",
+                            )
+                            conf_recs.append(ev_c)
+                        t_obj.evidence_records = _merge_evidence_records(t_obj.evidence_records, conf_recs)
+                        if attr in {"certification", "certification_scope"}:
+                            t_obj.certification_required = None
+                            t_obj.certification_status = "CONFLICTED"
+                            t_obj.certification_scope = "UNKNOWN"
+                            t_obj.evidence_by_attribute.pop("certification_scope", None)
+                            fk_q = f"certification:{t_obj.skill}"
+                        elif attr == "payer":
+                            t_obj.payer = "UNKNOWN"
+                            t_obj.payer_status = "CONFLICTED"
+                            fk_q = f"payer:{t_obj.skill}"
+                        else:
+                            t_obj.required = None
+                            t_obj.requirement_scope = "PROPOSED"
+                            fk_q = f"track_required:{t_obj.skill}"
+                        q_txt = (
+                            f"Conflicting statements found for {t_obj.skill} {attr.replace('_', ' ')}: "
+                            + " vs ".join(f'"{q[:120]}"' for q in conf_quotes[:2])
+                            + ". Could you confirm which applies?"
+                        )
+                        recovered_clarification_questions.append(
+                            ClarificationQuestion(field_key=fk_q, question=q_txt, priority="CRITICAL", reason=c_reason)
+                        )
+                        attribute_recovery_failures.append({
+                            "target_type": "track",
+                            "skill": t_obj.skill,
+                            "attribute": attr,
+                            "action": "escalated_conflict",
+                            "reason": c_reason,
+                        })
+                        validation_log_all.append({
+                            "stage": "attribute_evidence_recovery",
+                            "skill": t_obj.skill,
+                            "attribute": attr,
+                            "action": "escalated_conflict",
+                            "reason": c_reason,
+                        })
+                        mutated_raw = True
+                        continue
+
+                    # Case B: Single unambiguous candidate matching the already-extracted attribute value
+                    repaired = False
+                    if cands:
+                        # Check if all candidates agree on the same value/polarity
+                        if attr == "payer":
+                            uniq_p = {p for c in cands for p in (c.get("payers") or [])}
+                            if len(uniq_p) == 1 and next(iter(uniq_p)) == t_obj.payer:
+                                c0 = cands[0]
+                                if not isinstance(t_obj.evidence_by_attribute, dict):
+                                    t_obj.evidence_by_attribute = {}
+                                t_obj.evidence_by_attribute["payer"] = c0["quote"][:240]
+                                t_obj.payer_status = "KNOWN"
+                                ev_r = build_evidence_record(
+                                    field_name=f"track:{t_obj.skill}.payer",
+                                    supporting_quote=c0["quote"],
+                                    source_text=src_texts_map.get(c0["source_document_id"], brief_text),
+                                    source_document_id=c0["source_document_id"],
+                                    extraction_method="attribute_evidence_recovery",
+                                )
+                                t_obj.evidence_records = _merge_evidence_records(t_obj.evidence_records, [ev_r])
+                                if not t_obj.supporting_quote or not verify_quote_in_source(t_obj.supporting_quote, brief_text) or _quote_targets_other_skill(t_obj.supporting_quote, t_obj.skill, _skill_synonyms_map(known_skills)):
+                                    t_obj.supporting_quote = c0["quote"][:240]
+                                    t_obj.source_document_id = c0["source_document_id"]
+                                errs_chk, _ = validate_tracks_semantic(
+                                    [t_obj], brief_text, known_skills=known_skills, client_name=eff_client, source_texts_by_doc_id=src_texts_map
+                                )
+                                if not errs_chk:
+                                    repaired = True
+                                    mutated_raw = True
+                                    validation_log_all.append({
+                                        "stage": "attribute_evidence_recovery",
+                                        "skill": t_obj.skill,
+                                        "attribute": "payer",
+                                        "action": "aligned_verbatim_candidate",
+                                        "quote": c0["quote"][:180],
+                                    })
+                        elif attr in {"certification", "certification_scope"}:
+                            uniq_pol = {c.get("polarity") for c in cands}
+                            c0 = cands[0]
+                            pol0 = c0.get("polarity") if len(uniq_pol) == 1 else None
+                            matches_val = (
+                                (pol0 == "NOT_REQUIRED" and t_obj.certification_required is False)
+                                or (pol0 == "REQUIRED" and t_obj.certification_required is True)
+                                or (pol0 == "OPTIONAL" and t_obj.certification_required in (False, None))
+                                or (pol0 == "UNCERTAIN" and t_obj.certification_required is None)
+                            )
+                            if pol0 and matches_val:
+                                if not isinstance(t_obj.evidence_by_attribute, dict):
+                                    t_obj.evidence_by_attribute = {}
+                                t_obj.evidence_by_attribute["certification"] = c0["quote"][:240]
+                                if pol0 == "OPTIONAL":
+                                    t_obj.certification_required = False
+                                    t_obj.certification_status = "UNCONFIRMED"
+                                    t_obj.certification_scope = "NONE"
+                                elif pol0 == "UNCERTAIN":
+                                    t_obj.certification_status = "UNCONFIRMED"
+                                    t_obj.certification_scope = c0.get("scope") or t_obj.certification_scope
+                                elif pol0 == "NOT_REQUIRED":
+                                    t_obj.certification_status = "KNOWN"
+                                    t_obj.certification_scope = "NONE"
+                                elif pol0 == "REQUIRED":
+                                    t_obj.certification_status = "KNOWN"
+                                    if c0.get("scope") in {"SUBSET", "ALL_TRAINEES"}:
+                                        t_obj.certification_scope = c0["scope"]
+                                        if c0.get("count") is not None:
+                                            t_obj.certification_count = c0["count"]
+                                if c0.get("scope") == "SUBSET":
+                                    t_obj.evidence_by_attribute["certification_scope"] = c0["quote"][:240]
+                                ev_r = build_evidence_record(
+                                    field_name=f"track:{t_obj.skill}.{attr}",
+                                    supporting_quote=c0["quote"],
+                                    source_text=src_texts_map.get(c0["source_document_id"], brief_text),
+                                    source_document_id=c0["source_document_id"],
+                                    extraction_method="attribute_evidence_recovery",
+                                )
+                                t_obj.evidence_records = _merge_evidence_records(t_obj.evidence_records, [ev_r])
+                                if not t_obj.supporting_quote or not verify_quote_in_source(t_obj.supporting_quote, brief_text) or _quote_targets_other_skill(t_obj.supporting_quote, t_obj.skill, _skill_synonyms_map(known_skills)):
+                                    t_obj.supporting_quote = c0["quote"][:240]
+                                    t_obj.source_document_id = c0["source_document_id"]
+                                errs_chk, _ = validate_tracks_semantic(
+                                    [t_obj], brief_text, known_skills=known_skills, client_name=eff_client, source_texts_by_doc_id=src_texts_map
+                                )
+                                if not errs_chk:
+                                    repaired = True
+                                    mutated_raw = True
+                                    validation_log_all.append({
+                                        "stage": "attribute_evidence_recovery",
+                                        "skill": t_obj.skill,
+                                        "attribute": attr,
+                                        "action": "aligned_verbatim_candidate",
+                                        "quote": c0["quote"][:180],
+                                    })
+                        elif attr == "required":
+                            uniq_pol = {c.get("polarity") for c in cands}
+                            c0 = cands[0]
+                            pol0 = c0.get("polarity") if len(uniq_pol) == 1 else None
+                            if (pol0 == "REQUIRED" and t_obj.required is True) or (pol0 == "NOT_REQUIRED" and t_obj.required is False):
+                                if not isinstance(t_obj.evidence_by_attribute, dict):
+                                    t_obj.evidence_by_attribute = {}
+                                t_obj.evidence_by_attribute["required"] = c0["quote"][:240]
+                                ev_r = build_evidence_record(
+                                    field_name=f"track:{t_obj.skill}.required",
+                                    supporting_quote=c0["quote"],
+                                    source_text=src_texts_map.get(c0["source_document_id"], brief_text),
+                                    source_document_id=c0["source_document_id"],
+                                    extraction_method="attribute_evidence_recovery",
+                                )
+                                t_obj.evidence_records = _merge_evidence_records(t_obj.evidence_records, [ev_r])
+                                errs_chk, _ = validate_tracks_semantic(
+                                    [t_obj], brief_text, known_skills=known_skills, client_name=eff_client, source_texts_by_doc_id=src_texts_map
+                                )
+                                if not errs_chk:
+                                    repaired = True
+                                    mutated_raw = True
+                                    validation_log_all.append({
+                                        "stage": "attribute_evidence_recovery",
+                                        "skill": t_obj.skill,
+                                        "attribute": "required",
+                                        "action": "aligned_verbatim_candidate",
+                                        "quote": c0["quote"][:180],
+                                    })
+                        elif attr == "supporting":
+                            c0 = cands[0]
+                            t_obj.supporting_quote = c0["quote"][:240]
+                            t_obj.source_document_id = c0["source_document_id"]
+                            ev_r = build_evidence_record(
+                                field_name=f"track:{t_obj.skill}",
+                                supporting_quote=c0["quote"],
+                                source_text=src_texts_map.get(c0["source_document_id"], brief_text),
+                                source_document_id=c0["source_document_id"],
+                                extraction_method="attribute_evidence_recovery",
+                            )
+                            t_obj.evidence_records = _merge_evidence_records(t_obj.evidence_records, [ev_r])
+                            errs_chk, _ = validate_tracks_semantic(
+                                [t_obj], brief_text, known_skills=known_skills, client_name=eff_client, source_texts_by_doc_id=src_texts_map
+                            )
+                            if not errs_chk:
+                                repaired = True
+                                mutated_raw = True
+                                validation_log_all.append({
+                                    "stage": "attribute_evidence_recovery",
+                                    "skill": t_obj.skill,
+                                    "attribute": "supporting",
+                                    "action": "aligned_verbatim_candidate",
+                                    "quote": c0["quote"][:180],
+                                })
+
+                    if repaired:
+                        continue
+
+                    # Case C: Targeted single-attribute LLM verification via build_track_attribute_repair_schema (compact ~150 tok)
+                    jb = model_manager.active_budget
+                    can_attr_llm = (
+                        use_llm
+                        and attr in {"required", "payer", "certification", "certification_scope"}
+                        and (jb is None or (jb.can_call()[0] and jb.repairs_used < jb.max_repairs))
+                    )
+                    if can_attr_llm:
+                        if jb is not None:
+                            jb.consume_repair()
+                        rep_schema = build_track_attribute_repair_schema(attr)
+                        excerpt_txt = cand_info["focused_excerpt"] or _strip_rfc822_envelope_lines(effective_brief_for_llm)[:900]
+                        rep_prompt = (
+                            f"Targeted Track Attribute Repair:\n"
+                            f"Track: {t_obj.skill}\nAttribute: {attr}\nValidation issue: {err_joined[:220]}\n"
+                            f"<SOURCE_EXCERPT>\n{excerpt_txt}\n</SOURCE_EXCERPT>\n\n"
+                            f"Return JSON matching schema for ONLY track '{t_obj.skill}' attribute '{attr}' using an exact verbatim quote from <SOURCE_EXCERPT>. "
+                            "Do NOT reuse quotes from other tracks or attributes unless the same sentence explicitly supports both."
+                        )
+                        rep_res = invoke_and_validate(
+                            model_manager=model_manager,
+                            task_name="planner",
+                            system_prompt=system_prompt,
+                            user_prompt=rep_prompt,
+                            json_schema=rep_schema,
+                            prompt_version=f"{PROMPT_VERSION}.attr_repair.{attr}",
+                            schema_version=f"{SCHEMA_VERSION}.attr_repair.{attr}",
+                            validation_version="planner_val.v5",
+                            requirement_version=requirement_version,
+                            validator_fn=lambda d, _sk=t_obj.skill, _at=attr: validate_track_attribute_repair_payload(d, expected_skill=_sk, attribute=_at),
+                            evidence_fn=None,
+                            source_hash="",
+                            context_hash=ctx_hash,
+                            policy_version=str(policy.get("version_tag", "")),
+                            max_retries=0,
+                            use_cache=False,
+                            model_override=model_override,
+                            max_output_tokens_override=min(180, pred_tok),
+                        )
+                        _record_meta_from_res(rep_res, task_label=f"attr_repair_{attr}")
+                        if rep_res.get("ok") and isinstance(rep_res.get("parsed"), dict):
+                            rp = rep_res["parsed"]
+                            cand_copy = copy.deepcopy(t_obj)
+                            if not isinstance(cand_copy.evidence_by_attribute, dict):
+                                cand_copy.evidence_by_attribute = {}
+                            if attr == "required":
+                                cand_copy.required = rp.get("required")
+                                cand_copy.requirement_scope = "REQUIRED" if rp.get("required") is True else ("NOT_REQUIRED" if rp.get("required") is False else "PROPOSED")
+                                if rp.get("requirement_quote"):
+                                    cand_copy.evidence_by_attribute["required"] = rp["requirement_quote"][:240]
+                                    if not cand_copy.supporting_quote or _quote_targets_other_skill(cand_copy.supporting_quote, cand_copy.skill, _skill_synonyms_map(known_skills)):
+                                        cand_copy.supporting_quote = rp["requirement_quote"][:240]
+                            elif attr == "payer":
+                                cand_copy.payer = str(rp.get("payer") or "UNKNOWN")
+                                cand_copy.payer_status = str(rp.get("payer_status") or "UNKNOWN")
+                                if rp.get("payer_quote"):
+                                    cand_copy.evidence_by_attribute["payer"] = rp["payer_quote"][:240]
+                                    if not cand_copy.supporting_quote or _quote_targets_other_skill(cand_copy.supporting_quote, cand_copy.skill, _skill_synonyms_map(known_skills)):
+                                        cand_copy.supporting_quote = rp["payer_quote"][:240]
+                                else:
+                                    cand_copy.evidence_by_attribute.pop("payer", None)
+                            elif attr in {"certification", "certification_scope"}:
+                                cand_copy.certification_required = rp.get("certification_required")
+                                cand_copy.certification_status = str(rp.get("certification_status") or "UNKNOWN")
+                                cand_copy.certification_scope = str(rp.get("certification_scope") or "UNKNOWN")
+                                if rp.get("certification_count") is not None:
+                                    cand_copy.certification_count = rp.get("certification_count")
+                                if rp.get("certification_quote"):
+                                    cand_copy.evidence_by_attribute["certification"] = rp["certification_quote"][:240]
+                                    if not cand_copy.supporting_quote or _quote_targets_other_skill(cand_copy.supporting_quote, cand_copy.skill, _skill_synonyms_map(known_skills)):
+                                        cand_copy.supporting_quote = rp["certification_quote"][:240]
+                                else:
+                                    cand_copy.evidence_by_attribute.pop("certification", None)
+                                if rp.get("certification_scope_quote"):
+                                    cand_copy.evidence_by_attribute["certification_scope"] = rp["certification_scope_quote"][:240]
+                                else:
+                                    cand_copy.evidence_by_attribute.pop("certification_scope", None)
+                            errs_rep, _ = validate_tracks_semantic(
+                                [cand_copy], brief_text, known_skills=known_skills, client_name=eff_client, source_texts_by_doc_id=src_texts_map
+                            )
+                            if not errs_rep:
+                                idx_t = tracks_list.index(t_obj)
+                                tracks_list[idx_t] = cand_copy
+                                tracks_by_sk[sk_l] = cand_copy
+                                mutated_raw = True
+                                repaired = True
+                                validation_log_all.append({
+                                    "stage": "attribute_evidence_recovery",
+                                    "skill": t_obj.skill,
+                                    "attribute": attr,
+                                    "action": "targeted_llm_repaired",
+                                })
+
+                    if repaired:
+                        continue
+
+                    # Case D: Bounded recovery remained unsuccessful -> downgrade ONLY failed attribute, preserve valid requirements!
+                    # Refuse to rescue a track whose skill does not appear anywhere in the source text (invented track)
+                    sk_syns_chk = _skill_synonyms_map(known_skills).get(sk_l, [re.escape(sk_l)])
+                    sk_exists_in_src = bool(re.search(r"\b(?:" + "|".join(sk_syns_chk) + r")\b", brief_text or "", re.I))
+                    if not sk_exists_in_src:
+                        unrecoverable_errs.extend(t_errs)
+                        continue
+
+                    if not isinstance(t_obj.evidence_by_attribute, dict):
+                        t_obj.evidence_by_attribute = {}
+                    if attr in {"certification", "certification_scope"}:
+                        t_obj.certification_required = None
+                        t_obj.certification_status = "UNCONFIRMED"
+                        t_obj.certification_scope = "UNKNOWN"
+                        t_obj.certification_count = None
+                        t_obj.evidence_by_attribute.pop("certification", None)
+                        t_obj.evidence_by_attribute.pop("certification_scope", None)
+                        t_obj.notes = (t_obj.notes + " [CERT_RECOVERY_FAILED] Certification evidence unverified; requires human review.").strip()
+                        fk_q = f"certification:{t_obj.skill}"
+                        q_txt = f"Could you clarify the formal certification requirement for {t_obj.skill} training (mandatory, optional, or not required)?"
+                    elif attr == "payer":
+                        t_obj.payer = "UNKNOWN"
+                        t_obj.payer_status = "UNCONFIRMED"
+                        t_obj.evidence_by_attribute.pop("payer", None)
+                        t_obj.notes = (t_obj.notes + " [PAYER_RECOVERY_FAILED] Payer evidence unverified; requires human review.").strip()
+                        fk_q = f"payer:{t_obj.skill}"
+                        q_txt = f"Who will pay for the {t_obj.skill} training track (Client, ABC Corp, or Trainee)?"
+                    elif attr == "required":
+                        t_obj.required = None
+                        t_obj.requirement_scope = "PROPOSED"
+                        t_obj.evidence_by_attribute.pop("required", None)
+                        t_obj.notes = (t_obj.notes + " [REQ_RECOVERY_FAILED] Requirement evidence unverified; requires human review.").strip()
+                        fk_q = f"track_required:{t_obj.skill}"
+                        q_txt = f"Is {t_obj.skill} training mandatory, optional, or not required?"
+                    else:
+                        # Align supporting quote to genuine mention line in source and downgrade unverified attr
+                        matched_lines = [ln.strip() for ln in _strip_rfc822_envelope_lines(brief_text).splitlines() if ln.strip() and re.search(r"\b(?:" + "|".join(sk_syns_chk) + r")\b", ln, re.I)]
+                        if matched_lines:
+                            t_obj.supporting_quote = matched_lines[0][:240]
+                            t_obj.source_document_id = doc_id
+                            t_obj.notes = (t_obj.notes + " Supporting quote realigned for review.").strip()
+                            fk_q = f"track_required:{t_obj.skill}"
+                            q_txt = f"Could you confirm the exact requirements for the {t_obj.skill} training track?"
+                        else:
+                            unrecoverable_errs.extend(t_errs)
+                            continue
+
+                    recovered_clarification_questions.append(
+                        ClarificationQuestion(
+                            field_key=fk_q,
+                            question=q_txt,
+                            priority="HIGH",
+                            reason=f"Automatic attribute evidence verification could not confirm {attr} for {t_obj.skill}: {err_joined[:180]}",
+                        )
+                    )
+                    attribute_recovery_failures.append({
+                        "target_type": "track",
+                        "skill": t_obj.skill,
+                        "attribute": attr,
+                        "action": "downgraded_for_review",
+                        "reason": err_joined[:260],
+                    })
+                    validation_log_all.append({
+                        "stage": "attribute_evidence_recovery",
+                        "skill": t_obj.skill,
+                        "attribute": attr,
+                        "action": "downgraded_for_review",
+                        "reason": err_joined[:260],
+                    })
+                    mutated_raw = True
+
+            if mutated_raw:
+                attribute_recovery_applied = True
+
+            if unrecoverable_errs:
+                return False, parsed_obj, unrecoverable_errs, mutated_raw
+
+            # Independently re-validate repaired / recovered payload before accepting!
+            rem_errs, _ = evidence_fn(parsed_obj)
+            if not rem_errs:
+                return True, parsed_obj, [], mutated_raw
+            return False, parsed_obj, rem_errs, mutated_raw
+
+        return _recover_fn
+
     def _invoke_chunk_bounded(
         *,
         task_label: str,
@@ -3804,6 +4742,7 @@ def run_planner_agent(
             if headroom < pred_tok:
                 pred_tok = max(128, headroom)
         src_h = hashlib.sha256(f"{task_label}|{chunk_txt}".encode("utf-8")).hexdigest()
+        rec_fn = _build_evidence_recovery_fn(task_label=task_label, evidence_fn=evidence_fn, pred_tok=pred_tok)
         res = invoke_and_validate(
             model_manager=model_manager,
             task_name="planner",
@@ -3812,10 +4751,11 @@ def run_planner_agent(
             json_schema=schema,
             prompt_version=f"{PROMPT_VERSION}.{task_label}",
             schema_version=f"{SCHEMA_VERSION}.{task_label}",
-            validation_version="planner_val.v4",
+            validation_version="planner_val.v5",
             requirement_version=requirement_version,
             validator_fn=validator_fn,
             evidence_fn=evidence_fn,
+            evidence_recovery_fn=rec_fn,
             source_hash=src_h,
             context_hash=ctx_hash,
             policy_version=str(policy.get("version_tag", "")),
@@ -3832,7 +4772,7 @@ def run_planner_agent(
         ec = str(res.get("error_category") or "MODEL_ERROR")
         em = str(res.get("error_message") or "Model extraction failed.")
 
-        # Field-level evidence recovery: preserve valid fields and retry/downgrade ONLY recoverable unsupported fields
+        # Field-level fallback recovery if invoke_and_validate hit UNSUPPORTED_OUTPUT without recovery resolution
         if ec == "UNSUPPORTED_OUTPUT" and isinstance(res.get("parsed"), dict):
             hard_errs = list(res.get("hard_errors") or ([em] if em else []))
             if hard_errs and not any(_is_hard_semantic_contradiction(e) for e in hard_errs):
@@ -4231,7 +5171,7 @@ def run_planner_agent(
             tracks=merged_tracks,
             missing_fields=[],
             contradictions=mod_contradictions,
-            clarification_questions=[],
+            clarification_questions=list(recovered_clarification_questions),
             client_questions=mod_client_questions,
             explanation=f"Extracted via {extraction_route} ({len(chunks)} chunk(s), {len(merged_tracks)} track(s), {inference_calls} inference call(s)).",
         )
@@ -4325,10 +5265,11 @@ def run_planner_agent(
                             json_schema=PLANNER_TRACKS_JSON_SCHEMA,
                             prompt_version=f"{PROMPT_VERSION}.completeness_tracks",
                             schema_version=f"{SCHEMA_VERSION}.completeness_tracks",
-                            validation_version="planner_val.v4",
+                            validation_version="planner_val.v5",
                             requirement_version=requirement_version,
                             validator_fn=validate_planner_tracks_payload,
                             evidence_fn=_ev_tracks,
+                            evidence_recovery_fn=_build_evidence_recovery_fn(task_label="completeness_tracks", evidence_fn=_ev_tracks, pred_tok=rec_pred),
                             source_hash=hashlib.sha256(f"comp_t|{','.join(missed_tracks)}|{rec_source}".encode("utf-8")).hexdigest(),
                             context_hash=ctx_hash,
                             policy_version=str(policy.get("version_tag", "")),
@@ -4377,12 +5318,11 @@ def run_planner_agent(
         if final_warn:
             validation_log_all.append({"stage": "final_semantic_warnings", "warnings": final_warn})
 
-        # Field-level error recovery: if remaining errors are ONLY non-contradictory missing-quote issues
-        # (never hard semantic contradictions like Pune->Delhi or invented payers), downgrade ONLY those
-        # affected fields to UNCONFIRMED/UNKNOWN with review_required=True instead of discarding valid fields!
+        # Field & Track attribute-level error recovery after chunk merging / completeness checks
         if final_hard and not any(_is_hard_semantic_contradiction(e) for e in final_hard):
             recovered_any = False
             remaining_hard: List[str] = []
+            has_track_err = False
             for err in final_hard:
                 m_fld = re.match(r"^Field '([a-z_]+)'", err)
                 if m_fld and hasattr(planner_out, m_fld.group(1)):
@@ -4399,9 +5339,39 @@ def run_planner_agent(
                     })
                     recovered_any = True
                 else:
+                    if err.startswith("Track "):
+                        has_track_err = True
                     remaining_hard.append(err)
+            if has_track_err:
+                post_proxy = {
+                    "fields": {"client_name": planner_out.client_name},
+                    "tracks": planner_out.tracks,
+                    "contradictions": planner_out.contradictions,
+                }
+                def _ev_final_tracks(p_cand: Any) -> Tuple[List[str], List[str]]:
+                    return validate_tracks_semantic(
+                        p_cand.get("tracks") if isinstance(p_cand, dict) else planner_out.tracks,
+                        brief_text,
+                        known_skills=known_skills,
+                        client_name=known_client_hint,
+                        source_texts_by_doc_id=src_texts_map,
+                    )
+                post_rec_fn = _build_evidence_recovery_fn(task_label="final_post_merge", evidence_fn=_ev_final_tracks, pred_tok=240)
+                ok_pr, _, rem_pr, _ = post_rec_fn(post_proxy, [e for e in remaining_hard if e.startswith("Track ")])
+                if ok_pr:
+                    remaining_hard = [e for e in remaining_hard if not e.startswith("Track ")]
+                else:
+                    remaining_hard = [e for e in remaining_hard if not e.startswith("Track ")] + list(rem_pr)
+                recovered_any = True
             if recovered_any:
                 final_hard = remaining_hard
+
+        if recovered_clarification_questions:
+            existing_q_keys = {str(q.field_key).casefold() for q in planner_out.clarification_questions}
+            for rq in recovered_clarification_questions:
+                if str(rq.field_key).casefold() not in existing_q_keys:
+                    planner_out.clarification_questions.append(rq)
+                    existing_q_keys.add(str(rq.field_key).casefold())
 
         if final_hard:
             return {
@@ -4646,8 +5616,10 @@ def run_planner_agent(
         len(blocking_missing_fields) > 0
         or len(planner_out.contradictions) > 0
         or unknown_cnt > 0
+        or bool(attribute_recovery_failures)
         or any(t.required is None for t in planner_out.tracks)
-        or any(t.certification_required is None or t.certification_status in {"UNCONFIRMED", "UNKNOWN"} for t in planner_out.tracks if t.required is not False)
+        or any(t.payer == "UNKNOWN" or t.payer_status in {"UNCONFIRMED", "UNKNOWN", "CONFLICTED"} for t in planner_out.tracks if t.required is not False)
+        or any(t.certification_required is None or t.certification_status in {"UNCONFIRMED", "UNKNOWN", "CONFLICTED"} for t in planner_out.tracks if t.required is not False)
     )
     headcount_qualification = infer_headcount_qualification(planner_out.headcount)
     readiness = compute_plan_readiness(
@@ -4731,8 +5703,10 @@ def run_planner_agent(
         "forecast": forecast,
         "tool_calls": tool_calls,
         "confidence_indicators": conf,
+        "attribute_recovery_applied": attribute_recovery_applied,
+        "attribute_recovery_failures": attribute_recovery_failures,
         "needs_clarification": needs_clarification,
-        "human_review_required": needs_clarification or failed_cnt > 0 or (inference_mode == "deterministic_fallback"),
+        "human_review_required": needs_clarification or failed_cnt > 0 or bool(attribute_recovery_failures) or (inference_mode == "deterministic_fallback"),
         "duration_ms": int((time.monotonic() - t0) * 1000),
     }
 
@@ -4797,7 +5771,10 @@ def compute_plan_readiness(
     # Certification feasibility
     cert_statuses = [str(t.get("certification_status") or ("KNOWN" if t.get("certification_required") is not None else "UNKNOWN")).upper() for t in tracks]
     cert_flags = [t.get("certification_required") for t in tracks]
-    if any(cf is None or cs in {"UNCONFIRMED", "UNKNOWN"} for cf, cs in zip(cert_flags, cert_statuses)):
+    if any(cs == "CONFLICTED" for cs in cert_statuses):
+        cert_feas = "CONFLICTED"
+        blocking.append("Conflicting certification requirement requires human review")
+    elif any(cf is None or cs in {"UNCONFIRMED", "UNKNOWN"} for cf, cs in zip(cert_flags, cert_statuses)):
         cert_feas = "UNCONFIRMED"
         blocking.append("Certification requirement pending clarification")
     elif any(cf is True for cf in cert_flags):

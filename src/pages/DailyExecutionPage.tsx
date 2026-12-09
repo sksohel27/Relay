@@ -41,6 +41,8 @@ interface SourceDocRow {
   extraction_status: string;
   ingested_at: string;
   metadata?: Record<string, unknown>;
+  processing_diagnostics?: Record<string, unknown>;
+  last_processed_at?: string | null;
 }
 
 const SAMPLE_DAYS = [
@@ -124,6 +126,8 @@ export function DailyExecutionPage({
           (j) =>
             (j.job_type === 'SAMPLE_DAY_RUN' ||
               j.job_type === 'DAILY_RUN' ||
+              j.job_type === 'DOC_REEXTRACT' ||
+              j.job_type === 'DOC_RECOVERY' ||
               j.job_type === 'DOCUMENT_REEXTRACT') &&
             (j.status === 'QUEUED' || j.status === 'IN_PROGRESS'),
         );
@@ -249,7 +253,9 @@ export function DailyExecutionPage({
         onNotify(done.error_message || `Re-extraction failed for ${doc.filename}.`, 'err');
         return;
       }
-      onNotify(`Re-extracted ${doc.filename} without cache.`);
+      const resData = (done.result || {}) as Record<string, unknown>;
+      const stLabel = String(resData.extraction_status || 'UPDATED');
+      onNotify(`Re-extracted ${doc.filename} (${stLabel}).`);
       await loadData();
       onRefreshGlobal();
     } catch (e) {
@@ -260,12 +266,89 @@ export function DailyExecutionPage({
     }
   };
 
+  const handleRecoverDocs = async () => {
+    if (busy) return;
+    setBusy(true);
+    setLastRetryAction(() => () => void handleRecoverDocs());
+    pollAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    pollAbortRef.current = ctrl;
+    try {
+      const idemKey = await buildScopedIdempotencyKey(
+        `p${projectId}:doc-recovery`,
+        { projectId, ts: Date.now() },
+        String(Date.now()),
+      );
+      const sub = await relayApi.recoverDocumentsAsync(projectId, idemKey);
+      setActiveJob(sub.job);
+      setJobDeduped(sub.deduplicated);
+      const done = await pollJobUntilDone(sub.job.id, (j) => setActiveJob(j), { signal: ctrl.signal });
+      if (done.status !== 'COMPLETED') {
+        onNotify(done.error_message || 'Document recovery failed.', 'err');
+        return;
+      }
+      const rec = (done.result || {}) as Record<string, unknown>;
+      onNotify(
+        `Recovered ${String(rec.documents_recovered ?? 0)} document(s); ${String(rec.consents_reconciled ?? 0)} deferred consent(s) reconciled.`,
+      );
+      await loadData();
+      onRefreshGlobal();
+    } catch (e) {
+      if ((e as Error)?.name !== 'AbortError') onNotify((e as Error).message, 'err');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const isNorthstar = projectCode === 'NL-01';
-  const failedOrPendingDocs = documents.filter((d) =>
-    ['OUTPUT_TRUNCATED', 'PENDING_INFERENCE', 'FAILED', 'FAILED_RETRYABLE', 'FAILED_PERMANENT', 'PARTIAL_SUCCESS'].includes(
-      d.extraction_status,
-    ),
-  );
+  const isDocRecoverable = (d: SourceDocRow): boolean => {
+    if (d.is_duplicate) return false;
+    if (
+      [
+        'OUTPUT_TRUNCATED',
+        'PENDING_INFERENCE',
+        'FAILED',
+        'FAILED_RETRYABLE',
+        'FAILED_PERMANENT',
+        'PARTIAL_SUCCESS',
+        'NO_ACTIONABLE_EVENTS',
+        'VALIDATION_FAILED',
+        'PLAN_REVISION_FAILED',
+        'OLLAMA_OFFLINE',
+        'MODEL_NOT_INSTALLED',
+        'MODEL_TIMEOUT',
+        'OUT_OF_MEMORY',
+        'BUDGET_EXHAUSTED',
+      ].includes(d.extraction_status)
+    ) {
+      return true;
+    }
+    if (
+      d.extraction_status === 'PARSED' &&
+      ![
+        'attendance_csv',
+        'test_results_csv',
+        'retest_results_csv',
+        'project_brief',
+        'client_brief',
+        'clarification_reply',
+        'client_clarification',
+        'roster_csv',
+        'vendor_csv',
+        'vendors_csv',
+        'vendor_batches_csv',
+        'generic_csv',
+        'policy_doc',
+        'reference_doc',
+        'pdf_document',
+        'image_document',
+      ].includes(d.doc_type)
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const failedOrPendingDocs = documents.filter(isDocRecoverable);
   const filteredTraineeIds = trainees.map((t) => t.id);
 
   return (
@@ -361,35 +444,48 @@ export function DailyExecutionPage({
         )}
       </section>
 
-      {/* Collapsible Ingested Documents with Uncached Re-extract */}
+      {/* Collapsible Ingested Documents with Uncached Re-extract & Recovery */}
       {documents.length > 0 && (
         <section className="relay-card p-4">
-          <button
-            type="button"
-            onClick={() => setShowDocs((s) => !s)}
-            className="w-full flex flex-wrap items-center justify-between gap-2 text-left cursor-pointer"
-          >
-            <span className="inline-flex items-center gap-2 text-[13px] font-bold text-[#303030]">
-              <FileText className="w-4 h-4 text-[#A34E00]" />
-              Ingested Documents ({documents.length})
-              {failedOrPendingDocs.length > 0 && (
-                <span className="font-mono text-[11px] text-[#C62828] font-semibold">
-                  · {failedOrPendingDocs.length} need re-extraction
-                </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowDocs((s) => !s)}
+              className="flex-1 flex flex-wrap items-center justify-between gap-2 text-left cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2 text-[13px] font-bold text-[#303030]">
+                <FileText className="w-4 h-4 text-[#A34E00]" />
+                Ingested Documents ({documents.length})
+                {failedOrPendingDocs.length > 0 && (
+                  <span className="font-mono text-[11px] text-[#C62828] font-semibold">
+                    · {failedOrPendingDocs.length} need recovery / re-extraction
+                  </span>
+                )}
+              </span>
+              {showDocs ? (
+                <ChevronDown className="w-4 h-4 text-[#666666]" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[#666666]" />
               )}
-            </span>
-            {showDocs ? (
-              <ChevronDown className="w-4 h-4 text-[#666666]" />
-            ) : (
-              <ChevronRight className="w-4 h-4 text-[#666666]" />
+            </button>
+            {failedOrPendingDocs.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleRecoverDocs()}
+                className="btn-brand inline-flex items-center gap-1.5 px-3 py-1 text-[11px] rounded cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} />
+                Recover Unapplied Docs ({failedOrPendingDocs.length})
+              </button>
             )}
-          </button>
+          </div>
           {showDocs && (
             <div className="mt-3 overflow-x-auto border border-[#DDDDDD] rounded">
               <table className="w-full text-[12px] text-left">
                 <thead className="bg-[#F5F5F5] text-[10px] uppercase tracking-wider text-[#666666] border-b border-[#DDDDDD]">
                   <tr>
-                    <th className="px-3 py-2 font-semibold">Filename</th>
+                    <th className="px-3 py-2 font-semibold">Filename &amp; Diagnostics</th>
                     <th className="px-3 py-2 font-semibold">Type</th>
                     <th className="px-3 py-2 font-semibold">Effective Date</th>
                     <th className="px-3 py-2 font-semibold">Status</th>
@@ -398,17 +494,39 @@ export function DailyExecutionPage({
                 </thead>
                 <tbody className="divide-y divide-[#EEEEEE]">
                   {documents.map((doc) => {
-                    const needsRetry = [
-                      'OUTPUT_TRUNCATED',
-                      'PENDING_INFERENCE',
-                      'FAILED',
-                      'FAILED_RETRYABLE',
-                      'FAILED_PERMANENT',
-                      'PARTIAL_SUCCESS',
-                    ].includes(doc.extraction_status);
+                    const needsRetry = isDocRecoverable(doc);
+                    const diag = doc.processing_diagnostics || {};
+                    const diagParts: string[] = [];
+                    if (typeof diag.event_count === 'number') {
+                      diagParts.push(`${diag.event_count} event(s)`);
+                    }
+                    if (typeof diag.events_applied === 'number' && diag.events_applied > 0) {
+                      diagParts.push(`${diag.events_applied} applied`);
+                    }
+                    if (typeof diag.consents_deferred === 'number' && diag.consents_deferred > 0) {
+                      diagParts.push(`${diag.consents_deferred} deferred consent(s)`);
+                    }
+                    if (typeof diag.plan_version_number === 'number') {
+                      diagParts.push(`Plan v${diag.plan_version_number}`);
+                    }
+                    const diagErrs = Array.isArray(diag.errors) ? diag.errors : [];
+                    const diagWarns = Array.isArray(diag.warnings) ? diag.warnings : [];
                     return (
                       <tr key={doc.id}>
-                        <td className="px-3 py-2 font-mono text-[#303030]">{doc.filename}</td>
+                        <td className="px-3 py-2">
+                          <div className="font-mono text-[#303030]">{doc.filename}</div>
+                          {(diagParts.length > 0 || diagErrs.length > 0 || diagWarns.length > 0) && (
+                            <div className="text-[11px] text-[#666666] mt-0.5 font-mono">
+                              {diagParts.join(' · ')}
+                              {diagErrs.length > 0 && (
+                                <span className="text-[#C62828] block">{String(diagErrs[0])}</span>
+                              )}
+                              {diagErrs.length === 0 && diagWarns.length > 0 && (
+                                <span className="text-[#B45309] block">{String(diagWarns[0])}</span>
+                              )}
+                            </div>
+                          )}
+                        </td>
                         <td className="px-3 py-2 text-[#666666]">{doc.doc_type}</td>
                         <td className="px-3 py-2 font-mono text-[#666666]">{doc.effective_date || '—'}</td>
                         <td className={`px-3 py-2 font-mono font-semibold ${stageToneClass(doc.extraction_status)}`}>

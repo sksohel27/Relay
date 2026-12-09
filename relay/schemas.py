@@ -1002,14 +1002,25 @@ def validate_planner_combined_payload(
 _EVENT_TYPE_ALIASES: Dict[str, str] = {
     "CLIENT_SCOPE_CHANGE": "CLIENT_REQUIREMENTS_CHANGED",
     "CLIENT_ADD_TRACK": "CLIENT_REQUIREMENTS_CHANGED",
+    "CLIENT_CHANGE": "CLIENT_REQUIREMENTS_CHANGED",
+    "CLIENT_REQUIREMENT_CHANGE": "CLIENT_REQUIREMENTS_CHANGED",
     "SCOPE_CHANGE": "CLIENT_REQUIREMENTS_CHANGED",
     "REQUIREMENTS_CHANGED": "CLIENT_REQUIREMENTS_CHANGED",
     "PAYER_CHANGE": "CLIENT_REQUIREMENTS_CHANGED",
+    "ADD_TRACK": "CLIENT_REQUIREMENTS_CHANGED",
+    "REMOVE_TRACK": "CLIENT_REQUIREMENTS_CHANGED",
     "MEDICAL_EXCUSE": "EXCUSED_ABSENCE_CLAIM",
     "MEDICAL_EXCUSE_REPORTED": "EXCUSED_ABSENCE_CLAIM",
     "MISSED_TEST": "TEST_ABSENCE",
     "MISSED_RETEST": "TEST_ABSENCE",
     "NO_CONTACT": "CONTACT_ATTEMPTED",
+    "OUTBOUND_CONTACT": "CONTACT_ATTEMPTED",
+    "NO_RESPONSE": "CONTACT_ATTEMPTED",
+    "CONTACT_NUDGE": "CONTACT_ATTEMPTED",
+    "VENDOR_UPDATE": "VENDOR_AVAILABILITY_CHANGED",
+    "VENDOR_AVAILABILITY": "VENDOR_AVAILABILITY_CHANGED",
+    "VENDOR_BATCH_UPDATE": "VENDOR_AVAILABILITY_CHANGED",
+    "VENDOR_QUOTE": "VENDOR_AVAILABILITY_CHANGED",
     "DROPOUT_RUMOUR": "SUSPECTED_DROPOUT",
     "DROPOUT_RUMOR": "SUSPECTED_DROPOUT",
     "POSSIBLE_DROPOUT": "SUSPECTED_DROPOUT",
@@ -1024,6 +1035,8 @@ _EVENT_TYPE_ALIASES: Dict[str, str] = {
     "CONSENT_QUESTION": "CONSENT_UNCONFIRMED",
     "CONSENT_UNCLEAR": "CONSENT_UNCONFIRMED",
     "CONSENT_UNDECIDED": "CONSENT_UNCONFIRMED",
+    "CONSENT_CONDITIONAL": "CONSENT_UNCONFIRMED",
+    "CONDITIONAL_CONSENT": "CONSENT_UNCONFIRMED",
     "VENDOR_ENROLMENT_ISSUE": "ENROLMENT_ISSUE",
     "VENDOR_OMISSION": "ENROLMENT_ISSUE",
     "VENDOR_DELAY": "ENROLMENT_ISSUE",
@@ -1046,7 +1059,30 @@ _CONSENT_STATUS_ALIASES: Dict[str, str] = {
     "QUESTION_ASKED": "UNCONFIRMED_QUESTION",
     "MAYBE": "UNDECIDED",
     "UNCLEAR": "UNDECIDED",
+    "CONDITIONAL_CONSENT": "CONDITIONAL",
+    "IF": "CONDITIONAL",
     "WITHDRAWN": "CONSENT_WITHDRAWN",
+}
+
+_CLIENT_OP_ALIASES: Dict[str, str] = {
+    "ADD": "ADD_TRACK",
+    "ADD_SKILL": "ADD_TRACK",
+    "ADD_TRAINING": "ADD_TRACK",
+    "ADD_COURSE": "ADD_TRACK",
+    "REMOVE": "REMOVE_TRACK",
+    "DROP_TRACK": "REMOVE_TRACK",
+    "CANCEL_TRACK": "REMOVE_TRACK",
+    "CHANGE_PAYER": "MODIFY_PAYER",
+    "PAYER_CHANGE": "MODIFY_PAYER",
+    "UPDATE_PAYER": "MODIFY_PAYER",
+    "CHANGE_CERTIFICATION": "MODIFY_CERTIFICATION",
+    "UPDATE_CERTIFICATION": "MODIFY_CERTIFICATION",
+    "CHANGE_MANDATORY": "MODIFY_MANDATORY",
+    "CHANGE_MODE": "MODIFY_MODE",
+    "CHANGE_DATES": "MODIFY_DATES",
+    "CHANGE_DATE": "MODIFY_DATES",
+    "CHANGE_HEADCOUNT": "MODIFY_HEADCOUNT",
+    "CHANGE_VENDOR": "MODIFY_VENDOR_PREFERENCE",
 }
 
 
@@ -1091,6 +1127,21 @@ def validate_extractor_payload(data: Any, default_date: str = "") -> Tuple[Optio
         if "consent_status" in vals and isinstance(vals["consent_status"], str):
             cs = vals["consent_status"].strip().upper()
             vals["consent_status"] = _CONSENT_STATUS_ALIASES.get(cs, cs)
+        if "skill" not in vals or not str(vals.get("skill") or "").strip():
+            for alt_k in ("track", "course", "track_name", "skill_name"):
+                if vals.get(alt_k):
+                    vals["skill"] = str(vals[alt_k]).strip()
+                    break
+        if etype == "CLIENT_REQUIREMENTS_CHANGED":
+            op_raw = str(vals.get("operation") or vals.get("action") or vals.get("change_type") or "").strip().upper()
+            if op_raw:
+                norm_op = _CLIENT_OP_ALIASES.get(op_raw, op_raw)
+                vals["operation"] = norm_op
+                vals["action"] = norm_op
+            if "proposed_payer" not in vals and vals.get("payer"):
+                vals["proposed_payer"] = str(vals["payer"]).strip().upper()
+            elif isinstance(vals.get("proposed_payer"), str):
+                vals["proposed_payer"] = vals["proposed_payer"].strip().upper()
         events.append(
             ExtractedEventItem(
                 event_type=etype,

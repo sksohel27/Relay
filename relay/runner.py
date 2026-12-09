@@ -20,6 +20,7 @@ from relay.ingestion.ocr import enrich_pdf_pages_with_selective_ocr, ocr_single_
 from relay.ingestion.pdf_parser import extract_pdf_pages
 from relay.ledger import get_financial_summary
 from relay.rules import evaluate_attendance_eligibility, evaluate_retest_eligibility, evaluate_score
+from relay.schemas import ExtractedEventItem, ExtractorOutput
 from relay.services.communication_service import create_draft
 from relay.services.model_manager import OllamaModelManager
 from relay.services.review_service import open_review_item
@@ -29,7 +30,14 @@ from relay.tools.cost_calculator import format_inr
 from relay.tools.identity_resolver import resolve_trainee_identity
 from relay.tools.schedule_checker import resolve_relative_enrolment_date
 from relay.tracing import record_agent_trace
-from relay.versioning import propose_add_track_version
+from relay.versioning import (
+    _refresh_proposed_version,
+    propose_add_track_version,
+    reconcile_client_requirement_change,
+    reconcile_pending_consents_for_track,
+    reconcile_vendor_availability_event,
+    store_or_apply_trainee_consent,
+)
 
 
 def _resolve_track_for_csv(
@@ -610,6 +618,542 @@ def recalculate_project_states(db: Database, project_id: int, project_date: str,
     return {"transitions_applied": transitions_applied, "regression_reviews": regression_reviews}
 
 
+def _update_source_doc_status_and_diagnostics(
+    db: Database,
+    doc_id: int,
+    extraction_status: str,
+    diagnostics: Dict[str, Any],
+) -> None:
+    """Persist granular extraction_status and diagnostics without failing on pre-008 DBs."""
+    now = utc_now_iso()
+    diag_json = json.dumps(diagnostics, default=str)
+    with db.write() as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(source_documents)").fetchall()}
+        if "processing_diagnostics_json" in cols and "last_processed_at" in cols:
+            conn.execute(
+                """
+                UPDATE source_documents
+                SET extraction_status = ?, processing_diagnostics_json = ?, last_processed_at = ?
+                WHERE id = ?
+                """,
+                (extraction_status, diag_json, now, doc_id),
+            )
+        else:
+            row = conn.execute("SELECT metadata_json FROM source_documents WHERE id = ?", (doc_id,)).fetchone()
+            meta = json.loads((row["metadata_json"] if row else None) or "{}")
+            meta["processing_diagnostics"] = diagnostics
+            meta["last_processed_at"] = now
+            conn.execute(
+                "UPDATE source_documents SET extraction_status = ?, metadata_json = ? WHERE id = ?",
+                (extraction_status, json.dumps(meta, default=str), doc_id),
+            )
+
+
+def _apply_extracted_events_for_document(
+    db: Database,
+    *,
+    config: RelayConfig,
+    model_manager: OllamaModelManager,
+    run_id: str,
+    project_id: int,
+    job_id: Optional[str],
+    doc_id: int,
+    logical_name: str,
+    d_type: str,
+    text_content: str,
+    eff_date: str,
+    proj: Dict[str, Any],
+    client: Dict[str, Any],
+    active_pv: Optional[Dict[str, Any]],
+    roster: List[Dict[str, Any]],
+    aliases: List[Dict[str, Any]],
+    allocs: List[Dict[str, Any]],
+    policy: Dict[str, Any],
+    policy_ver: str,
+    ext_res: Dict[str, Any],
+    temporal_context: Optional[Dict[str, Any]] = None,
+    generate_daily_drafts: bool = True,
+    use_cache: bool = True,
+    model_override: Optional[str] = None,
+    allow_reprocess_existing: bool = False,
+) -> Dict[str, Any]:
+    """Shared deterministic event persistence, plan/vendor/consent reconciliation, and honest status classification.
+
+    Used identically by run_daily_batch, reprocess_source_document, and recover_project_documents.
+    """
+    extracted_items: List[ExtractedEventItem] = list(ext_res["extractor_output"].events)
+    now = utc_now_iso()
+    events_created = 0
+    events_applied = 0
+    skipped_dups = 0
+    reviews_opened = 0
+    drafts_created = 0
+    consents_applied = 0
+    consents_deferred = 0
+    vendor_updates_applied = 0
+    plan_revision_created = False
+    plan_revision_failed = False
+    plan_change_proposed: Optional[Dict[str, Any]] = None
+    refreshed_versions: List[int] = []
+    warnings: List[str] = list(ext_res.get("warnings") or [])
+    errors: List[str] = []
+    touched_consents = False
+
+    for ev in extracted_items:
+        resolved_tid: Optional[int] = None
+        resolved_label = ev.raw_entity_ref
+        id_match = None
+        if ev.entity_type == "trainee" and ev.raw_entity_ref and ev.raw_entity_ref != "UNKNOWN":
+            id_match = resolve_trainee_identity(
+                roster=roster,
+                aliases=aliases,
+                email=ev.values.get("sender_email"),
+                name=ev.raw_entity_ref,
+            )
+            if id_match.status == "MATCHED":
+                resolved_tid = id_match.trainee_id
+                resolved_label = f"{id_match.trainee_code} {id_match.matched_name}"
+
+        sem_record: Optional[Dict[str, Any]] = None
+        if ev.event_type == "WITHDRAWAL_REQUESTED":
+            sem_record = _run_withdrawal_semantic_validation(
+                db,
+                run_id=run_id,
+                project_id=project_id,
+                job_id=job_id,
+                doc_id=doc_id,
+                logical_name=logical_name,
+                d_type=d_type,
+                text_content=text_content,
+                ev=ev,
+                resolved_tid=resolved_tid,
+                resolved_label=resolved_label,
+                roster=roster,
+                model_manager=model_manager,
+                policy_ver=policy_ver,
+                use_cache=use_cache,
+                model_override=model_override,
+            )
+
+        canon_key_raw = f"{project_id}|{ev.event_type}|{resolved_tid or ev.raw_entity_ref.lower()}|{ev.effective_date}|{ev.supporting_quote[:80].lower()}"
+        canon_key = hashlib.sha256(canon_key_raw.encode("utf-8")).hexdigest()[:32]
+        ev_state = (
+            "UNCONFIRMED" if ev.certainty in {"HYPOTHETICAL", "FUTURE", "RUMOUR", "UNCONFIRMED"}
+            else ("NEEDS_REVIEW" if ev.review_required else "VALIDATED")
+        )
+        updated_existing = False
+        with db.write() as conn:
+            existing_ev = conn.execute("SELECT id FROM update_events WHERE canonical_event_key = ?", (canon_key,)).fetchone()
+            if existing_ev:
+                skipped_dups += 1
+                if ev.event_type == "WITHDRAWAL_REQUESTED" and sem_record is not None:
+                    conn.execute(
+                        "UPDATE update_events SET payload_json = ?, certainty = ?, event_state = ?, review_required = ? WHERE id = ?",
+                        (json.dumps(ev.values, default=str), ev.certainty, ev_state, 1 if ev.review_required else 0, int(existing_ev["id"])),
+                    )
+                    updated_existing = True
+                elif not allow_reprocess_existing:
+                    continue
+            else:
+                cur_ev = conn.execute(
+                    """
+                    INSERT INTO update_events (
+                        project_id, run_id, canonical_event_key, event_type, entity_type,
+                        entity_id, raw_entity_ref, effective_at, payload_json, certainty,
+                        event_state, confidence_estimate, review_required, source_document_id, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        project_id, run_id, canon_key, ev.event_type, ev.entity_type,
+                        str(resolved_tid) if resolved_tid is not None else ev.raw_entity_ref,
+                        ev.raw_entity_ref, ev.effective_date or eff_date, json.dumps(ev.values, default=str),
+                        ev.certainty, ev_state, ev.confidence_estimate, 1 if ev.review_required else 0, doc_id, now,
+                    ),
+                )
+                ev_id = int(cur_ev.lastrowid)
+                conn.execute(
+                    "INSERT INTO event_evidence (event_id, source_document_id, source_location, supporting_quote, verified_in_source) VALUES (?, ?, ?, ?, 1)",
+                    (ev_id, doc_id, ev.source_location, ev.supporting_quote),
+                )
+                events_created += 1
+
+        # Route each canonical event type deterministically — idempotent even on recovery!
+        if ev.event_type == "SUSPECTED_DROPOUT":
+            cand_opts = []
+            if id_match and id_match.status == "AMBIGUOUS":
+                desc = f"Unconfirmed hearsay note: \"{ev.supporting_quote}\". Also ambiguous name '{ev.raw_entity_ref}' ({id_match.reason}). No trainee stage changed."
+                cand_opts = [
+                    {"action": "DISMISS", "label": f"Keep active — verify with {c['trainee_code']} {c['full_name']}"}
+                    for c in id_match.candidates[:2]
+                ]
+            else:
+                desc = f"Unconfirmed hearsay: \"{ev.supporting_quote}\". Handbook DR-01 prohibits dropping based on hearsay."
+            cand_opts.append({"action": "DISMISS", "label": "Mark rumour reviewed (no drop)"})
+            is_nr, _ = open_review_item(
+                db, project_id=project_id, category="UNCERTAIN_EVENT", severity="HIGH",
+                title=f"Unconfirmed dropout rumour: '{ev.raw_entity_ref}' ({eff_date})",
+                description=desc, entity_type="trainee",
+                entity_id=str(resolved_tid) if resolved_tid else None,
+                source_document_id=doc_id, evidence_quote=ev.supporting_quote,
+                idempotency_key=f"rumour_drop:{project_id}:{ev.raw_entity_ref.lower()}:{eff_date}",
+                options=cand_opts,
+            )
+            reviews_opened += int(is_nr)
+
+        elif ev.event_type == "POSSIBLE_ABSENCE":
+            pass
+
+        elif ev.event_type == "WITHDRAWAL_REQUESTED":
+            if not existing_ev or updated_existing or allow_reprocess_existing:
+                is_nr, _ = _open_withdrawal_review_item(
+                    db,
+                    project_id=project_id,
+                    doc_id=doc_id,
+                    ev=ev,
+                    resolved_tid=resolved_tid,
+                    resolved_label=resolved_label,
+                    sem_record=sem_record or {},
+                )
+                reviews_opened += int(is_nr)
+
+        elif ev.event_type in {"CONTACT_ATTEMPTED", "CONTACT_RECEIVED"} and resolved_tid is not None:
+            direction = "INBOUND" if ev.event_type == "CONTACT_RECEIVED" else "OUTBOUND"
+            channel = str(ev.values.get("channel") or "whatsapp")
+            deliv = "REPLIED" if direction == "INBOUND" else str(ev.values.get("delivery_status") or "NO_REPLY")
+            if direction == "OUTBOUND" and not ev.values.get("is_nudge", True):
+                continue
+            idem_c = f"contact:{project_id}:{resolved_tid}:{direction}:{channel}:{ev.effective_date}:{ev.supporting_quote[:25]}"
+            with db.write() as conn:
+                cur_c = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, source_document_id, effective_at, idempotency_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (project_id, resolved_tid, direction, channel, deliv, ev.supporting_quote[:240], doc_id, ev.effective_date, idem_c),
+                )
+                if cur_c.rowcount > 0:
+                    events_applied += 1
+
+        elif ev.event_type == "TRAINING_ENROLMENT" and resolved_tid is not None and ev.values.get("delayed_enrolment"):
+            bc = ev.values.get("batch_code")
+            m_alloc = next((a for a in allocs if bc and str(a["batch_code"]).upper() == str(bc).upper()), None)
+            if m_alloc:
+                resolved_date, rel_status, rel_reason = resolve_relative_enrolment_date(
+                    ev.supporting_quote,
+                    source_date=ev.effective_date or eff_date,
+                    batch_start_date=m_alloc.get("start_date"),
+                    batch_end_date=m_alloc.get("end_date"),
+                    sessions_schedule=m_alloc.get("sessions_schedule"),
+                    working_days=policy.get("working_days"),
+                    holidays=policy.get("holidays"),
+                    timezone_name=config.timezone,
+                )
+                if resolved_date and rel_status in {"RESOLVED_EXPLICIT", "RESOLVED_RELATIVE", "DEFAULT_SOURCE"}:
+                    with db.write() as conn:
+                        conn.execute(
+                            "UPDATE trainee_track_states SET enrolled_effective_date = ?, updated_at = ? WHERE project_id = ? AND trainee_id = ? AND training_track_id = ?",
+                            (resolved_date, now, project_id, resolved_tid, m_alloc["training_track_id"]),
+                        )
+                        events_applied += 1
+                else:
+                    is_nr, _ = open_review_item(
+                        db, project_id=project_id, category="CONFLICTING_RECORD", severity="MEDIUM",
+                        title=f"Confirm delayed enrolment date: {resolved_label} ({m_alloc.get('batch_code')})",
+                        description=f"{rel_reason} Source quote: \"{ev.supporting_quote}\"",
+                        entity_type="trainee", entity_id=str(resolved_tid),
+                        source_document_id=doc_id, evidence_quote=ev.supporting_quote,
+                        idempotency_key=f"delay_date_rev:{project_id}:{resolved_tid}:{m_alloc['training_track_id']}:{ev.effective_date}",
+                        options=[{"action": "DISMISS", "label": "Confirm manually in trainee record"}],
+                    )
+                    reviews_opened += int(is_nr)
+
+        elif ev.event_type == "EXCUSED_ABSENCE_CLAIM" and resolved_tid is not None and ev.values.get("affects_retest"):
+            is_nr, _ = open_review_item(
+                db, project_id=project_id, category="POLICY_AMBIGUITY", severity="HIGH",
+                title=f"Medical excuse claim for missed retest: {resolved_label}",
+                description=f"Coordinator note cites doctor's appointment / slip: \"{ev.supporting_quote}\". Verify slip before granting reschedule or marking NOT_CLEARED.",
+                entity_type="trainee", entity_id=str(resolved_tid),
+                source_document_id=doc_id, evidence_quote=ev.supporting_quote,
+                idempotency_key=f"exc_retest:{project_id}:{resolved_tid}",
+                options=[
+                    {"action": "ALLOW_EXCUSED_RETEST_RESCHEDULE", "label": "Approve excused retest reschedule"},
+                    {"action": "MARK_NOT_CLEARED", "label": "Mark NOT_CLEARED (strict PR-07)"},
+                ],
+            )
+            reviews_opened += int(is_nr)
+
+        elif ev.event_type == "ATTENDANCE_REPORTED" and id_match and id_match.status == "AMBIGUOUS":
+            is_nr, _ = open_review_item(
+                db, project_id=project_id, category="AMBIGUOUS_IDENTITY", severity="MEDIUM",
+                title=f"Ambiguous name '{ev.raw_entity_ref}' in note ({eff_date})",
+                description=f"{id_match.reason} Quote: \"{ev.supporting_quote}\". Cross-check against vendor attendance sheets.",
+                source_document_id=doc_id, evidence_quote=ev.supporting_quote,
+                idempotency_key=f"amb_note:{project_id}:{ev.raw_entity_ref.lower()}:{eff_date}",
+                options=[{"action": "DISMISS", "label": "Verified against vendor attendance sheet"}],
+            )
+            reviews_opened += int(is_nr)
+
+        elif ev.event_type in {"CONSENT_GIVEN", "CONSENT_REFUSED", "CONSENT_WITHDRAWN", "CONSENT_UNCONFIRMED"}:
+            if resolved_tid is None:
+                cand_opts = []
+                if id_match and getattr(id_match, "candidates", None):
+                    cand_opts = [
+                        {
+                            "action": "APPROVE_ALIAS",
+                            "label": f"Match to {c['trainee_code']} {c['full_name']}",
+                            "payload": {"trainee_id": c["trainee_id"], "alias_text": ev.raw_entity_ref, "vendor_scope": "ANY"},
+                        }
+                        for c in id_match.candidates[:3]
+                    ]
+                cand_opts.append({"action": "DISMISS", "label": "Ignore unmatched sender"})
+                is_nr, _ = open_review_item(
+                    db, project_id=project_id, category="AMBIGUOUS_IDENTITY", severity="HIGH",
+                    title=f"Unmatched consent sender: '{ev.raw_entity_ref}' ({eff_date})",
+                    description=(
+                        f"Could not uniquely match consent reply sender '{ev.raw_entity_ref}' to a roster trainee "
+                        f"({id_match.reason if id_match else 'no match'}). Quote: \"{ev.supporting_quote}\""
+                    ),
+                    source_document_id=doc_id, evidence_quote=ev.supporting_quote,
+                    idempotency_key=f"amb_cons:{project_id}:{doc_id}:{ev.raw_entity_ref.lower()}:{ev.effective_date}",
+                    options=cand_opts,
+                )
+                reviews_opened += int(is_nr)
+                continue
+
+            c_status = str(ev.values.get("consent_status") or ev.event_type)
+            q_fee_raw = ev.values.get("quoted_fee_paise")
+            q_fee_paise = int(q_fee_raw) if isinstance(q_fee_raw, (int, float)) else None
+            c_res = store_or_apply_trainee_consent(
+                db,
+                project_id=project_id,
+                trainee_id=resolved_tid,
+                trainee_label=resolved_label,
+                skill=str(ev.values.get("skill") or ""),
+                consent_status=c_status,
+                channel=str(ev.values.get("channel") or "whatsapp"),
+                quote=ev.supporting_quote,
+                effective_at=str(ev.values.get("timestamp") or ev.effective_date or eff_date),
+                source_document_id=doc_id,
+                quoted_fee_paise=q_fee_paise,
+            )
+            if c_res.get("deferred"):
+                consents_deferred += 1
+                events_applied += int(bool(c_res.get("applied")))
+            elif c_res.get("applied"):
+                consents_applied += 1
+                events_applied += 1
+                touched_consents = True
+            reviews_opened += int(bool(c_res.get("review_opened")))
+
+        elif ev.event_type == "VENDOR_AVAILABILITY_CHANGED":
+            v_res = reconcile_vendor_availability_event(
+                db,
+                project_id=project_id,
+                raw_entity_ref=ev.raw_entity_ref,
+                values=ev.values,
+                certainty=ev.certainty,
+                run_id=run_id,
+            )
+            if v_res.get("applied"):
+                events_applied += 1
+                vendor_updates_applied += max(
+                    1,
+                    int(v_res.get("updated_skills", 0))
+                    + int(v_res.get("updated_batches", 0))
+                    + len(v_res.get("refreshed_plan_versions", [])),
+                )
+                for vnum in v_res.get("refreshed_plan_versions", []):
+                    if vnum not in refreshed_versions:
+                        refreshed_versions.append(vnum)
+            elif ev.certainty != "CONFIRMED":
+                is_nr, _ = open_review_item(
+                    db, project_id=project_id, category="UNCERTAIN_EVENT", severity="MEDIUM",
+                    title=f"Tentative vendor update ({eff_date}): {ev.raw_entity_ref}",
+                    description=f"Ignored non-confirmed vendor availability change ({ev.certainty}): \"{ev.supporting_quote}\"",
+                    source_document_id=doc_id, evidence_quote=ev.supporting_quote,
+                    idempotency_key=f"vend_uncert:{project_id}:{doc_id}:{ev.raw_entity_ref.lower()}",
+                    options=[{"action": "DISMISS", "label": "Acknowledge tentative vendor note"}],
+                )
+                reviews_opened += int(is_nr)
+            else:
+                warnings.append(str(v_res.get("reason") or "Vendor update could not be matched to catalog."))
+
+        elif ev.event_type == "CLIENT_REQUIREMENTS_CHANGED":
+            if ev.certainty != "CONFIRMED":
+                is_nr, _ = open_review_item(
+                    db, project_id=project_id, category="UNCERTAIN_EVENT", severity="MEDIUM",
+                    title=f"Unconfirmed client requirement enquiry ({eff_date})",
+                    description=(
+                        f"Client communication has certainty={ev.certainty}; active plan preserved and no draft revision created: "
+                        f"\"{ev.supporting_quote}\""
+                    ),
+                    source_document_id=doc_id, evidence_quote=ev.supporting_quote,
+                    idempotency_key=f"client_uncert:{project_id}:{doc_id}:{ev.supporting_quote[:40].lower()}",
+                    options=[
+                        {"action": "REQUEST_MORE_INFO", "label": "Request written client confirmation"},
+                        {"action": "DISMISS", "label": "Ignore non-confirmed remark"},
+                    ],
+                )
+                reviews_opened += int(is_nr)
+                continue
+
+            op_name = str(ev.values.get("operation") or ev.values.get("action") or "")
+            ok_v, msg_v, pv_info = reconcile_client_requirement_change(
+                db,
+                project_id=project_id,
+                operation=op_name,
+                values=ev.values,
+                certainty=ev.certainty,
+                supporting_quote=ev.supporting_quote,
+                effective_date=eff_date,
+                source_document_id=doc_id,
+                run_id=run_id,
+            )
+            if ok_v and pv_info and pv_info.get("plan_version_id"):
+                plan_change_proposed = pv_info
+                plan_revision_created = True
+                events_applied += 1
+                if generate_daily_drafts and active_pv:
+                    pv_sum = pv_info.get("summary") or {}
+                    skill_lbl = str(pv_sum.get("added_skill") or pv_sum.get("modified_skill") or ev.values.get("skill") or "Scope")
+                    findings = [
+                        f"- Plan v{active_pv['version_number']} remains ACTIVE (immutable per PV-01); Plan v{pv_info['version_number']} created in status {pv_info['status']}.",
+                        f"- Estimated cost delta: {pv_sum.get('incremental_cost_display', 'Rs 0')} ({pv_sum.get('active_headcount', 0)} active trainees).",
+                    ]
+                    if pv_sum.get("schedule_note"):
+                        findings.append(f"- {pv_sum['schedule_note']}")
+                    for rj in (pv_sum.get("allocation") or {}).get("rejected_options", [])[:3]:
+                        findings.append(f"- Rejected vendor option {rj.get('vendor_name')} ({rj.get('batch_code')}): {'; '.join(rj.get('rejection_reasons', []))}")
+                    dr = run_drafter_agent(
+                        purpose="PLAN_CHANGE_SUMMARY",
+                        recipient_role="CLIENT",
+                        recipient_name=client.get("primary_contact_name") or client["name"],
+                        project_code=proj["project_code"],
+                        project_title=proj["title"],
+                        verified_facts={"skill": skill_lbl, "findings_text": "\n".join(findings)},
+                        unresolved_items=pv_sum.get("hard_blockers", []),
+                        fact_ids=[f"plan:v{pv_info['version_number']}", f"doc:{doc_id}"],
+                        model_manager=model_manager,
+                        policy_version=policy_ver,
+                        allow_fallback=config.allow_deterministic_fallback,
+                    )
+                    if dr["ok"] and dr.get("draft"):
+                        d_ok, _ = create_draft(
+                            db, project_id=project_id, purpose="PLAN_CHANGE_SUMMARY", recipient_role="CLIENT",
+                            recipient_ref=f"client:{client['id']}", recipient_name=client.get("primary_contact_name") or client["name"],
+                            recipient_contact=client.get("primary_contact_email") or "",
+                            subject=dr["draft"].subject, body=dr["draft"].body,
+                            supporting_fact_ids=dr["draft"].supporting_fact_ids,
+                            idempotency_key=f"draft_pv{pv_info['version_number']}_client:{project_id}",
+                            inference_mode=dr["inference_mode"],
+                        )
+                        drafts_created += int(d_ok)
+            else:
+                plan_revision_failed = True
+                errors.append(msg_v)
+                is_nr, _ = open_review_item(
+                    db, project_id=project_id, category="POLICY_AMBIGUITY", severity="HIGH",
+                    title=f"Client requirement change failed reconciliation: {logical_name}",
+                    description=f"{msg_v}. Source quote: \"{ev.supporting_quote[:250]}\"",
+                    entity_type="source_document", entity_id=str(doc_id),
+                    source_document_id=doc_id, evidence_quote=ev.supporting_quote,
+                    idempotency_key=f"plan_rev_fail:{project_id}:{doc_id}:{ev.supporting_quote[:40].lower()}",
+                    options=[{"action": "DISMISS", "label": "Resolve plan revision manually"}],
+                )
+                reviews_opened += int(is_nr)
+
+    # Refresh any open proposed plan versions after consent replies arrive
+    if d_type == "whatsapp_log" or touched_consents:
+        with db.read() as conn:
+            pend_vs = rows_to_dicts(conn.execute(
+                """
+                SELECT id, version_number, summary_json FROM plan_versions
+                WHERE project_id = ? AND status IN ('BLOCKED','DRAFT','AWAITING_APPROVAL')
+                  AND id != COALESCE(?, -1)
+                ORDER BY version_number DESC
+                """,
+                (project_id, proj.get("active_plan_version_id")),
+            ).fetchall())
+        for pend_v in pend_vs:
+            ps = json.loads(pend_v["summary_json"] or "{}")
+            ok_r, _, _ = _refresh_proposed_version(db, project_id, int(pend_v["id"]), str(ps.get("proposed_payer") or "UNKNOWN"), run_id=run_id)
+            if ok_r and int(pend_v["version_number"]) not in refreshed_versions:
+                refreshed_versions.append(int(pend_v["version_number"]))
+
+    # Determine honest granular document extraction_status
+    if plan_revision_failed:
+        doc_status = "PLAN_REVISION_FAILED"
+    elif ext_res.get("validation_results") and any(
+        isinstance(vr, dict) and vr.get("status") == "FAILED" for vr in ext_res["validation_results"]
+    ) and len(extracted_items) == 0:
+        doc_status = "VALIDATION_FAILED"
+    elif plan_revision_created:
+        doc_status = "PLAN_REVISION_GENERATED"
+    elif len(extracted_items) == 0:
+        doc_status = "NO_ACTIONABLE_EVENTS"
+        if ext_res.get("empty_extraction_suspect") and d_type == "client_email":
+            is_nr, _ = open_review_item(
+                db, project_id=project_id, category="UNCERTAIN_EVENT", severity="HIGH",
+                title=f"No events extracted from client email: {logical_name}",
+                description=(
+                    f"Extractor returned 0 actionable events despite requirement/change keywords in '{logical_name}'. "
+                    "Review document or re-extract without cache."
+                ),
+                entity_type="source_document", entity_id=str(doc_id),
+                source_document_id=doc_id, evidence_quote=text_content[:250],
+                idempotency_key=f"empty_client:{project_id}:{doc_id}",
+                options=[{"action": "DISMISS", "label": "Acknowledge informational email"}],
+            )
+            reviews_opened += int(is_nr)
+    elif events_applied > 0 or vendor_updates_applied > 0:
+        doc_status = "EXTRACTED_APPLIED"
+    elif consents_deferred > 0 or reviews_opened > 0 or any(ev.review_required for ev in extracted_items):
+        doc_status = "NEEDS_REVIEW"
+    else:
+        doc_status = "EXTRACTED_APPLIED"
+
+    diagnostics = {
+        "model_id": ext_res.get("model_id"),
+        "prompt_version": ext_res.get("prompt_version"),
+        "schema_version": ext_res.get("schema_version"),
+        "inference_mode": ext_res.get("inference_mode"),
+        "cache_hit": bool(ext_res.get("cache_hit")),
+        "retry_count": int(ext_res.get("retry_count", 0)),
+        "empty_extraction_suspect": bool(ext_res.get("empty_extraction_suspect")),
+        "event_count": len(extracted_items),
+        "events_created": events_created,
+        "events_applied": events_applied,
+        "duplicate_events_skipped": skipped_dups,
+        "consents_applied": consents_applied,
+        "consents_deferred": consents_deferred,
+        "vendor_updates_applied": vendor_updates_applied,
+        "plan_revision_created": plan_revision_created,
+        "plan_version_number": plan_change_proposed.get("version_number") if plan_change_proposed else None,
+        "refreshed_plan_versions": refreshed_versions,
+        "plan_revision_failed": plan_revision_failed,
+        "reviews_opened": reviews_opened,
+        "warnings": warnings,
+        "errors": errors,
+        "temporal_context": temporal_context or {},
+    }
+    _update_source_doc_status_and_diagnostics(db, doc_id, doc_status, diagnostics)
+
+    return {
+        "extraction_status": doc_status,
+        "diagnostics": diagnostics,
+        "events_created": events_created,
+        "events_applied": events_applied,
+        "duplicate_events_skipped": skipped_dups,
+        "consents_applied": consents_applied,
+        "consents_deferred": consents_deferred,
+        "vendor_updates_applied": vendor_updates_applied,
+        "reviews_opened": reviews_opened,
+        "drafts_created": drafts_created,
+        "plan_change_proposed": plan_change_proposed,
+        "refreshed_plan_versions": refreshed_versions,
+    }
+
+
 def run_daily_batch(
     *,
     db: Database,
@@ -672,7 +1216,14 @@ def run_daily_batch(
         roster = rows_to_dicts(conn.execute("SELECT * FROM trainees WHERE project_id = ? ORDER BY trainee_code ASC", (project_id,)).fetchall())
         aliases = rows_to_dicts(conn.execute("SELECT * FROM trainee_aliases WHERE project_id = ?", (project_id,)).fetchall())
         known_vendors = rows_to_dicts(conn.execute("SELECT * FROM vendors WHERE project_scope IN ('GLOBAL', ?)", (proj["project_code"],)).fetchall())
-        all_skills = sorted({str(r["skill"]) for r in conn.execute("SELECT DISTINCT skill FROM vendor_skills").fetchall()}) or ["Computer", "Business", "Logic"]
+        all_skills = sorted({
+            str(r["skill"])
+            for r in conn.execute(
+                "SELECT skill FROM vendor_skills UNION SELECT skill FROM training_tracks WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            if r["skill"]
+        })
 
     # Advance simulated project clock safely (never regress backward on out-of-order late file!)
     with db.write() as conn:
@@ -695,7 +1246,7 @@ def run_daily_batch(
     drafts_created = 0
     file_reports: List[Dict[str, Any]] = []
     plan_change_proposed: Optional[Dict[str, Any]] = None
-    unstructured_queue: List[Tuple[int, str, str, str, str]] = []  # (doc_id, filename, doc_type, text, eff_date)
+    unstructured_queue: List[Tuple[int, str, str, str, str, Dict[str, Any]]] = []  # (doc_id, filename, doc_type, text, eff_date, temporal_ctx)
 
     # Sort CSVs before unstructured notes/emails so attendance & test facts are visible when notes/emails reference them
     sorted_files = sorted(files, key=lambda f: (0 if str(f.get("filename", "")).lower().endswith(".csv") else 1, str(f.get("filename", ""))))
@@ -823,7 +1374,7 @@ def run_daily_batch(
             docs_processed += 1
             # Only feed verified (review_status == 'OK') page text directly to semantic event extraction!
             if verified_text:
-                unstructured_queue.append((doc_id, logical_name, "unstructured_text", verified_text, eff_date))
+                unstructured_queue.append((doc_id, logical_name, "unstructured_text", verified_text, eff_date, {}))
             file_reports.append({
                 "filename": logical_name, "doc_type": "pdf_document", "pages": len(pages),
                 "status": "NEEDS_OCR_REVIEW" if needs_any_rev and not verified_text else "PROCESSED",
@@ -904,7 +1455,7 @@ def run_daily_batch(
                 reviews_opened += int(is_nr)
             elif page.extracted_text.strip():
                 # Verified OCR text (review_status == 'OK') flows into the validated semantic event extraction pipeline!
-                unstructured_queue.append((doc_id, logical_name, "unstructured_text", page.extracted_text.strip(), eff_date))
+                unstructured_queue.append((doc_id, logical_name, "unstructured_text", page.extracted_text.strip(), eff_date, {}))
                 enqueued_img = True
             docs_processed += 1
             file_reports.append({
@@ -915,12 +1466,19 @@ def run_daily_batch(
             continue
 
         # Parse text / email / DOCX for date reconciliation & injection scanning
+        temporal_context: Dict[str, Any] = {"filename_date": v.effective_date}
         if v.doc_type not in {"attendance_csv", "test_results_csv", "retest_results_csv"}:
             pt = parse_text_or_email(raw_bytes, ext=v.extension)
             text_content = pt.text
+            temporal_context.update({
+                "prompt_date": pt.prompt_date_iso,
+                "header_date": pt.document_date_iso,
+                "message_dates": pt.message_dates_iso,
+                "is_multi_day_log": bool(pt.is_multi_day_log),
+            })
             if pt.document_date_iso:
                 if v.effective_date and v.effective_date != pt.document_date_iso:
-                    date_warnings.append(f"Filename date ({v.effective_date}) differs from header date ({pt.document_date_iso}); using header date.")
+                    date_warnings.append(f"Filename date ({v.effective_date}) differs from document date ({pt.document_date_iso}); using document date.")
                 eff_date = pt.document_date_iso
             injection_flags = pt.injection_flags
         else:
@@ -969,7 +1527,7 @@ def run_daily_batch(
                     v.sha256_hash, storage_p, eff_date, batch_hint, day_label,
                     1 if exact_dup else 0, int(exact_dup["id"]) if exact_dup else None,
                     "DUPLICATE_IGNORED" if exact_dup else "PARSED",
-                    text_content[:12000], json.dumps({"warnings": date_warnings, "injection_flags": injection_flags}),
+                    text_content[:12000], json.dumps({"warnings": date_warnings, "injection_flags": injection_flags, "temporal_context": temporal_context}),
                     utc_now_iso(),
                 ),
             )
@@ -1023,6 +1581,7 @@ def run_daily_batch(
                     options=[{"action": "DISMISS", "label": "Acknowledge"}],
                 )
                 reviews_opened += int(is_nr)
+                _update_source_doc_status_and_diagnostics(db, doc_id, "FAILED", {"inference_mode": "deterministic", "errors": ["Could not map attendance CSV to active track."]})
                 file_reports.append({"filename": logical_name, "status": "QUARANTINED", "reason": "Could not map to active track."})
                 continue
 
@@ -1281,6 +1840,20 @@ def run_daily_batch(
                 human_review_required=bool(conflicts_found or missing_tids or row_errors),
                 execution_duration_ms=int((time.monotonic() - t_csv) * 1000),
             )
+            _update_source_doc_status_and_diagnostics(
+                db,
+                doc_id,
+                "NEEDS_REVIEW" if (conflicts_found or missing_tids or row_errors) else "EXTRACTED_APPLIED",
+                {
+                    "inference_mode": "deterministic",
+                    "event_count": applied_rows,
+                    "events_applied": applied_rows,
+                    "conflicts": conflicts_found,
+                    "missing": len(missing_tids),
+                    "row_errors": row_errors,
+                    "warnings": date_warnings,
+                },
+            )
             docs_processed += 1
             file_reports.append({
                 "filename": logical_name, "doc_type": "attendance_csv", "effective_date": session_date,
@@ -1299,6 +1872,7 @@ def run_daily_batch(
             track, batch_id, vendor_scope = _resolve_track_for_csv(tracks, allocs, filename=logical_name, test_label=first_test_lbl)
             if not track:
                 docs_quarantined += 1
+                _update_source_doc_status_and_diagnostics(db, doc_id, "FAILED", {"inference_mode": "deterministic", "errors": ["Could not map test CSV to active track."]})
                 file_reports.append({"filename": logical_name, "status": "QUARANTINED", "reason": "Could not map test CSV to active track."})
                 continue
 
@@ -1468,6 +2042,18 @@ def run_daily_batch(
                 human_review_required=bool(quarantined_scores),
                 execution_duration_ms=int((time.monotonic() - t_csv) * 1000),
             )
+            _update_source_doc_status_and_diagnostics(
+                db,
+                doc_id,
+                "NEEDS_REVIEW" if quarantined_scores else "EXTRACTED_APPLIED",
+                {
+                    "inference_mode": "deterministic",
+                    "event_count": applied_scores,
+                    "events_applied": applied_scores,
+                    "quarantined_rows": quarantined_scores,
+                    "warnings": date_warnings,
+                },
+            )
             docs_processed += 1
             file_reports.append({
                 "filename": logical_name, "doc_type": v.doc_type, "effective_date": eff_date,
@@ -1477,12 +2063,12 @@ def run_daily_batch(
             continue
 
         # Queue unstructured document (email, WhatsApp, coordinator note) for Agent 2 (Update Extractor)
-        unstructured_queue.append((doc_id, logical_name, v.doc_type, text_content, eff_date))
+        unstructured_queue.append((doc_id, logical_name, v.doc_type, text_content, eff_date, temporal_context))
         docs_processed += 1
 
     # Invoke Agent 2 (Update Extractor) on each unstructured document (NEVER holding a DB write transaction open!)
     total_unstruct = max(1, len(unstructured_queue))
-    for u_idx, (doc_id, logical_name, d_type, text_content, eff_date) in enumerate(unstructured_queue, start=1):
+    for u_idx, (doc_id, logical_name, d_type, text_content, eff_date, temporal_ctx) in enumerate(unstructured_queue, start=1):
         pct_ext = 50 + int((u_idx - 1) * 30 / total_unstruct)
         _emit("extracting_events", pct_ext, f"Extracting operational updates ({u_idx}/{len(unstructured_queue)}): {logical_name}")
         try:
@@ -1499,6 +2085,16 @@ def run_daily_batch(
             )
         except Exception as doc_exc:
             docs_quarantined += 1
+            _update_source_doc_status_and_diagnostics(
+                db,
+                doc_id,
+                "FAILED",
+                {
+                    "error_category": "EXTRACTION_EXCEPTION",
+                    "errors": [str(doc_exc)[:300]],
+                    "temporal_context": temporal_ctx,
+                },
+            )
             is_nr, _ = open_review_item(
                 db,
                 project_id=project_id,
@@ -1544,11 +2140,24 @@ def run_daily_batch(
             params_used=ext_res.get("params_used"),
         )
         if not ext_res["ok"]:
-            with db.write() as conn:
-                conn.execute(
-                    "UPDATE source_documents SET extraction_status = ? WHERE id = ?",
-                    (str(ext_res.get("error_category") or "PENDING_INFERENCE"), doc_id),
-                )
+            err_cat = str(ext_res.get("error_category") or "PENDING_INFERENCE")
+            fail_status = "VALIDATION_FAILED" if "VALIDATION" in err_cat or "SCHEMA" in err_cat else err_cat
+            _update_source_doc_status_and_diagnostics(
+                db,
+                doc_id,
+                fail_status,
+                {
+                    "model_id": ext_res.get("model_id"),
+                    "prompt_version": ext_res.get("prompt_version"),
+                    "schema_version": ext_res.get("schema_version"),
+                    "inference_mode": ext_res.get("inference_mode"),
+                    "retry_count": int(ext_res.get("retry_count", 0)),
+                    "error_category": err_cat,
+                    "errors": [str(ext_res.get("error_message") or "Extraction failed.")],
+                    "validation_results": ext_res.get("validation_results", []),
+                    "temporal_context": temporal_ctx,
+                },
+            )
             is_nr, _ = open_review_item(
                 db, project_id=project_id, category="PENDING_INFERENCE", severity="HIGH",
                 title=f"Pending inference / manual review: {logical_name}",
@@ -1562,348 +2171,62 @@ def run_daily_batch(
                 ],
             )
             reviews_opened += int(is_nr)
-            file_reports.append({"filename": logical_name, "document_id": doc_id, "doc_type": d_type, "status": "PENDING_INFERENCE", "error_category": ext_res.get("error_category"), "error": ext_res.get("error_message")})
+            file_reports.append({
+                "filename": logical_name,
+                "document_id": doc_id,
+                "doc_type": d_type,
+                "status": fail_status,
+                "error_category": err_cat,
+                "error": ext_res.get("error_message"),
+            })
             continue
 
-        extracted_items = ext_res["extractor_output"].events
-        doc_events_cnt = 0
-        now = utc_now_iso()
-        for ev in extracted_items:
-            resolved_tid: Optional[int] = None
-            resolved_label = ev.raw_entity_ref
-            id_match = None
-            if ev.entity_type == "trainee" and ev.raw_entity_ref and ev.raw_entity_ref != "UNKNOWN":
-                id_match = resolve_trainee_identity(
-                    roster=roster, aliases=aliases,
-                    email=ev.values.get("sender_email"),
-                    name=ev.raw_entity_ref,
-                )
-                if id_match.status == "MATCHED":
-                    resolved_tid = id_match.trainee_id
-                    resolved_label = f"{id_match.trainee_code} {id_match.matched_name}"
-
-            sem_record: Optional[Dict[str, Any]] = None
-            if ev.event_type == "WITHDRAWAL_REQUESTED":
-                sem_record = _run_withdrawal_semantic_validation(
-                    db,
-                    run_id=run_id,
-                    project_id=project_id,
-                    job_id=job_id,
-                    doc_id=doc_id,
-                    logical_name=logical_name,
-                    d_type=d_type,
-                    text_content=text_content,
-                    ev=ev,
-                    resolved_tid=resolved_tid,
-                    resolved_label=resolved_label,
-                    roster=roster,
-                    model_manager=model_manager,
-                    policy_ver=policy_ver,
-                )
-
-            canon_key_raw = f"{project_id}|{ev.event_type}|{resolved_tid or ev.raw_entity_ref.lower()}|{ev.effective_date}|{ev.supporting_quote[:80].lower()}"
-            canon_key = hashlib.sha256(canon_key_raw.encode("utf-8")).hexdigest()[:32]
-            ev_state = (
-                "UNCONFIRMED" if ev.certainty in {"HYPOTHETICAL", "FUTURE", "RUMOUR", "UNCONFIRMED"}
-                else ("NEEDS_REVIEW" if ev.review_required else "VALIDATED")
-            )
-            with db.write() as conn:
-                existing_ev = conn.execute("SELECT id FROM update_events WHERE canonical_event_key = ?", (canon_key,)).fetchone()
-                if existing_ev:
-                    continue
-                cur_ev = conn.execute(
-                    """
-                    INSERT INTO update_events (
-                        project_id, run_id, canonical_event_key, event_type, entity_type,
-                        entity_id, raw_entity_ref, effective_at, payload_json, certainty,
-                        event_state, confidence_estimate, review_required, source_document_id, ingested_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        project_id, run_id, canon_key, ev.event_type, ev.entity_type,
-                        str(resolved_tid) if resolved_tid is not None else ev.raw_entity_ref,
-                        ev.raw_entity_ref, ev.effective_date or eff_date, json.dumps(ev.values, default=str),
-                        ev.certainty, ev_state, ev.confidence_estimate, 1 if ev.review_required else 0, doc_id, now,
-                    ),
-                )
-                ev_id = int(cur_ev.lastrowid)
-                conn.execute(
-                    "INSERT INTO event_evidence (event_id, source_document_id, source_location, supporting_quote, verified_in_source) VALUES (?, ?, ?, ?, 1)",
-                    (ev_id, doc_id, ev.source_location, ev.supporting_quote),
-                )
-                events_created += 1
-                doc_events_cnt += 1
-
-            # Route each canonical event type deterministically — NEVER corrupt confirmed state from uncertainty!
-            if ev.event_type == "SUSPECTED_DROPOUT":
-                # Rumour/hearsay NEVER drops a trainee!
-                cand_opts = []
-                if id_match and id_match.status == "AMBIGUOUS":
-                    desc = f"Unconfirmed hearsay note: \"{ev.supporting_quote}\". Also ambiguous name '{ev.raw_entity_ref}' ({id_match.reason}). No trainee stage changed."
-                    cand_opts = [
-                        {"action": "DISMISS", "label": f"Keep active — verify with {c['trainee_code']} {c['full_name']}"}
-                        for c in id_match.candidates[:2]
-                    ]
-                else:
-                    desc = f"Unconfirmed hearsay: \"{ev.supporting_quote}\". Handbook DR-01 prohibits dropping based on hearsay."
-                cand_opts.append({"action": "DISMISS", "label": "Mark rumour reviewed (no drop)"})
-                is_nr, _ = open_review_item(
-                    db, project_id=project_id, category="UNCERTAIN_EVENT", severity="HIGH",
-                    title=f"Unconfirmed dropout rumour: '{ev.raw_entity_ref}' ({eff_date})",
-                    description=desc, entity_type="trainee",
-                    entity_id=str(resolved_tid) if resolved_tid else None,
-                    source_document_id=doc_id, evidence_quote=ev.supporting_quote,
-                    idempotency_key=f"rumour_drop:{project_id}:{ev.raw_entity_ref.lower()}:{eff_date}",
-                    options=cand_opts,
-                )
-                reviews_opened += int(is_nr)
-
-            elif ev.event_type == "POSSIBLE_ABSENCE":
-                # Hypothetical future absence — NEVER increments actual absence count!
-                pass
-
-            elif ev.event_type == "WITHDRAWAL_REQUESTED":
-                is_nr, _ = _open_withdrawal_review_item(
-                    db,
-                    project_id=project_id,
-                    doc_id=doc_id,
-                    ev=ev,
-                    resolved_tid=resolved_tid,
-                    resolved_label=resolved_label,
-                    sem_record=sem_record or {},
-                )
-                reviews_opened += int(is_nr)
-
-            elif ev.event_type in {"CONTACT_ATTEMPTED", "CONTACT_RECEIVED"} and resolved_tid is not None:
-                direction = "INBOUND" if ev.event_type == "CONTACT_RECEIVED" else "OUTBOUND"
-                channel = str(ev.values.get("channel") or "whatsapp")
-                deliv = "REPLIED" if direction == "INBOUND" else str(ev.values.get("delivery_status") or "NO_REPLY")
-                if direction == "OUTBOUND" and not ev.values.get("is_nudge", True):
-                    # Passive "3rd day no contact" observation, not a new outbound nudge message!
-                    continue
-                idem_c = f"contact:{project_id}:{resolved_tid}:{direction}:{channel}:{ev.effective_date}:{ev.supporting_quote[:25]}"
-                with db.write() as conn:
-                    cur_c = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO contact_events (project_id, trainee_id, direction, channel, delivery_status, summary, source_document_id, effective_at, idempotency_key)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (project_id, resolved_tid, direction, channel, deliv, ev.supporting_quote[:240], doc_id, ev.effective_date, idem_c),
-                    )
-                    if cur_c.rowcount > 0:
-                        events_applied += 1
-
-            elif ev.event_type == "TRAINING_ENROLMENT" and resolved_tid is not None and ev.values.get("delayed_enrolment"):
-                bc = ev.values.get("batch_code")
-                m_alloc = next((a for a in allocs if bc and str(a["batch_code"]).upper() == str(bc).upper()), None)
-                if m_alloc:
-                    resolved_date, rel_status, rel_reason = resolve_relative_enrolment_date(
-                        ev.supporting_quote,
-                        source_date=ev.effective_date or eff_date,
-                        batch_start_date=m_alloc.get("start_date"),
-                        batch_end_date=m_alloc.get("end_date"),
-                        sessions_schedule=m_alloc.get("sessions_schedule"),
-                        working_days=policy.get("working_days"),
-                        holidays=policy.get("holidays"),
-                        timezone_name=config.timezone,
-                    )
-                    if resolved_date and rel_status in {"RESOLVED_EXPLICIT", "RESOLVED_RELATIVE", "DEFAULT_SOURCE"}:
-                        with db.write() as conn:
-                            conn.execute(
-                                "UPDATE trainee_track_states SET enrolled_effective_date = ?, updated_at = ? WHERE project_id = ? AND trainee_id = ? AND training_track_id = ?",
-                                (resolved_date, now, project_id, resolved_tid, m_alloc["training_track_id"]),
-                            )
-                            events_applied += 1
-                    else:
-                        # Ambiguous or unresolvable weekday reference -> NEVER guess silently; route to Human Review!
-                        is_nr, _ = open_review_item(
-                            db, project_id=project_id, category="CONFLICTING_RECORD", severity="MEDIUM",
-                            title=f"Confirm delayed enrolment date: {resolved_label} ({m_alloc.get('batch_code')})",
-                            description=f"{rel_reason} Source quote: \"{ev.supporting_quote}\"",
-                            entity_type="trainee", entity_id=str(resolved_tid),
-                            source_document_id=doc_id, evidence_quote=ev.supporting_quote,
-                            idempotency_key=f"delay_date_rev:{project_id}:{resolved_tid}:{m_alloc['training_track_id']}:{ev.effective_date}",
-                            options=[{"action": "DISMISS", "label": "Confirm manually in trainee record"}],
-                        )
-                        reviews_opened += int(is_nr)
-
-            elif ev.event_type == "EXCUSED_ABSENCE_CLAIM" and resolved_tid is not None and ev.values.get("affects_retest"):
-                is_nr, _ = open_review_item(
-                    db, project_id=project_id, category="POLICY_AMBIGUITY", severity="HIGH",
-                    title=f"Medical excuse claim for missed retest: {resolved_label}",
-                    description=f"Coordinator note cites doctor's appointment / slip: \"{ev.supporting_quote}\". Verify slip before granting reschedule or marking NOT_CLEARED.",
-                    entity_type="trainee", entity_id=str(resolved_tid),
-                    source_document_id=doc_id, evidence_quote=ev.supporting_quote,
-                    idempotency_key=f"exc_retest:{project_id}:{resolved_tid}",
-                    options=[
-                        {"action": "ALLOW_EXCUSED_RETEST_RESCHEDULE", "label": "Approve excused retest reschedule"},
-                        {"action": "MARK_NOT_CLEARED", "label": "Mark NOT_CLEARED (strict PR-07)"},
-                    ],
-                )
-                reviews_opened += int(is_nr)
-
-            elif ev.event_type == "ATTENDANCE_REPORTED" and id_match and id_match.status == "AMBIGUOUS":
-                is_nr, _ = open_review_item(
-                    db, project_id=project_id, category="AMBIGUOUS_IDENTITY", severity="MEDIUM",
-                    title=f"Ambiguous name '{ev.raw_entity_ref}' in note ({eff_date})",
-                    description=f"{id_match.reason} Quote: \"{ev.supporting_quote}\". Cross-check against vendor attendance sheets.",
-                    source_document_id=doc_id, evidence_quote=ev.supporting_quote,
-                    idempotency_key=f"amb_note:{project_id}:{ev.raw_entity_ref.lower()}:{eff_date}",
-                    options=[{"action": "DISMISS", "label": "Verified against vendor attendance sheet"}],
-                )
-                reviews_opened += int(is_nr)
-
-            elif ev.event_type in {"CONSENT_GIVEN", "CONSENT_REFUSED", "CONSENT_WITHDRAWN", "CONSENT_UNCONFIRMED"}:
-                if resolved_tid is None:
-                    cand_opts = []
-                    if id_match and getattr(id_match, "candidates", None):
-                        cand_opts = [
-                            {
-                                "action": "APPROVE_ALIAS",
-                                "label": f"Match to {c['trainee_code']} {c['full_name']}",
-                                "payload": {"trainee_id": c["trainee_id"], "alias_text": ev.raw_entity_ref, "vendor_scope": "ANY"},
-                            }
-                            for c in id_match.candidates[:3]
-                        ]
-                    cand_opts.append({"action": "DISMISS", "label": "Ignore unmatched sender"})
-                    is_nr, _ = open_review_item(
-                        db, project_id=project_id, category="AMBIGUOUS_IDENTITY", severity="HIGH",
-                        title=f"Unmatched consent sender: '{ev.raw_entity_ref}' ({eff_date})",
-                        description=(
-                            f"Could not uniquely match consent reply sender '{ev.raw_entity_ref}' to a roster trainee "
-                            f"({id_match.reason if id_match else 'no match'}). Quote: \"{ev.supporting_quote}\""
-                        ),
-                        source_document_id=doc_id, evidence_quote=ev.supporting_quote,
-                        idempotency_key=f"amb_cons:{project_id}:{doc_id}:{ev.raw_entity_ref.lower()}:{ev.effective_date}",
-                        options=cand_opts,
-                    )
-                    reviews_opened += int(is_nr)
-                    continue
-
-                raw_sk = str(ev.values.get("skill") or "").strip()
-                if not raw_sk or raw_sk.upper() in {"UNKNOWN", "NONE", "N/A"}:
-                    with db.read() as rconn:
-                        pend_tr = rconn.execute(
-                            """
-                            SELECT tt.skill FROM plan_version_tracks pvt
-                            JOIN training_tracks tt ON tt.id = pvt.training_track_id
-                            JOIN plan_versions pv ON pv.id = pvt.plan_version_id
-                            WHERE pv.project_id = ? AND (pvt.status = 'ADDED' OR pvt.payer = 'TRAINEE')
-                            ORDER BY pv.version_number DESC, pvt.id DESC LIMIT 1
-                            """,
-                            (project_id,),
-                        ).fetchone()
-                    raw_sk = str(pend_tr["skill"]) if pend_tr else "Additional Track"
-                sk = raw_sk.strip()
-                stable_k = f"track_{sk.lower().replace(' ', '_')}"
-                with db.write() as conn:
-                    tr_row = conn.execute("SELECT id FROM training_tracks WHERE project_id = ? AND stable_track_key = ?", (project_id, stable_k)).fetchone()
-                    if not tr_row:
-                        cur_t = conn.execute(
-                            "INSERT INTO training_tracks (project_id, stable_track_key, skill, is_required, payer, certification_required, created_at) VALUES (?, ?, ?, 0, 'TRAINEE', 0, ?)",
-                            (project_id, stable_k, sk.title(), now),
-                        )
-                        c_track_id = int(cur_t.lastrowid)
-                    else:
-                        c_track_id = int(tr_row["id"])
-                    pend_pv = conn.execute(
-                        "SELECT id FROM plan_versions WHERE project_id = ? ORDER BY version_number DESC LIMIT 1",
-                        (project_id,),
-                    ).fetchone()
-                    c_status = str(ev.values.get("consent_status") or ev.event_type)
-                    idem_con = f"consent:{project_id}:{c_track_id}:{resolved_tid}:{c_status}:{ev.effective_date}"
-                    cur_cn = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO consent_records (
-                            project_id, trainee_id, training_track_id, plan_version_id, status,
-                            channel, quote, source_document_id, effective_at, ingested_at, idempotency_key
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (project_id, resolved_tid, c_track_id, int(pend_pv["id"]) if pend_pv else None, c_status, str(ev.values.get("channel") or "whatsapp"), ev.supporting_quote[:250], doc_id, ev.values.get("timestamp") or ev.effective_date, now, idem_con),
-                    )
-                    if cur_cn.rowcount > 0:
-                        events_applied += 1
-                if c_status in {"UNCONFIRMED_QUESTION", "UNDECIDED", "CONDITIONAL"}:
-                    is_nr, _ = open_review_item(
-                        db, project_id=project_id, category="UNCERTAIN_EVENT", severity="MEDIUM",
-                        title=f"Unconfirmed {sk} fee consent: {resolved_label} ({c_status})",
-                        description=f"Reply is NOT valid written consent under PR-02B: \"{ev.supporting_quote}\". Follow up required.",
-                        entity_type="trainee", entity_id=str(resolved_tid),
-                        source_document_id=doc_id, evidence_quote=ev.supporting_quote,
-                        idempotency_key=f"rev_cons:{project_id}:{c_track_id}:{resolved_tid}:{c_status}",
-                        options=[
-                            {"action": "REQUEST_MORE_INFO", "label": "Request written confirmation"},
-                            {"action": "DISMISS", "label": "Acknowledge — follow-up pending"},
-                        ],
-                    )
-                    reviews_opened += int(is_nr)
-
-            elif ev.event_type == "CLIENT_REQUIREMENTS_CHANGED":
-                add_sk = str(ev.values.get("skill") or "Logic")
-                prop_payer = str(ev.values.get("proposed_payer") or "UNKNOWN")
-                ok_v, msg_v, pv_info = propose_add_track_version(
-                    db,
-                    project_id=project_id,
-                    new_skill=add_sk,
-                    proposed_payer=prop_payer,
-                    certification_required=False,
-                    change_reason=f"Client email ({eff_date}): add {add_sk} training ({prop_payer}-paid), interview stays {active_pv.get('interview_date')}.",
-                    effective_date=eff_date,
-                    source_document_id=doc_id,
-                    run_id=run_id,
-                )
-                if ok_v and pv_info:
-                    plan_change_proposed = pv_info
-                    events_applied += 1
-                    if generate_daily_drafts:
-                        findings = [
-                            f"- Plan v{active_pv['version_number']} remains ACTIVE (immutable per PV-01); Plan v{pv_info['version_number']} created in status {pv_info['status']}.",
-                            f"- Incremental {add_sk} cost estimate: {pv_info['summary']['incremental_cost_display']} ({pv_info['summary']['active_headcount']} active trainees).",
-                            f"- {pv_info['summary']['schedule_note']}",
-                        ]
-                        for rj in pv_info["summary"]["allocation"].get("rejected_options", [])[:3]:
-                            findings.append(f"- Rejected vendor option {rj.get('vendor_name')} ({rj.get('batch_code')}): {'; '.join(rj.get('rejection_reasons', []))}")
-                        dr = run_drafter_agent(
-                            purpose="PLAN_CHANGE_SUMMARY",
-                            recipient_role="CLIENT",
-                            recipient_name=client.get("primary_contact_name") or client["name"],
-                            project_code=proj["project_code"],
-                            project_title=proj["title"],
-                            verified_facts={"skill": add_sk, "findings_text": "\n".join(findings)},
-                            unresolved_items=pv_info["summary"].get("hard_blockers", []),
-                            fact_ids=[f"plan:v{pv_info['version_number']}", f"doc:{doc_id}"],
-                            model_manager=model_manager,
-                            policy_version=policy_ver,
-                            allow_fallback=config.allow_deterministic_fallback,
-                        )
-                        if dr["ok"] and dr.get("draft"):
-                            d_ok, _ = create_draft(
-                                db, project_id=project_id, purpose="PLAN_CHANGE_SUMMARY", recipient_role="CLIENT",
-                                recipient_ref=f"client:{client['id']}", recipient_name=client.get("primary_contact_name") or client["name"],
-                                recipient_contact=client.get("primary_contact_email") or "",
-                                subject=dr["draft"].subject, body=dr["draft"].body,
-                                supporting_fact_ids=dr["draft"].supporting_fact_ids,
-                                idempotency_key=f"draft_pv{pv_info['version_number']}_client:{project_id}",
-                                inference_mode=dr["inference_mode"],
-                            )
-                            drafts_created += int(d_ok)
-
-        # If WhatsApp consent log arrived after Plan v2 was already proposed, refresh Plan v2 consent counters!
-        if d_type == "whatsapp_log":
-            with db.read() as conn:
-                pend_v = conn.execute(
-                    "SELECT id, summary_json FROM plan_versions WHERE project_id = ? AND status IN ('BLOCKED','DRAFT','AWAITING_APPROVAL') AND version_number > 1 ORDER BY version_number DESC LIMIT 1",
-                    (project_id,),
-                ).fetchone()
-            if pend_v:
-                ps = json.loads(pend_v["summary_json"] or "{}")
-                from relay.versioning import _refresh_proposed_version
-                _refresh_proposed_version(db, project_id, int(pend_v["id"]), str(ps.get("proposed_payer") or "TRAINEE"), run_id=run_id)
+        apply_res = _apply_extracted_events_for_document(
+            db,
+            config=config,
+            model_manager=model_manager,
+            run_id=run_id,
+            project_id=project_id,
+            job_id=job_id,
+            doc_id=doc_id,
+            logical_name=logical_name,
+            d_type=d_type,
+            text_content=text_content,
+            eff_date=eff_date,
+            proj=proj,
+            client=client,
+            active_pv=active_pv,
+            roster=roster,
+            aliases=aliases,
+            allocs=allocs,
+            policy=policy,
+            policy_ver=policy_ver,
+            ext_res=ext_res,
+            temporal_context=temporal_ctx,
+            generate_daily_drafts=generate_daily_drafts,
+            use_cache=True,
+            model_override=None,
+            allow_reprocess_existing=False,
+        )
+        events_created += apply_res["events_created"]
+        events_applied += apply_res["events_applied"]
+        reviews_opened += apply_res["reviews_opened"]
+        drafts_created += apply_res["drafts_created"]
+        if apply_res.get("plan_change_proposed"):
+            plan_change_proposed = apply_res["plan_change_proposed"]
 
         file_reports.append({
-            "filename": logical_name, "doc_type": d_type, "effective_date": eff_date,
-            "events_extracted": doc_events_cnt, "inference_mode": ext_res["inference_mode"],
-            "model_id": ext_res["model_id"], "status": "PROCESSED",
+            "filename": logical_name,
+            "document_id": doc_id,
+            "doc_type": d_type,
+            "effective_date": eff_date,
+            "events_extracted": len(ext_res["extractor_output"].events),
+            "events_applied": apply_res["events_applied"],
+            "consents_deferred": apply_res["consents_deferred"],
+            "inference_mode": ext_res["inference_mode"],
+            "model_id": ext_res["model_id"],
+            "status": apply_res["extraction_status"],
+            "diagnostics": apply_res["diagnostics"],
             "injection_flags": len(injection_flags),
         })
 
@@ -2064,9 +2387,10 @@ def reprocess_source_document(
     document_id: int,
     use_cache: bool = False,
     model_override: Optional[str] = None,
+    generate_daily_drafts: bool = True,
 ) -> Dict[str, Any]:
-    """Re-extract an existing unstructured source document (e.g., after OUTPUT_TRUNCATED or model change)
-    without duplicating already-recorded canonical events or ledger charges.
+    """Re-extract an existing unstructured source document and execute the full shared reconciliation pipeline
+    without resetting the database or duplicating canonical records/charges.
     """
     policy = db.get_active_policy()
     policy_ver = str(policy.get("version_tag", "v1.0.0-abc-default"))
@@ -2079,15 +2403,60 @@ def reprocess_source_document(
             return {"ok": False, "error": f"Document #{document_id} not found for project #{project_id}."}
         doc_d = dict(doc)
         proj = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        client = dict(conn.execute("SELECT * FROM clients WHERE id = ?", (proj["client_id"],)).fetchone())
+        active_pv = (
+            dict(conn.execute("SELECT * FROM plan_versions WHERE id = ?", (proj["active_plan_version_id"],)).fetchone())
+            if proj.get("active_plan_version_id")
+            else None
+        )
+        allocs = (
+            rows_to_dicts(conn.execute(
+                """
+                SELECT va.*, tt.skill, v.vendor_code, v.vendor_name, v.contact_email, vb.batch_code, vb.start_date, vb.end_date, vb.test_day, vb.cert_exam_date
+                FROM vendor_allocations va
+                JOIN training_tracks tt ON tt.id = va.training_track_id
+                JOIN vendors v ON v.id = va.vendor_id
+                JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+                WHERE va.plan_version_id = ? AND va.allocation_status = 'ACTIVE'
+                """,
+                (active_pv["id"],),
+            ).fetchall())
+            if active_pv
+            else []
+        )
         roster = rows_to_dicts(conn.execute("SELECT * FROM trainees WHERE project_id = ? ORDER BY trainee_code ASC", (project_id,)).fetchall())
         aliases = rows_to_dicts(conn.execute("SELECT * FROM trainee_aliases WHERE project_id = ?", (project_id,)).fetchall())
         known_vendors = rows_to_dicts(conn.execute("SELECT * FROM vendors WHERE project_scope IN ('GLOBAL', ?)", (proj["project_code"],)).fetchall())
-        all_skills = sorted({str(r["skill"]) for r in conn.execute("SELECT DISTINCT skill FROM vendor_skills").fetchall()}) or ["Computer", "Business", "Logic"]
+        all_skills = sorted({
+            str(r["skill"])
+            for r in conn.execute(
+                "SELECT skill FROM vendor_skills UNION SELECT skill FROM training_tracks WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            if r["skill"]
+        })
 
     text_content = str(doc_d.get("content_text") or "").strip()
     if not text_content:
         return {"ok": False, "error": "Document has no text content to re-extract."}
-    eff_date = str(doc_d.get("effective_date") or proj.get("simulated_date") or utc_now_iso()[:10])
+
+    raw_meta = json.loads(doc_d.get("metadata_json") or "{}")
+    temporal_ctx = dict(raw_meta.get("temporal_context") or {})
+    pt = parse_text_or_email(text_content.encode("utf-8"), ext=".txt")
+    eff_date = str(pt.document_date_iso or doc_d.get("effective_date") or proj.get("simulated_date") or utc_now_iso()[:10])
+    if pt.prompt_date_iso and "prompt_date" not in temporal_ctx:
+        temporal_ctx["prompt_date"] = pt.prompt_date_iso
+    if pt.message_dates_iso:
+        temporal_ctx["message_dates"] = pt.message_dates_iso
+        temporal_ctx["is_multi_day_log"] = bool(pt.is_multi_day_log)
+    if pt.document_date_iso and str(doc_d.get("effective_date") or "") != pt.document_date_iso:
+        with db.write() as conn:
+            raw_meta["temporal_context"] = temporal_ctx
+            conn.execute(
+                "UPDATE source_documents SET effective_date = ?, metadata_json = ? WHERE id = ?",
+                (eff_date, json.dumps(raw_meta, default=str), document_id),
+            )
+
     d_type = str(doc_d.get("doc_type") or "unstructured_text")
     logical_name = str(doc_d.get("logical_name") or doc_d.get("filename") or f"doc_{document_id}")
     run_id = f"retry_{uuid.uuid4().hex[:10]}"
@@ -2130,132 +2499,59 @@ def reprocess_source_document(
         params_used=ext_res.get("params_used"),
     )
     if not ext_res["ok"]:
-        with db.write() as conn:
-            conn.execute(
-                "UPDATE source_documents SET extraction_status = ? WHERE id = ?",
-                (str(ext_res.get("error_category") or "PENDING_INFERENCE"), document_id),
-            )
-        return {"ok": False, "error": ext_res.get("error_message"), "error_category": ext_res.get("error_category")}
+        err_cat = str(ext_res.get("error_category") or "PENDING_INFERENCE")
+        fail_status = "VALIDATION_FAILED" if "VALIDATION" in err_cat or "SCHEMA" in err_cat else err_cat
+        _update_source_doc_status_and_diagnostics(
+            db,
+            document_id,
+            fail_status,
+            {
+                "model_id": ext_res.get("model_id"),
+                "prompt_version": ext_res.get("prompt_version"),
+                "schema_version": ext_res.get("schema_version"),
+                "inference_mode": ext_res.get("inference_mode"),
+                "retry_count": int(ext_res.get("retry_count", 0)),
+                "error_category": err_cat,
+                "errors": [str(ext_res.get("error_message") or "Re-extraction failed.")],
+                "temporal_context": temporal_ctx,
+            },
+        )
+        return {"ok": False, "error": ext_res.get("error_message"), "error_category": err_cat, "extraction_status": fail_status}
+
+    apply_res = _apply_extracted_events_for_document(
+        db,
+        config=config,
+        model_manager=model_manager,
+        run_id=run_id,
+        project_id=project_id,
+        job_id=None,
+        doc_id=document_id,
+        logical_name=logical_name,
+        d_type=d_type,
+        text_content=text_content,
+        eff_date=eff_date,
+        proj=proj,
+        client=client,
+        active_pv=active_pv,
+        roster=roster,
+        aliases=aliases,
+        allocs=allocs,
+        policy=policy,
+        policy_ver=policy_ver,
+        ext_res=ext_res,
+        temporal_context=temporal_ctx,
+        generate_daily_drafts=generate_daily_drafts,
+        use_cache=use_cache,
+        model_override=model_override,
+        allow_reprocess_existing=True,
+    )
 
     now = utc_now_iso()
-    new_events = 0
-    skipped_dups = 0
-    applied_consents = 0
-    for ev in ext_res["extractor_output"].events:
-        resolved_tid: Optional[int] = None
-        resolved_label = ev.raw_entity_ref
-        if ev.entity_type == "trainee" and ev.raw_entity_ref and ev.raw_entity_ref != "UNKNOWN":
-            im = resolve_trainee_identity(roster=roster, aliases=aliases, email=ev.values.get("sender_email"), name=ev.raw_entity_ref)
-            if im.status == "MATCHED":
-                resolved_tid = im.trainee_id
-                resolved_label = f"{im.trainee_code} {im.matched_name}"
-        sem_record: Optional[Dict[str, Any]] = None
-        if ev.event_type == "WITHDRAWAL_REQUESTED":
-            sem_record = _run_withdrawal_semantic_validation(
-                db,
-                run_id=run_id,
-                project_id=project_id,
-                job_id=None,
-                doc_id=document_id,
-                logical_name=logical_name,
-                d_type=d_type,
-                text_content=text_content,
-                ev=ev,
-                resolved_tid=resolved_tid,
-                resolved_label=resolved_label,
-                roster=roster,
-                model_manager=model_manager,
-                policy_ver=policy_ver,
-                use_cache=use_cache,
-                model_override=model_override,
-            )
-        canon_key_raw = f"{project_id}|{ev.event_type}|{resolved_tid or ev.raw_entity_ref.lower()}|{ev.effective_date}|{ev.supporting_quote[:80].lower()}"
-        canon_key = hashlib.sha256(canon_key_raw.encode("utf-8")).hexdigest()[:32]
-        ev_state = (
-            "UNCONFIRMED" if ev.certainty in {"HYPOTHETICAL", "FUTURE", "RUMOUR", "UNCONFIRMED"}
-            else ("NEEDS_REVIEW" if ev.review_required else "VALIDATED")
-        )
-        updated_existing = False
-        with db.write() as conn:
-            ex = conn.execute("SELECT id, payload_json FROM update_events WHERE canonical_event_key = ?", (canon_key,)).fetchone()
-            if ex:
-                if ev.event_type == "WITHDRAWAL_REQUESTED" and sem_record is not None:
-                    # Allow retry once Ollama is online to update semantic_validation metadata & event state cleanly
-                    conn.execute(
-                        "UPDATE update_events SET payload_json = ?, certainty = ?, event_state = ?, review_required = ? WHERE id = ?",
-                        (json.dumps(ev.values, default=str), ev.certainty, ev_state, 1 if ev.review_required else 0, int(ex["id"])),
-                    )
-                    updated_existing = True
-                else:
-                    skipped_dups += 1
-                    continue
-            else:
-                cur_ev = conn.execute(
-                    """
-                    INSERT INTO update_events (
-                        project_id, run_id, canonical_event_key, event_type, entity_type,
-                        entity_id, raw_entity_ref, effective_at, payload_json, certainty,
-                        event_state, confidence_estimate, review_required, source_document_id, ingested_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        project_id, run_id, canon_key, ev.event_type, ev.entity_type,
-                        str(resolved_tid) if resolved_tid is not None else ev.raw_entity_ref,
-                        ev.raw_entity_ref, ev.effective_date or eff_date, json.dumps(ev.values, default=str),
-                        ev.certainty, ev_state, ev.confidence_estimate, 1 if ev.review_required else 0, document_id, now,
-                    ),
-                )
-                conn.execute(
-                    "INSERT INTO event_evidence (event_id, source_document_id, source_location, supporting_quote, verified_in_source) VALUES (?, ?, ?, ?, 1)",
-                    (int(cur_ev.lastrowid), document_id, ev.source_location, ev.supporting_quote),
-                )
-                new_events += 1
-            if not updated_existing and ev.event_type in {"CONSENT_GIVEN", "CONSENT_REFUSED", "CONSENT_WITHDRAWN", "CONSENT_UNCONFIRMED"} and resolved_tid is not None:
-                sk = str(ev.values.get("skill") or "Additional Track").strip()
-                stable_k = f"track_{sk.lower().replace(' ', '_')}"
-                tr_r = conn.execute("SELECT id FROM training_tracks WHERE project_id = ? AND stable_track_key = ?", (project_id, stable_k)).fetchone()
-                if tr_r:
-                    c_tid = int(tr_r["id"])
-                    c_status = str(ev.values.get("consent_status") or ev.event_type)
-                    idem_c = f"consent:{project_id}:{c_tid}:{resolved_tid}:{c_status}:{ev.effective_date}"
-                    cur_c = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO consent_records (
-                            project_id, trainee_id, training_track_id, status, channel, quote,
-                            source_document_id, effective_at, ingested_at, idempotency_key
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (project_id, resolved_tid, c_tid, c_status, str(ev.values.get("channel") or "whatsapp"), ev.supporting_quote[:250], document_id, ev.values.get("timestamp") or ev.effective_date, now, idem_c),
-                    )
-                    applied_consents += int(cur_c.rowcount > 0)
-        if ev.event_type == "WITHDRAWAL_REQUESTED" and sem_record is not None:
-            _open_withdrawal_review_item(
-                db,
-                project_id=project_id,
-                doc_id=document_id,
-                ev=ev,
-                resolved_tid=resolved_tid,
-                resolved_label=resolved_label,
-                sem_record=sem_record,
-            )
-
     with db.write() as conn:
-        conn.execute("UPDATE source_documents SET extraction_status = 'PARSED' WHERE id = ?", (document_id,))
         conn.execute(
             "UPDATE review_items SET status = 'RESOLVED', resolution_json = ?, resolved_at = ? WHERE project_id = ? AND source_document_id = ? AND category = 'PENDING_INFERENCE' AND status = 'OPEN'",
-            (json.dumps({"action": "RETRY_EXTRACTION", "run_id": run_id, "new_events": new_events}), now, project_id, document_id),
+            (json.dumps({"action": "RETRY_EXTRACTION", "run_id": run_id, "new_events": apply_res["events_created"]}), now, project_id, document_id),
         )
-
-    if d_type == "whatsapp_log" and applied_consents > 0:
-        with db.read() as conn:
-            pend_v = conn.execute(
-                "SELECT id, summary_json FROM plan_versions WHERE project_id = ? AND status IN ('BLOCKED','DRAFT','AWAITING_APPROVAL') AND version_number > 1 ORDER BY version_number DESC LIMIT 1",
-                (project_id,),
-            ).fetchone()
-        if pend_v:
-            from relay.versioning import _refresh_proposed_version
-            ps = json.loads(pend_v["summary_json"] or "{}")
-            _refresh_proposed_version(db, project_id, int(pend_v["id"]), str(ps.get("proposed_payer") or "TRAINEE"), run_id=run_id)
 
     recalculate_project_states(db, project_id, str(proj.get("simulated_date") or eff_date), policy)
     return {
@@ -2263,11 +2559,281 @@ def reprocess_source_document(
         "run_id": run_id,
         "document_id": document_id,
         "filename": logical_name,
+        "effective_date": eff_date,
         "model_id": ext_res["model_id"],
         "inference_mode": ext_res["inference_mode"],
         "cache_hit": bool(ext_res.get("cache_hit")),
-        "new_events": new_events,
-        "duplicate_events_skipped": skipped_dups,
-        "consents_applied": applied_consents,
+        "extraction_status": apply_res["extraction_status"],
+        "processing_diagnostics": apply_res["diagnostics"],
+        "new_events": apply_res["events_created"],
+        "duplicate_events_skipped": apply_res["duplicate_events_skipped"],
+        "events_applied": apply_res["events_applied"],
+        "consents_applied": apply_res["consents_applied"],
+        "consents_deferred": apply_res["consents_deferred"],
+        "vendor_updates_applied": apply_res["vendor_updates_applied"],
+        "plan_change_proposed": apply_res["plan_change_proposed"],
+        "refreshed_plan_versions": apply_res["refreshed_plan_versions"],
+        "reviews_opened": apply_res["reviews_opened"],
+        "drafts_created": apply_res["drafts_created"],
+    }
+
+
+def _reapply_stored_events_for_document(
+    *,
+    db: Database,
+    config: RelayConfig,
+    model_manager: OllamaModelManager,
+    project_id: int,
+    document_id: int,
+    generate_daily_drafts: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Fallback reconciliation using already-persisted update_events when LLM inference is unavailable during recovery."""
+    with db.read() as conn:
+        doc = conn.execute("SELECT * FROM source_documents WHERE id = ? AND project_id = ?", (document_id, project_id)).fetchone()
+        if not doc:
+            return None
+        doc_d = dict(doc)
+        ev_rows = rows_to_dicts(conn.execute(
+            """
+            SELECT ue.*, ee.source_location, ee.supporting_quote
+            FROM update_events ue
+            LEFT JOIN event_evidence ee ON ee.event_id = ue.id
+            WHERE ue.project_id = ? AND ue.source_document_id = ?
+            ORDER BY ue.id ASC
+            """,
+            (project_id, document_id),
+        ).fetchall())
+        if not ev_rows:
+            return None
+        proj = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        client = dict(conn.execute("SELECT * FROM clients WHERE id = ?", (proj["client_id"],)).fetchone())
+        active_pv = (
+            dict(conn.execute("SELECT * FROM plan_versions WHERE id = ?", (proj["active_plan_version_id"],)).fetchone())
+            if proj.get("active_plan_version_id")
+            else None
+        )
+        allocs = (
+            rows_to_dicts(conn.execute(
+                """
+                SELECT va.*, tt.skill, v.vendor_code, v.vendor_name, v.contact_email, vb.batch_code, vb.start_date, vb.end_date, vb.test_day, vb.cert_exam_date
+                FROM vendor_allocations va
+                JOIN training_tracks tt ON tt.id = va.training_track_id
+                JOIN vendors v ON v.id = va.vendor_id
+                JOIN vendor_batches vb ON vb.id = va.vendor_batch_id
+                WHERE va.plan_version_id = ? AND va.allocation_status = 'ACTIVE'
+                """,
+                (active_pv["id"],),
+            ).fetchall())
+            if active_pv
+            else []
+        )
+        roster = rows_to_dicts(conn.execute("SELECT * FROM trainees WHERE project_id = ? ORDER BY trainee_code ASC", (project_id,)).fetchall())
+        aliases = rows_to_dicts(conn.execute("SELECT * FROM trainee_aliases WHERE project_id = ?", (project_id,)).fetchall())
+
+    policy = db.get_active_policy()
+    policy_ver = str(policy.get("version_tag", "v1.0.0-abc-default"))
+    events_out = [
+        ExtractedEventItem(
+            event_type=str(r["event_type"]),
+            entity_type=str(r["entity_type"]),
+            raw_entity_ref=str(r["raw_entity_ref"] or "UNKNOWN"),
+            effective_date=str(r["effective_at"] or doc_d.get("effective_date") or ""),
+            values=json.loads(r.get("payload_json") or "{}"),
+            certainty=str(r["certainty"] or "CONFIRMED"),
+            source_location=str(r.get("source_location") or "stored_event"),
+            supporting_quote=str(r.get("supporting_quote") or ""),
+            confidence_estimate=float(r.get("confidence_estimate") or 0.9),
+            review_required=bool(r.get("review_required")),
+        )
+        for r in ev_rows
+    ]
+    from relay.schemas import ExtractorOutput
+    ext_res = {
+        "ok": True,
+        "agent_name": "StoredEventReconciler",
+        "agent_version": "1.0.0",
+        "model_id": "stored-events",
+        "prompt_version": "stored",
+        "schema_version": "1.0",
+        "inference_mode": "deterministic_recovery",
+        "extractor_output": ExtractorOutput(events=events_out),
+        "warnings": ["Reconciled from stored update_events because live inference was unavailable."],
+    }
+    raw_meta = json.loads(doc_d.get("metadata_json") or "{}")
+    run_id = f"rec_{uuid.uuid4().hex[:10]}"
+    apply_res = _apply_extracted_events_for_document(
+        db,
+        config=config,
+        model_manager=model_manager,
+        run_id=run_id,
+        project_id=project_id,
+        job_id=None,
+        doc_id=document_id,
+        logical_name=str(doc_d.get("logical_name") or doc_d.get("filename") or f"doc_{document_id}"),
+        d_type=str(doc_d.get("doc_type") or "unstructured_text"),
+        text_content=str(doc_d.get("content_text") or ""),
+        eff_date=str(doc_d.get("effective_date") or proj.get("simulated_date") or ""),
+        proj=proj,
+        client=client,
+        active_pv=active_pv,
+        roster=roster,
+        aliases=aliases,
+        allocs=allocs,
+        policy=policy,
+        policy_ver=policy_ver,
+        ext_res=ext_res,
+        temporal_context=dict(raw_meta.get("temporal_context") or {}),
+        generate_daily_drafts=generate_daily_drafts,
+        allow_reprocess_existing=True,
+    )
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "document_id": document_id,
+        "filename": doc_d.get("logical_name") or doc_d.get("filename"),
+        "extraction_status": apply_res["extraction_status"],
+        "processing_diagnostics": apply_res["diagnostics"],
+        "events_applied": apply_res["events_applied"],
+        "consents_applied": apply_res["consents_applied"],
+        "consents_deferred": apply_res["consents_deferred"],
+        "vendor_updates_applied": apply_res["vendor_updates_applied"],
+        "plan_change_proposed": apply_res["plan_change_proposed"],
+        "reconciled_from_stored_events": True,
+    }
+
+
+def recover_project_documents(
+    *,
+    db: Database,
+    config: RelayConfig,
+    model_manager: OllamaModelManager,
+    project_id: int,
+    use_cache: bool = False,
+    model_override: Optional[str] = None,
+    generate_daily_drafts: bool = True,
+    progress_callback: Optional[Callable[[str, int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Safely recover unapplied/failed/PARSED unstructured documents and deferred consents without wiping the DB
+    or altering resolved Human Review decisions.
+    """
+    def _emit(stage: str, pct: int, detail: str) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(stage, pct, detail)
+            except Exception:
+                pass
+
+    _emit("scanning_documents", 10, "Scanning ingested documents for unapplied changes or pending inference")
+    with db.read() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            return {"ok": False, "error": f"Project #{project_id} not found."}
+        proj_d = dict(proj)
+        candidates = rows_to_dicts(conn.execute(
+            """
+            SELECT sd.*
+            FROM source_documents sd
+            WHERE sd.project_id = ?
+              AND sd.is_duplicate = 0
+              AND sd.doc_type NOT IN (
+                  'attendance_csv', 'test_results_csv', 'retest_results_csv',
+                  'project_brief', 'client_brief', 'clarification_reply', 'client_clarification',
+                  'roster_csv', 'vendor_csv', 'vendors_csv', 'vendor_batches_csv', 'generic_csv',
+                  'policy_doc', 'reference_doc', 'pdf_document', 'image_document'
+              )
+              AND (
+                  sd.extraction_status IN (
+                      'PARSED', 'NO_ACTIONABLE_EVENTS', 'PENDING_INFERENCE',
+                      'OUTPUT_TRUNCATED', 'FAILED', 'VALIDATION_FAILED', 'PLAN_REVISION_FAILED',
+                      'OLLAMA_OFFLINE', 'MODEL_NOT_INSTALLED', 'MODEL_TIMEOUT', 'OUT_OF_MEMORY', 'BUDGET_EXHAUSTED'
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM update_events ue
+                      WHERE ue.source_document_id = sd.id
+                        AND ue.event_type IN (
+                            'CLIENT_REQUIREMENTS_CHANGED', 'VENDOR_AVAILABILITY_CHANGED',
+                            'CONSENT_GIVEN', 'CONSENT_REFUSED', 'CONSENT_WITHDRAWN', 'CONSENT_UNCONFIRMED'
+                        )
+                        AND sd.extraction_status NOT IN ('PLAN_REVISION_GENERATED', 'EXTRACTED_APPLIED')
+                  )
+              )
+            ORDER BY COALESCE(sd.effective_date, '') ASC,
+                     CASE sd.doc_type WHEN 'client_email' THEN 0 WHEN 'vendor_email' THEN 1 ELSE 2 END ASC,
+                     sd.id ASC
+            """,
+            (project_id,),
+        ).fetchall())
+
+    recovered_docs: List[Dict[str, Any]] = []
+    failed_docs: List[Dict[str, Any]] = []
+    proposed_plans: List[Dict[str, Any]] = []
+    total = max(1, len(candidates))
+
+    for idx, doc in enumerate(candidates, start=1):
+        did = int(doc["id"])
+        lname = str(doc.get("logical_name") or doc.get("filename") or f"doc_{did}")
+        _emit("recovering_document", 15 + int((idx - 1) * 70 / total), f"Recovering {idx}/{len(candidates)}: {lname}")
+        if not str(doc.get("content_text") or "").strip():
+            stored_res = _reapply_stored_events_for_document(
+                db=db, config=config, model_manager=model_manager, project_id=project_id, document_id=did, generate_daily_drafts=generate_daily_drafts
+            )
+            if stored_res:
+                recovered_docs.append(stored_res)
+                if stored_res.get("plan_change_proposed"):
+                    proposed_plans.append(stored_res["plan_change_proposed"])
+            continue
+
+        res = reprocess_source_document(
+            db=db,
+            config=config,
+            model_manager=model_manager,
+            project_id=project_id,
+            document_id=did,
+            use_cache=use_cache,
+            model_override=model_override,
+            generate_daily_drafts=generate_daily_drafts,
+        )
+        if not res.get("ok"):
+            stored_res = _reapply_stored_events_for_document(
+                db=db, config=config, model_manager=model_manager, project_id=project_id, document_id=did, generate_daily_drafts=generate_daily_drafts
+            )
+            if stored_res and stored_res.get("ok"):
+                recovered_docs.append(stored_res)
+                if stored_res.get("plan_change_proposed"):
+                    proposed_plans.append(stored_res["plan_change_proposed"])
+            else:
+                failed_docs.append({"document_id": did, "filename": lname, "error": res.get("error"), "error_category": res.get("error_category")})
+        else:
+            recovered_docs.append(res)
+            if res.get("plan_change_proposed"):
+                proposed_plans.append(res["plan_change_proposed"])
+
+    # Also reconcile any pending_consents whose track now exists on active/proposed plans
+    _emit("reconciling_consents", 90, "Reconciling deferred consents and recalculating project states")
+    consents_reconciled = 0
+    with db.read() as conn:
+        has_pc = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_consents'").fetchone() is not None
+        open_skills = (
+            [r["skill"] for r in conn.execute("SELECT DISTINCT tt.skill FROM training_tracks tt WHERE tt.project_id = ?", (project_id,)).fetchall()]
+            if has_pc
+            else []
+        )
+    for sk in open_skills:
+        rc = reconcile_pending_consents_for_track(db, project_id=project_id, skill=str(sk))
+        consents_reconciled += int(rc.get("reconciled", 0))
+
+    policy = db.get_active_policy()
+    recalc = recalculate_project_states(db, project_id, str(proj_d.get("simulated_date") or utc_now_iso()[:10]), policy)
+    return {
+        "ok": len(failed_docs) == 0,
+        "project_id": project_id,
+        "documents_scanned": len(candidates),
+        "documents_recovered": len(recovered_docs),
+        "documents_failed": len(failed_docs),
+        "consents_reconciled": consents_reconciled,
+        "transitions_applied": recalc.get("transitions_applied", 0),
+        "proposed_plans": proposed_plans,
+        "recovered": recovered_docs,
+        "failed": failed_docs,
     }
 

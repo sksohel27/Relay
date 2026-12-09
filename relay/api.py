@@ -48,6 +48,7 @@ from relay.ledger import (
 from relay.orchestrator import RelayOrchestrator
 from relay.runner import (
     recalculate_project_states,
+    recover_project_documents,
     reprocess_source_document,
     run_daily_batch,
 )
@@ -435,7 +436,21 @@ class RelayRouter:
                         n_params = 0
                     res = work_fn(_progress_cb) if n_params >= 1 else work_fn()
                 ok_res = res.get("ok", True) if isinstance(res, dict) else True
-                final_status = "COMPLETED" if ok_res else "FAILED_PERMANENT"
+                err_cat = str(res.get("error_category") or "") if (isinstance(res, dict) and not ok_res) else None
+                retryable_cats = {
+                    "OLLAMA_OFFLINE",
+                    "MODEL_TIMEOUT",
+                    "OUT_OF_MEMORY",
+                    "BUDGET_EXHAUSTED",
+                    "MODEL_ERROR",
+                    "RATE_LIMITED",
+                }
+                if ok_res:
+                    final_status = "COMPLETED"
+                elif err_cat in retryable_cats:
+                    final_status = "FAILED_RETRYABLE"
+                else:
+                    final_status = "FAILED_PERMANENT"
                 err_msg = None if ok_res else str(res.get("error") or res.get("message") or "Job returned ok=false")
                 final_stage = "completed" if ok_res else "failed"
                 if progress_state.get("stage") and progress_state["stage"] not in completed_stages:
@@ -458,13 +473,14 @@ class RelayRouter:
                         """
                         UPDATE processing_jobs
                         SET status = ?, progress_pct = 100, current_step = ?, result_json = ?,
-                            error_message = ?, updated_at = ?
+                            error_category = ?, error_message = ?, updated_at = ?
                         WHERE id = ?
                         """,
                         (
                             final_status,
                             "Completed" if ok_res else "Failed",
                             json.dumps(stored_payload, ensure_ascii=False, default=str),
+                            err_cat,
                             err_msg,
                             utc_now_iso(),
                             job_id,
@@ -1197,12 +1213,25 @@ class RelayRouter:
 
                 if method == "GET" and sub == "/documents":
                     with self.db.read() as conn:
+                        sd_cols = {r[1] for r in conn.execute("PRAGMA table_info(source_documents)").fetchall()}
+                        diag_sel = ", processing_diagnostics_json, last_processed_at" if "processing_diagnostics_json" in sd_cols and "last_processed_at" in sd_cols else ""
                         docs = rows_to_dicts(conn.execute(
-                            "SELECT id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, effective_date, batch_code, day_label, is_duplicate, duplicate_of_id, extraction_status, metadata_json, ingested_at FROM source_documents WHERE project_id = ? ORDER BY id DESC LIMIT 200",
+                            f"SELECT id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, effective_date, batch_code, day_label, is_duplicate, duplicate_of_id, extraction_status, metadata_json, ingested_at{diag_sel} FROM source_documents WHERE project_id = ? ORDER BY id DESC LIMIT 200",
                             (pid,),
                         ).fetchall())
                         for d in docs:
-                            d["metadata"] = json.loads(d.pop("metadata_json") or "{}")
+                            meta = json.loads(d.pop("metadata_json") or "{}")
+                            d["metadata"] = meta
+                            raw_diag = d.pop("processing_diagnostics_json", None)
+                            if raw_diag:
+                                try:
+                                    d["processing_diagnostics"] = json.loads(raw_diag)
+                                except Exception:
+                                    d["processing_diagnostics"] = {}
+                            else:
+                                d["processing_diagnostics"] = meta.get("processing_diagnostics") or {}
+                            if "last_processed_at" not in d:
+                                d["last_processed_at"] = meta.get("last_processed_at")
                     return 200, {"ok": True, "data": docs}, "application/json"
 
                 if method == "GET" and sub == "/plans":
@@ -1309,6 +1338,38 @@ class RelayRouter:
                         reason=_parse_optional_str(body, "reason", "", max_len=1000),
                         reviewer_name=_parse_optional_str(body, "reviewer_name", "Coordinator", max_len=120) or "Coordinator",
                         reviewer_role=_parse_optional_str(body, "reviewer_role", "COORDINATOR", max_len=40).upper() or "COORDINATOR",
+                    )
+                    return (200 if res.get("ok") else 400), res, "application/json"
+
+                if method == "POST" and sub == "/documents/recover":
+                    use_cache = _parse_strict_bool(body, "use_cache", False)
+                    model_ov = _parse_optional_str(body, "model_override", "", max_len=160) or None
+                    if is_async:
+                        p_hash = _compute_payload_hash({"project_id": pid, "op": "recover_docs", "use_cache": use_cache, "model_override": model_ov})
+                        code, payload = self._submit_async_job(
+                            project_id=pid,
+                            job_type="DOC_RECOVERY",
+                            step_label="recover unapplied documents",
+                            idempotency_key=idem_key,
+                            payload_hash=p_hash,
+                            work_fn=lambda cb: recover_project_documents(
+                                db=self.db,
+                                config=self.config,
+                                model_manager=self.mm,
+                                project_id=pid,
+                                use_cache=use_cache,
+                                model_override=model_ov,
+                                progress_callback=cb,
+                            ),
+                        )
+                        return code, payload, "application/json"
+                    res = recover_project_documents(
+                        db=self.db,
+                        config=self.config,
+                        model_manager=self.mm,
+                        project_id=pid,
+                        use_cache=use_cache,
+                        model_override=model_ov,
                     )
                     return (200 if res.get("ok") else 400), res, "application/json"
 

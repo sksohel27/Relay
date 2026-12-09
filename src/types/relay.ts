@@ -983,6 +983,8 @@ export function stageToneClass(stage: string): string {
     case 'HUMAN_VERIFIED':
     case 'CONFIRMED':
     case 'RESOLVED':
+    case 'EXTRACTED_APPLIED':
+    case 'PLAN_REVISION_GENERATED':
       return 'text-[#16843A]';
     case 'AT_RISK':
     case 'PENDING':
@@ -1006,6 +1008,8 @@ export function stageToneClass(stage: string): string {
     case 'UNKNOWN':
     case 'AMBIGUOUS':
     case 'UNCONFIRMED':
+    case 'NEEDS_REVIEW':
+    case 'NO_ACTIONABLE_EVENTS':
     case 'MEDIUM':
     case 'HIGH':
     case 'OPEN':
@@ -1017,6 +1021,13 @@ export function stageToneClass(stage: string): string {
     case 'FAILED_RETRYABLE':
     case 'OUTPUT_TRUNCATED':
     case 'PENDING_INFERENCE':
+    case 'VALIDATION_FAILED':
+    case 'PLAN_REVISION_FAILED':
+    case 'OLLAMA_OFFLINE':
+    case 'MODEL_NOT_INSTALLED':
+    case 'MODEL_TIMEOUT':
+    case 'OUT_OF_MEMORY':
+    case 'BUDGET_EXHAUSTED':
     case 'NOT_CLEARED':
     case 'FAILED':
     case 'FAIL':

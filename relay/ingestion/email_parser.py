@@ -41,6 +41,9 @@ class ParsedTextDocument:
     is_reply: bool = False
     is_gmail_export: bool = False
     subject: Optional[str] = None
+    prompt_date_iso: Optional[str] = None
+    message_dates_iso: List[str] = field(default_factory=list)
+    is_multi_day_log: bool = False
     authoritative_text: str = ""
     body_text: str = ""
     quoted_history_text: str = ""
@@ -174,8 +177,31 @@ def _parse_email_date(raw_date: str) -> Optional[str]:
     return None
 
 
+_PROMPT_DATE_REF_RE = re.compile(
+    r"(?:replies?\s+to\b.*\bmessage\s+of|reply\s+to\b.*\bof|in\s+response\s+to\b.*\bof|sent\s+on|message\s+dated)\s+"
+    r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w*,?\s+)?(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\s+(\d{4}))?\b",
+    re.I,
+)
+
+
+def _parse_prompt_date_ref(text: str, default_year: int = 2026) -> Optional[str]:
+    """Extract referenced prompt/original message date (e.g., 'replies to Neha's message of Wed 18 Nov') without mistaking it for the log's operational date."""
+    first = (text.splitlines()[0] if text else "").strip()
+    m = _PROMPT_DATE_REF_RE.search(first)
+    if not m:
+        return None
+    yr = m.group(3) or str(default_year)
+    try:
+        return datetime.strptime(f"{m.group(1)} {m.group(2)} {yr}", "%d %b %Y").date().isoformat()
+    except ValueError:
+        return None
+
+
 def _parse_note_date(text: str, default_year: int = 2026) -> Optional[str]:
     first = (text.splitlines()[0] if text else "").strip()
+    if _PROMPT_DATE_REF_RE.search(first):
+        # First line cites a prior prompt timestamp (e.g., WhatsApp log referencing coordinator prompt date)
+        return None
     m = re.search(r"\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\s+(\d{4}))?\b", first, re.I)
     if m:
         yr = m.group(3) or str(default_year)
@@ -303,6 +329,12 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
     elif re.search(r"^Subject:\s*Fwd?:", raw_text, flags=re.I | re.M):
         is_forwarded = True
 
+    prompt_date_iso = _parse_prompt_date_ref(raw_text, default_year=default_year)
+    wa_entries = parse_whatsapp_lines(raw_text)
+    message_dates_iso = sorted({str(e["date_iso"]) for e in wa_entries if e.get("date_iso")})
+    is_multi_day_log = len(message_dates_iso) > 1
+    if not doc_date and message_dates_iso:
+        doc_date = max(message_dates_iso)
     if not doc_date:
         doc_date = _parse_note_date(raw_text, default_year=default_year)
 
@@ -345,6 +377,9 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
         is_reply=is_reply,
         is_gmail_export=is_gmail_export,
         subject=subject,
+        prompt_date_iso=prompt_date_iso,
+        message_dates_iso=message_dates_iso,
+        is_multi_day_log=is_multi_day_log,
         authoritative_text=authoritative_text,
         body_text=body_text,
         quoted_history_text=quoted_history_text,

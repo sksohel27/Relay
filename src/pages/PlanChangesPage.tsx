@@ -394,6 +394,7 @@ export function PlanChangesPage({ projectId, reviewer, onRefreshGlobal, onNotify
               <span className="text-[#C62828]">REFUSED: {consents.counts.CONSENT_REFUSED || 0}</span>
               <span className="text-[#B45309]">QUESTION: {consents.counts.UNCONFIRMED_QUESTION || 0}</span>
               <span className="text-[#B45309]">UNDECIDED: {consents.counts.UNDECIDED || 0}</span>
+              <span className="text-[#B45309]">CONDITIONAL: {consents.counts.CONDITIONAL || 0}</span>
               <span className="text-[#666666]">PENDING: {consents.counts.PENDING || 0}</span>
             </div>
           )}

@@ -718,6 +718,8 @@ class RelayOrchestrator:
             "missing_fields": p_out.missing_fields,
             "contradictions": p_out.contradictions,
             "client_questions": p_out.client_questions,
+            "attribute_recovery_applied": bool(plan_res.get("attribute_recovery_applied")),
+            "attribute_recovery_failures": plan_res.get("attribute_recovery_failures", []),
         }
         chash = compute_content_hash({
             "project_id": project_id,
@@ -767,6 +769,8 @@ class RelayOrchestrator:
                 "completeness_diagnostics": plan_res.get("completeness_diagnostics", {}),
                 "merge_decisions": plan_res.get("merge_decisions", []),
                 "temporal_conflicts": plan_res.get("temporal_conflicts", []),
+                "attribute_recovery_applied": bool(plan_res.get("attribute_recovery_applied")),
+                "attribute_recovery_failures": plan_res.get("attribute_recovery_failures", []),
             }
             summary["diagnostics"] = diag_payload
 
@@ -1092,6 +1096,37 @@ class RelayOrchestrator:
                 (project_id,),
             ).fetchall())
 
+        for idx_rf, rf in enumerate(plan_res.get("attribute_recovery_failures") or []):
+            rf_sk = str(rf.get("skill") or "track")
+            rf_at = str(rf.get("attribute") or "attribute")
+            open_review_item(
+                self.db,
+                project_id=project_id,
+                category="UNCERTAIN_EVENT",
+                severity="HIGH",
+                title=f"Unverified {rf_sk} {rf_at} evidence in Plan v{v_num}",
+                description=str(rf.get("reason") or f"Attribute {rf_at} for {rf_sk} could not be grounded in source text."),
+                entity_type="plan_version",
+                entity_id=str(pv_id),
+                source_document_id=doc_id,
+                idempotency_key=f"attr_rec:{doc_id}:{pv_id}:{idx_rf}",
+            )
+        for idx_ct, c_msg in enumerate(p_out.contradictions or []):
+            low_cm = str(c_msg).lower()
+            if "conflict" in low_cm or "contradict" in low_cm:
+                open_review_item(
+                    self.db,
+                    project_id=project_id,
+                    category="CONFLICTING_RECORD",
+                    severity="HIGH",
+                    title=f"Conflicting evidence detected in Plan v{v_num}",
+                    description=str(c_msg),
+                    entity_type="plan_version",
+                    entity_id=str(pv_id),
+                    source_document_id=doc_id,
+                    idempotency_key=f"plan_conflict:{doc_id}:{pv_id}:{idx_ct}",
+                )
+
         record_rule_evaluations(self.db, run_id=run_id, project_id=project_id, plan_version_id=pv_id, results=rules)
 
         # Record FORECAST ledger lines (NOT incurred! Enrolment fees are charged ONLY on approval & activation!)
@@ -1243,6 +1278,8 @@ class RelayOrchestrator:
             "token_telemetry": plan_res.get("token_telemetry") or (plan_res.get("confidence_indicators") or {}).get("token_telemetry", {}),
             "input_overflow_warning": plan_res.get("input_overflow_warning"),
             "cache_hit": bool(plan_res.get("cache_hit", False)),
+            "attribute_recovery_applied": bool(plan_res.get("attribute_recovery_applied")),
+            "attribute_recovery_failures": plan_res.get("attribute_recovery_failures", []),
         }
 
     def reextract_brief_plan(
@@ -2115,9 +2152,9 @@ class RelayOrchestrator:
             for r in raw_qs:
                 findings.append({"severity": "LOW", "code": "RAW_CLARIFICATION_KEY", "detail": f"Project #{r['project_id']} clarification #{r['id']} has empty/raw question for '{r['field_key']}'."})
 
-            # 4. Check failed / truncated documents still awaiting retry
+            # 4. Check failed / truncated / unapplied documents still awaiting recovery or retry
             failed_docs = rows_to_dicts(conn.execute(
-                "SELECT id, project_id, logical_name, extraction_status FROM source_documents WHERE extraction_status IN ('PENDING_INFERENCE','OUTPUT_TRUNCATED','FAILED')"
+                "SELECT id, project_id, logical_name, extraction_status FROM source_documents WHERE extraction_status IN ('PENDING_INFERENCE','OUTPUT_TRUNCATED','FAILED','VALIDATION_FAILED','PLAN_REVISION_FAILED','NO_ACTIONABLE_EVENTS','OLLAMA_OFFLINE','MODEL_NOT_INSTALLED','MODEL_TIMEOUT','OUT_OF_MEMORY','BUDGET_EXHAUSTED')"
             ).fetchall())
             for r in failed_docs:
                 findings.append({"severity": "MEDIUM", "code": "UNEXTRACTED_DOCUMENT", "detail": f"Project #{r['project_id']} doc #{r['id']} '{r['logical_name']}' status={r['extraction_status']}."})

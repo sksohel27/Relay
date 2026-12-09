@@ -132,7 +132,9 @@ def classify_document(filename: str, text_preview: str, mime_type: str) -> Tuple
         return "docx_document", None, None
 
     # Text / Email / Markdown classification by structure & content
-    if "whatsapp" in low_text[:180] or re.search(r"\[\d{1,2}/\d{1,2}/\d{2,4},\s*\d{1,2}:\d{2}\]", text_preview[:500]):
+    has_wa_timestamps = bool(re.search(r"\[\d{1,2}/\d{1,2}/\d{2,4},\s*\d{1,2}:\d{2}\]", text_preview[:800]))
+    is_coord_note_header = "coordinator" in low_name or bool(re.match(r"^(mon|tue|wed|thu|fri|sat|sun)\s+\d{1,2}\s+\w+", low_text.strip()))
+    if has_wa_timestamps or ("whatsapp" in low_text[:180] and not is_coord_note_header):
         return "whatsapp_log", None, None
     if "brief" in low_name:
         return "client_brief", None, None
@@ -144,7 +146,7 @@ def classify_document(filename: str, text_preview: str, mime_type: str) -> Tuple
         if "trainee" in low_name or any(k in low_text for k in ("remove my name", "not allowed in", "my attendance")):
             return "trainee_email", None, None
         return "email", None, None
-    if "coordinator" in low_name or re.match(r"^(mon|tue|wed|thu|fri|sat|sun)\s+\d{1,2}\s+\w+", low_text.strip()):
+    if is_coord_note_header:
         return "coordinator_note", None, None
     if "payer" in low_name and low_name.endswith(".md"):
         return "policy_doc", None, None

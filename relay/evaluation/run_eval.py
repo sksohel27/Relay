@@ -30,7 +30,7 @@ if str(ROOT) not in sys.path:
 from relay.agents.drafter import run_drafter_agent
 from relay.agents.extractor import _classify_consent_message, run_extractor_agent
 from relay.agents.llm import invoke_and_validate, verify_quote_in_source
-from relay.agents.planner import run_planner_agent
+from relay.agents.planner import run_planner_agent, validate_planner_semantic_evidence
 from relay.config import RelayConfig
 from relay.database import Database, utc_now_iso
 from relay.ingestion.classifier import validate_upload_bytes
@@ -1325,6 +1325,261 @@ def run_evaluation_suite(
     return report
 
 
+def evaluate_live_planner_semantic_case(
+    case_spec: Dict[str, Any],
+    res: Dict[str, Any],
+    source_text: str,
+    *,
+    known_skills: List[str],
+    known_vendors: List[str],
+    known_cities: List[str],
+    default_year: int = 2027,
+) -> Dict[str, Any]:
+    """Verify semantic correctness of Planner output beyond bare ok=True."""
+    failures: List[str] = []
+    checks_total = 1
+    checks_passed = 0
+
+    if not isinstance(res, dict) or not res.get("ok") or res.get("planner_output") is None:
+        return {
+            "semantic_ok": False,
+            "checks_passed": 0,
+            "checks_total": 1,
+            "semantic_failures": [f"Planner returned ok=False: {res.get('error_category')}: {res.get('error_message')}"],
+        }
+    checks_passed += 1
+    po = res["planner_output"]
+
+    # 1. Whole-output semantic evidence grounding check
+    checks_total += 1
+    src_map = {1: source_text}
+    for k_doc, txt_doc in (case_spec.get("prior_source_texts") or {}).items():
+        src_map[int(k_doc)] = str(txt_doc)
+    ev_hard, _ = validate_planner_semantic_evidence(
+        po,
+        source_text,
+        known_skills=known_skills,
+        known_vendors=known_vendors,
+        known_cities=known_cities,
+        default_year=default_year,
+        source_texts_by_doc_id=src_map,
+        current_doc_id=1,
+        client_name=(po.client_name.value if po.client_name and po.client_name.value else None),
+    )
+    if ev_hard:
+        failures.append(f"Semantic evidence errors: {'; '.join(ev_hard[:3])}")
+    else:
+        checks_passed += 1
+
+    # 2. Expected scalar fields (value, extraction_status, quote)
+    for fk, exp in (case_spec.get("expected_fields") or {}).items():
+        ef = getattr(po, fk, None)
+        checks_total += 1
+        if ef is None:
+            failures.append(f"Missing scalar field '{fk}'")
+            continue
+        ok_f = True
+        if "value" in exp and ef.value != exp["value"]:
+            ok_f = False
+            failures.append(f"Field '{fk}' expected value={exp['value']!r}, got {ef.value!r}")
+        if "extraction_status" in exp and ef.extraction_status != exp["extraction_status"]:
+            ok_f = False
+            failures.append(f"Field '{fk}' expected status={exp['extraction_status']!r}, got {ef.extraction_status!r}")
+        if "status_in" in exp and ef.extraction_status not in exp["status_in"]:
+            ok_f = False
+            failures.append(f"Field '{fk}' expected status in {exp['status_in']}, got {ef.extraction_status!r}")
+        if exp.get("require_quote") and (not ef.supporting_quote or not verify_quote_in_source(ef.supporting_quote, source_text)):
+            ok_f = False
+            failures.append(f"Field '{fk}' missing verbatim supporting_quote in source")
+        if ok_f:
+            checks_passed += 1
+
+    # 3. Expected tracks (required, payer, certification tri-state & scope, quotes)
+    tracks_by_sk = {str(t.skill).casefold(): t for t in (po.tracks or []) if getattr(t, "skill", None)}
+    for exp_t in (case_spec.get("expected_tracks") or []):
+        sk = str(exp_t["skill"])
+        t_obj = tracks_by_sk.get(sk.casefold())
+        checks_total += 1
+        if t_obj is None:
+            failures.append(f"Missing expected track '{sk}'")
+            continue
+        ok_t = True
+        for attr_name in ("required", "payer", "payer_status", "certification_required", "certification_status", "certification_scope"):
+            if attr_name in exp_t and getattr(t_obj, attr_name, None) != exp_t[attr_name]:
+                ok_t = False
+                failures.append(
+                    f"Track '{sk}' expected {attr_name}={exp_t[attr_name]!r}, got {getattr(t_obj, attr_name, None)!r}"
+                )
+        if "status_in" in exp_t and t_obj.certification_status not in exp_t["status_in"]:
+            ok_t = False
+            failures.append(f"Track '{sk}' expected cert_status in {exp_t['status_in']}, got {t_obj.certification_status!r}")
+        ev_map = t_obj.evidence_by_attribute if isinstance(getattr(t_obj, "evidence_by_attribute", None), dict) else {}
+        if exp_t.get("require_cert_quote"):
+            cq = str(ev_map.get("certification") or "").strip()
+            if not cq or not verify_quote_in_source(cq, source_text):
+                ok_t = False
+                failures.append(f"Track '{sk}' missing verbatim certification_quote in source")
+        if ok_t:
+            checks_passed += 1
+
+    # 4. Clarification questions expectations
+    q_keys = {str(q.field_key).casefold() for q in (po.clarification_questions or [])}
+    clar_spec = case_spec.get("expected_clarifications") or {}
+    for req_k in (clar_spec.get("required_keys") or []):
+        checks_total += 1
+        if any(req_k.casefold() in qk for qk in q_keys):
+            checks_passed += 1
+        else:
+            failures.append(f"Missing clarification question matching '{req_k}' (got {sorted(q_keys)})")
+    for forb_k in (clar_spec.get("forbidden_keys") or []):
+        checks_total += 1
+        if any(forb_k.casefold() in qk for qk in q_keys):
+            failures.append(f"Unexpected clarification question '{forb_k}' (got {sorted(q_keys)})")
+        else:
+            checks_passed += 1
+
+    # 5. Contradiction expectation
+    if "expect_contradictions" in case_spec:
+        checks_total += 1
+        has_cont = bool(po.contradictions)
+        if has_cont != bool(case_spec["expect_contradictions"]):
+            failures.append(f"Expected expect_contradictions={case_spec['expect_contradictions']}, got {po.contradictions}")
+        else:
+            checks_passed += 1
+
+    # 6. Reconciliation merge action expectations
+    merge_decs = res.get("merge_decisions") or []
+    for fk_m, exp_act in (case_spec.get("expected_merge_actions") or {}).items():
+        checks_total += 1
+        matched = [d for d in merge_decs if str(d.get("field_key", "")).casefold() == fk_m.casefold()]
+        if matched and matched[-1].get("action") == exp_act:
+            checks_passed += 1
+        else:
+            failures.append(f"Merge decision '{fk_m}' expected action={exp_act!r}, got {matched}")
+
+    return {
+        "semantic_ok": len(failures) == 0,
+        "checks_passed": checks_passed,
+        "checks_total": checks_total,
+        "semantic_failures": failures,
+    }
+
+
+def _live_probe_specs() -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": "LIVE-GEN-01",
+            "text": (
+                "From: Rhea <r@kestrel.example.com>\n\n"
+                "Kestrel needs 16 trainees in Kochi on-site. Computer training required, client pays, no cert. "
+                "Start 2027-01-04, interview 2027-01-14."
+            ),
+            "expected_fields": {
+                "headcount": {"value": 16, "extraction_status": "KNOWN", "require_quote": True},
+                "location": {"value": "Kochi", "extraction_status": "KNOWN", "require_quote": True},
+                "work_mode": {"value": "on_site", "extraction_status": "KNOWN"},
+                "start_date": {"value": "2027-01-04", "extraction_status": "KNOWN", "require_quote": True},
+                "interview_date": {"value": "2027-01-14", "extraction_status": "KNOWN", "require_quote": True},
+            },
+            "expected_tracks": [
+                {
+                    "skill": "Computer",
+                    "required": True,
+                    "payer": "CLIENT",
+                    "payer_status": "KNOWN",
+                    "certification_required": False,
+                    "certification_status": "KNOWN",
+                    "require_cert_quote": True,
+                }
+            ],
+            "expected_clarifications": {"forbidden_keys": ["headcount", "start_date", "payer:Computer", "certification:Computer"]},
+        },
+        {
+            "id": "LIVE-GEN-02",
+            "text": "Banyan FinServe needs around 20 trainees in Surat starting early February. Some may need Business certification.",
+            "expected_fields": {
+                "location": {"value": "Surat", "extraction_status": "KNOWN", "require_quote": True},
+                "headcount": {"status_in": ["UNCONFIRMED", "UNKNOWN"]},
+                "start_date": {"status_in": ["UNCONFIRMED", "UNKNOWN"]},
+            },
+            "expected_tracks": [
+                {
+                    "skill": "Business",
+                    "certification_required": None,
+                    "status_in": ["UNCONFIRMED", "UNKNOWN"],
+                }
+            ],
+            "expected_clarifications": {"required_keys": ["headcount", "certification:Business"]},
+        },
+        {
+            "id": "LIVE-GEN-03",
+            "text": "Cedar MedTech needs 12 trainees in Nagpur. Computer paid by client with cert. Logic not needed. Training starts 2027-04-05.",
+            "expected_fields": {
+                "headcount": {"value": 12, "extraction_status": "KNOWN", "require_quote": True},
+                "location": {"value": "Nagpur", "extraction_status": "KNOWN"},
+                "start_date": {"value": "2027-04-05", "extraction_status": "KNOWN"},
+            },
+            "expected_tracks": [
+                {"skill": "Computer", "required": True, "payer": "CLIENT", "certification_required": True, "certification_status": "KNOWN"},
+                {"skill": "Logic", "required": False},
+            ],
+        },
+        {
+            "id": "LIVE-GEN-04",
+            "text": (
+                "From: Maya <m@meridian.example.com>\n"
+                "Subject: Re: Meridian Training Clarification\n\n"
+                "Computer certification is mandatory for all 14 trainees.\n"
+                "Business certification is not required.\n"
+                "Computer and Business training are mandatory for all 14 trainees.\n"
+                "Logic training is not required.\n"
+                "Meridian will pay for Computer training and certification.\n"
+                "ABC Corp will pay for Business training."
+            ),
+            "prior_source_texts": {99: "Meridian brief in Nagpur, around 14 trainees, start 2027-02-01."},
+            "existing_requirements": {
+                "client_name": {"value": "Meridian", "extraction_status": "KNOWN", "supporting_quote": "Meridian brief", "confidence_estimate": 0.95, "source_document_id": 99},
+                "headcount": {"value": 14, "extraction_status": "UNCONFIRMED", "supporting_quote": "around 14", "confidence_estimate": 0.6, "source_document_id": 99},
+                "start_date": {"value": "2027-02-01", "extraction_status": "KNOWN", "supporting_quote": "start 2027-02-01", "confidence_estimate": 0.95, "source_document_id": 99},
+                "location": {"value": "Nagpur", "extraction_status": "KNOWN", "supporting_quote": "in Nagpur", "confidence_estimate": 0.95, "source_document_id": 99},
+                "_tracks": [
+                    {"skill": "Computer", "required": True, "payer": "UNKNOWN", "payer_status": "UNKNOWN", "certification_required": None, "certification_status": "UNKNOWN"},
+                    {"skill": "Business", "required": True, "payer": "UNKNOWN", "payer_status": "UNKNOWN", "certification_required": None, "certification_status": "UNKNOWN"},
+                    {"skill": "Logic", "required": True, "payer": "UNKNOWN", "payer_status": "UNKNOWN", "certification_required": None, "certification_status": "UNKNOWN"},
+                ],
+            },
+            "expected_fields": {
+                "headcount": {"value": 14, "extraction_status": "KNOWN"},
+                "start_date": {"value": "2027-02-01", "extraction_status": "KNOWN"},
+                "location": {"value": "Nagpur", "extraction_status": "KNOWN"},
+            },
+            "expected_tracks": [
+                {"skill": "Computer", "required": True, "payer": "CLIENT", "certification_required": True, "certification_status": "KNOWN", "certification_scope": "ALL_TRAINEES", "require_cert_quote": True},
+                {"skill": "Business", "required": True, "payer": "ABC", "certification_required": False, "certification_status": "KNOWN", "certification_scope": "NONE", "require_cert_quote": True},
+                {"skill": "Logic", "required": False},
+            ],
+            "expected_merge_actions": {
+                "track:Logic": "REMOVE",
+                "headcount": "CONFIRM",
+                "start_date": "NO_CHANGE",
+            },
+        },
+        {
+            "id": "LIVE-GEN-05",
+            "text": (
+                "Kestrel needs 10 trainees in Kochi. Computer training is mandatory. "
+                "Computer certification is mandatory for all 10 trainees. "
+                "Actually, Computer certification is not required."
+            ),
+            "expected_tracks": [
+                {"skill": "Computer", "required": True, "certification_required": None, "certification_status": "CONFLICTED"},
+            ],
+            "expected_clarifications": {"required_keys": ["certification:Computer"]},
+            "expect_contradictions": True,
+        },
+    ]
+
+
 def run_unseen_generic_benchmark(
     model_manager: Optional[OllamaModelManager] = None,
     include_live_llm: bool = True,
@@ -1723,28 +1978,50 @@ def run_unseen_generic_benchmark(
                 installed = {m["name"] for m in hl.get("installed_models", [])}
                 targets = models or [cfg_live.text_model]
                 live_models_out: List[Dict[str, Any]] = []
+                known_skills_ev = ["Computer", "Business", "Logic"]
+                known_vendors_ev = sorted({str(b.get("vendor_name") or "") for b in catalog if b.get("vendor_name")})
+                known_cities_ev = sorted({str(b.get("city") or "") for b in catalog if b.get("city")} | {"Kochi", "Surat", "Nagpur", "Indore"})
                 for mname in targets:
                     if not mm_live._match_installed(mname, installed):
                         continue
-                    live_probes = [
-                        ("LIVE-GEN-01", "From: Rhea <r@kestrel.example.com>\n\nKestrel needs 16 trainees in Kochi on-site. Computer training required, client pays, no cert. Start 2027-01-04, interview 2027-01-14."),
-                        ("LIVE-GEN-02", "Banyan FinServe needs around 20 trainees in Surat starting early February. Some may need Business certification."),
-                        ("LIVE-GEN-03", "Cedar MedTech needs 12 trainees in Nagpur. Computer paid by client with cert. Logic not needed. Training starts 2027-04-05."),
-                    ]
+                    live_probes = _live_probe_specs()
                     m_rows = []
-                    for lid, txt in live_probes:
+                    for spec in live_probes:
                         t0 = time.perf_counter()
                         res = run_planner_agent(
-                            brief_text=txt, catalog_batches=catalog, reserved_by_batch={}, policy=policy,
-                            model_manager=mm_live, doc_id=1, allow_fallback=False, use_cache=False, default_year=2027, model_override=mname,
+                            brief_text=spec["text"],
+                            catalog_batches=catalog,
+                            reserved_by_batch={},
+                            policy=policy,
+                            model_manager=mm_live,
+                            doc_id=1,
+                            existing_requirements=spec.get("existing_requirements"),
+                            allow_fallback=False,
+                            use_cache=False,
+                            default_year=2027,
+                            model_override=mname,
+                        )
+                        sem = evaluate_live_planner_semantic_case(
+                            spec,
+                            res,
+                            spec["text"],
+                            known_skills=known_skills_ev,
+                            known_vendors=known_vendors_ev,
+                            known_cities=known_cities_ev,
+                            default_year=2027,
                         )
                         tel = res.get("token_telemetry") or {}
                         m_rows.append({
-                            "id": lid,
-                            "ok": bool(res.get("ok")),
+                            "id": spec["id"],
+                            "ok": bool(res.get("ok")) and bool(sem["semantic_ok"]),
+                            "planner_ok": bool(res.get("ok")),
+                            "semantic_ok": bool(sem["semantic_ok"]),
+                            "checks_passed": sem["checks_passed"],
+                            "checks_total": sem["checks_total"],
+                            "semantic_failures": sem["semantic_failures"],
                             "duration_ms": int((time.perf_counter() - t0) * 1000),
                             "token_telemetry": tel,
-                            "error_message": res.get("error_message"),
+                            "error_message": res.get("error_message") or ("; ".join(sem["semantic_failures"][:3]) if sem["semantic_failures"] else None),
                         })
                     live_models_out.append({
                         "model": mname,

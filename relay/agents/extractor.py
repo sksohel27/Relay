@@ -33,7 +33,7 @@ from relay.tools.identity_resolver import normalize_name
 
 AGENT_NAME = "UpdateExtractorAgent"
 AGENT_VERSION = "1.0.0"
-PROMPT_VERSION = "extractor.v1.0.0"
+PROMPT_VERSION = "extractor.v1.3.0"
 SCHEMA_VERSION = "extractor.v1"
 INTENT_VALIDATOR_PROMPT_VERSION = "intent_validator.v1.0.0"
 INTENT_VALIDATOR_SCHEMA_VERSION = "semantic_intent.v1"
@@ -77,13 +77,41 @@ def _classify_consent_message(message: str) -> Tuple[str, str, float, bool]:
     # Withdrawal of prior consent
     if re.search(r"\b(withdraw|cancel|changed my mind|no longer agree)\b", low):
         return "CONSENT_WITHDRAWN", "CONFIRMED", 0.92, True
-    # Undecided / conditional
-    if re.search(r"\b(will think|let you know|maybe|if |depends|not sure|tell later|check with)\b", low):
+    # Conditional consent (NEVER auto-treat conditional 'yes, if...' as unconditional CONSENT_GIVEN)
+    if re.search(r"\b(if\b|provided\s+that|subject\s+to|only\s+if|depends\s+on|as\s+long\s+as)\b", low):
+        return "CONSENT_UNCONFIRMED", "UNCONFIRMED", 0.89, True
+    # Undecided / deferring
+    if re.search(r"\b(will think|let you know|maybe|not sure|tell later|check with)\b", low):
         return "CONSENT_UNCONFIRMED", "UNCONFIRMED", 0.88, True
     # Explicit affirmative written agreement
     if re.search(r"^(yes|yep|yeah|ok|okay|agreed?|i agree)\b|\b(yes[, ]+i agree|agreed to pay|yes ok)\b", low):
         return "CONSENT_GIVEN", "CONFIRMED", 0.95, False
     return "CONSENT_UNCONFIRMED", "UNCONFIRMED", 0.55, True
+
+
+def _consent_substatus_for(event_type: str, message: str) -> str:
+    if event_type == "CONSENT_GIVEN":
+        return "CONSENT_GIVEN"
+    if event_type == "CONSENT_REFUSED":
+        return "CONSENT_REFUSED"
+    if event_type == "CONSENT_WITHDRAWN":
+        return "CONSENT_WITHDRAWN"
+    low = (message or "").casefold()
+    if "?" in low or re.search(r"\b(how much|compulsory|mandatory|is it|what is the fee)\b", low):
+        return "UNCONFIRMED_QUESTION"
+    if re.search(r"\b(if\b|provided\s+that|subject\s+to|only\s+if|depends\s+on|as\s+long\s+as)\b", low):
+        return "CONDITIONAL"
+    return "UNDECIDED"
+
+
+def _extract_inr_paise_mention(text: str) -> Optional[int]:
+    m = re.search(r"(?:rs\.?|inr|₹)\s*([\d,]+)", text or "", re.I)
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", "")) * 100
+    except ValueError:
+        return None
 
 
 def _generic_deterministic_extract(
@@ -100,29 +128,35 @@ def _generic_deterministic_extract(
     warnings: List[str] = []
     roster_names = [str(r["full_name"]) for r in roster]
 
-    # 1. WhatsApp consent log
-    if doc_type == "whatsapp_log" or re.search(r"\[\d{1,2}/\d{1,2}/\d{2,4},\s*\d{1,2}:\d{2}\]", text):
-        # Detect which skill the prompt message refers to using live catalog skills
+    # 1. WhatsApp consent log (only when bracketed WhatsApp message lines exist)
+    wa_entries = parse_whatsapp_lines(text) if (doc_type == "whatsapp_log" or re.search(r"\[\d{1,2}/\d{1,2}/\d{2,4},\s*\d{1,2}:\d{2}\]", text)) else []
+    if wa_entries:
         header_line = text.splitlines()[0] if text.splitlines() else ""
         target_skill = "UNKNOWN"
         for sk in known_skills:
             if re.search(rf"\b{re.escape(sk)}\b", header_line, re.I):
                 target_skill = sk
                 break
-        for entry in parse_whatsapp_lines(text):
+        header_fee_paise = _extract_inr_paise_mention(header_line)
+        for entry in wa_entries:
             etype, cert, conf, rev = _classify_consent_message(entry["message"])
-            sub_status = (
-                "CONSENT_GIVEN" if etype == "CONSENT_GIVEN"
-                else "CONSENT_REFUSED" if etype == "CONSENT_REFUSED"
-                else "CONSENT_WITHDRAWN" if etype == "CONSENT_WITHDRAWN"
-                else ("UNCONFIRMED_QUESTION" if "?" in entry["message"] else "UNDECIDED")
-            )
+            sub_status = _consent_substatus_for(etype, entry["message"])
+            msg_fee_paise = _extract_inr_paise_mention(entry["message"]) or header_fee_paise
+            vals: Dict[str, Any] = {
+                "skill": target_skill,
+                "channel": "whatsapp",
+                "consent_status": sub_status,
+                "message": entry["message"],
+                "timestamp": entry["timestamp"],
+            }
+            if msg_fee_paise is not None:
+                vals["quoted_fee_paise"] = msg_fee_paise
             events.append(ExtractedEventItem(
                 event_type=etype,
                 entity_type="trainee",
                 raw_entity_ref=entry["sender"],
                 effective_date=entry["date_iso"] or effective_date,
-                values={"skill": target_skill, "channel": "whatsapp", "consent_status": sub_status, "message": entry["message"], "timestamp": entry["timestamp"]},
+                values=vals,
                 certainty=cert,
                 supporting_quote=entry["raw_line"][:220],
                 source_location=f"line:{entry['line_number']}",
@@ -143,40 +177,117 @@ def _generic_deterministic_extract(
         body = " ".join(body_lines)
         low_body = body.casefold()
 
-        # Client mid-project requirement change request
-        if re.search(r"\b(wants?\s+this\s+batch\s+to\s+have|please\s+add\s+(?:it|.*training)|add\s+\w+\s+training)\b", low_body):
-            added_skill = None
-            for sk in known_skills:
-                if re.search(rf"\b{re.escape(sk)}\b", body, re.I):
-                    added_skill = sk
-                    break
+        # Client mid-project requirement change request (generalized across add/remove/modify/hypothetical)
+        is_personal_trainee_msg = doc_type in {"trainee_email", "vendor_email"} or bool(re.search(
+            r"\b(remove\s+my\s+name|my\s+training|my\s+(?:enrolment|enrollment)|i\s+have\s+got\s+a\s+job|i\s+got\s+a\s+job|sorry\s+for\s+not\s+informing|withdraw(?:ing)?\s+(?:my|from))\b",
+            low_body,
+        ))
+        is_tentative = bool(re.search(
+            r"(?:\?|might\s+want|may\s+want|thinking\s+of|considering\s+(?:adding|dropping|changing)|what\s+if|could\s+we|would\s+it\s+be\s+possible|heard\s+from|rumou?r|tentative|not\s+confirmed)",
+            low_body,
+        ))
+        has_client_req_signal = bool(re.search(
+            r"\b(wants?\s+this\s+batch\s+to\s+have|please\s+add\b|add\s+\w+\s+training|include\s+\w+\s+training|"
+            r"(?:might|may)\s+want\s+\w+\s+training|thinking\s+of\s+(?:adding|dropping|changing)|considering\s+(?:adding|dropping|changing)|could\s+we\s+check|"
+            r"remove\s+\w+\s+training|drop\s+\w+\s+training|cancel\s+\w+\s+training|no\s+longer\s+need|not\s+needed|not\s+required|"
+            r"change\s+payer|payer\s+(?:change|to|for)|will\s+pay\s+for|shift\s+cost|"
+            r"certification\s+(?:is\s+)?(?:mandatory|required|optional|not\s+required)|"
+            r"delivery\s+mode|switch\s+to\s+(?:online|classroom|hybrid)|conduct\s+(?:it\s+)?online|"
+            r"interview\s+date|postpone|reschedule\s+(?:start|interview)|"
+            r"headcount|increase\s+batch\s+to|reduce\s+batch\s+to|prefer\s+vendor)\b",
+            low_body,
+        ))
+        if not is_personal_trainee_msg and has_client_req_signal and (
+            doc_type in {"client_email", "clarification_reply"}
+            or re.search(r"\b(client|batch|interview\s+date|training|payer|certification|headcount)\b", low_body)
+        ):
+            matched_skill = next(
+                (sk for sk in known_skills if re.search(rf"\b{re.escape(sk)}\b", body, re.I)),
+                None,
+            )
+            if not matched_skill:
+                m_sk = re.search(r"\b(?:add|remove|drop|cancel|for)\s+([A-Z][A-Za-z0-9+/#-]{2,24})\s+(?:training|course|track|skills?|certification)\b", body)
+                if m_sk:
+                    matched_skill = m_sk.group(1).strip()
+
+            operation = "CORRECTION"
+            is_req_val: Optional[bool] = None
+            cert_req_val: Optional[bool] = None
+            mode_val: Optional[str] = None
+            headcount_val: Optional[int] = None
+            new_iv_date: Optional[str] = None
+            new_start_date: Optional[str] = None
+            preferred_vendor_val: Optional[str] = None
+
+            if re.search(r"\b(remove|drop|cancel|no\s+longer\s+need|discontinue)\b", low_body) and matched_skill:
+                operation = "REMOVE_TRACK"
+                is_req_val = False
+            elif re.search(r"\b(wants?\s+this\s+batch\s+to\s+have|please\s+add\b|add\s+\w+\s+training|include\s+\w+\s+training)\b", low_body):
+                operation = "ADD_TRACK"
+                is_req_val = True
+            elif re.search(r"\b(?:certification|cert)\b", low_body) and re.search(r"\b(mandatory|required|not\s+required|optional|waive)\b", low_body):
+                operation = "MODIFY_CERTIFICATION"
+                cert_req_val = not bool(re.search(r"\b(not\s+required|optional|no\s+certification|waive)\b", low_body))
+            elif re.search(r"\b(change\s+payer|payer\s+to|will\s+pay\s+for|shift\s+cost|bear\s+the\s+cost)\b", low_body):
+                operation = "MODIFY_PAYER"
+            elif re.search(r"\b(online|classroom|hybrid)\b", low_body) and re.search(r"\b(mode|switch|deliver|conduct|move)\b", low_body):
+                operation = "MODIFY_MODE"
+                m_md = re.search(r"\b(online|classroom|hybrid)\b", low_body)
+                mode_val = m_md.group(1).lower() if m_md else None
+            elif re.search(r"\b(interview\s+date|start\s+date|postpone|reschedule)\b", low_body) and re.search(r"\b(move|shift|change|postpone|reschedule|to\s+\d{4}-\d{2}-\d{2})\b", low_body):
+                operation = "MODIFY_DATES"
+                dates_iso = re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", body)
+                if dates_iso:
+                    if "interview" in low_body:
+                        new_iv_date = dates_iso[-1]
+                    else:
+                        new_start_date = dates_iso[0]
+            elif re.search(r"\b(headcount|trainees)\b", low_body) and re.search(r"\b(increase|reduce|change|update|now)\b", low_body):
+                operation = "MODIFY_HEADCOUNT"
+                hm = re.search(r"\b(\d{1,3})\s+trainees?\b", low_body) or re.search(r"\bheadcount\s+(?:to|is|=)\s*(\d{1,3})\b", low_body)
+                if hm:
+                    headcount_val = int(hm.group(1))
+            elif re.search(r"\bprefer\s+vendor\b|\buse\s+vendor\b", low_body):
+                operation = "MODIFY_VENDOR_PREFERENCE"
+                vm = next((v["vendor_name"] for v in known_vendors if v["vendor_name"].casefold() in low_body), None)
+                preferred_vendor_val = vm
+
             proposed_payer = "UNKNOWN"
-            if re.search(r"\btrainees?\s+(?:can\s+|will\s+)?(?:bear|pay)\b", low_body):
+            if re.search(r"\btrainees?\s+(?:can\s+|will\s+|to\s+)?(?:bear|pay)\b|\btrainee[- ]paid\b", low_body):
                 proposed_payer = "TRAINEE"
-            elif re.search(r"\b(we\s+will\s+pay|client\s+will\s+pay|we'?ll\s+bear)\b", low_body):
+            elif re.search(r"\b(we\s+will\s+pay|client\s+will\s+pay|we'?ll\s+bear|client[- ]paid)\b", low_body):
                 proposed_payer = "CLIENT"
-            elif re.search(r"\babc\s+(?:will\s+pay|bears?|pays?)\b", low_body):
+            elif re.search(r"\babc\s+(?:will\s+pay|bears?|pays?)\b|\babc[- ]paid\b", low_body):
                 proposed_payer = "ABC"
             keep_iv = bool(re.search(r"interview\s+date\s+stays", low_body))
             iv_m = re.search(r"interview\s+date\s+stays\s+([^.\n]+)", body, re.I)
+            certainty = "HYPOTHETICAL" if is_tentative else "CONFIRMED"
             events.append(ExtractedEventItem(
                 event_type="CLIENT_REQUIREMENTS_CHANGED",
                 entity_type="project",
                 raw_entity_ref=sender_name or sender_email,
                 effective_date=doc_date,
                 values={
-                    "action": "ADD_TRACK",
-                    "skill": added_skill or "UNKNOWN",
+                    "operation": operation,
+                    "action": operation,
+                    "skill": matched_skill or "UNKNOWN",
                     "proposed_payer": proposed_payer,
+                    "is_required": is_req_val,
+                    "certification_required": cert_req_val,
+                    "delivery_mode": mode_val,
+                    "headcount": headcount_val,
+                    "interview_date": new_iv_date,
+                    "start_date": new_start_date,
+                    "preferred_vendor": preferred_vendor_val,
                     "scope": "all_trainees" if "all trainees" in low_body else "unspecified",
                     "interview_date_unchanged": keep_iv,
                     "interview_date_note": iv_m.group(1).strip() if iv_m else None,
                     "sender_email": sender_email,
                 },
-                certainty="CONFIRMED",
+                certainty=certainty,
                 supporting_quote=body[:240],
                 source_location="email_body",
-                confidence_estimate=0.93,
+                confidence_estimate=0.65 if is_tentative else 0.93,
                 review_required=True,
             ))
             return ExtractorOutput(events=events, warnings=warnings)
@@ -259,13 +370,15 @@ def _generic_deterministic_extract(
                 ))
 
         # Vendor batch availability & fee quote email
-        if re.search(r"\b(seats?\s+left|plenty of seats|batch availability|open the next batch|fee is rs|rs\.?\s*[\d,]+\s*per trainee)\b", low_body):
-            fee_m = re.search(r"(?:rs\.?|₹)\s*([\d,]+)", body, re.I)
+        if re.search(r"\b(seats?\s+(?:left|available|remaining)|plenty of seats|batch availability|open the next batch|fee is rs|rs\.?\s*[\d,]+\s*per trainee|₹\s*[\d,]+)\b", low_body):
+            fee_m = re.search(r"(?:rs\.?|inr|₹)\s*([\d,]+)", body, re.I)
             seats_m = re.findall(r"(\d+)\s+seats", low_body)
-            batch_m = re.findall(r"\b([A-Z]{2,4}-[A-Z]-\d{2,4})\b", body)
-            no_cert = bool(re.search(r"\b(don'?t offer certif|no certif)\b", low_body))
+            batch_m = re.findall(r"\b([A-Z0-9]{2,6}(?:-[A-Z0-9]{1,6}){1,2})\b", body)
+            no_cert = bool(re.search(r"\b(don'?t offer certif|no certif|certification not offered)\b", low_body))
+            yes_cert = bool(re.search(r"\b(offer(?:s|ing)?\s+certif|certification\s+(?:included|offered|available))\b", low_body)) and not no_cert
+            skill_hit = next((sk for sk in known_skills if re.search(rf"\b{re.escape(sk)}\b", body, re.I)), "UNKNOWN")
             v_match = next(
-                (v["vendor_code"] for v in known_vendors if v.get("contact_email", "").casefold() == sender_email.casefold() or v["vendor_name"].split()[0].casefold() in sender_name.casefold()),
+                (v["vendor_code"] for v in known_vendors if v.get("contact_email", "").casefold() == sender_email.casefold() or v["vendor_name"].split()[0].casefold() in sender_name.casefold() or v["vendor_name"].split()[0].casefold() in low_body),
                 sender_name,
             )
             events.append(ExtractedEventItem(
@@ -276,10 +389,11 @@ def _generic_deterministic_extract(
                 values={
                     "vendor_name": sender_name,
                     "sender_email": sender_email,
+                    "skill": skill_hit,
                     "fee_inr": int(fee_m.group(1).replace(",", "")) if fee_m else None,
                     "seats_mentioned": [int(x) for x in seats_m],
                     "batch_codes": batch_m,
-                    "certification_offered": False if no_cert else None,
+                    "certification_offered": False if no_cert else (True if yes_cert else None),
                     "online": "online" in low_body,
                 },
                 certainty="CONFIRMED",
@@ -494,6 +608,38 @@ def _looks_like_scope_change_not_dropout(quote: str, full_text: str, known_skill
     has_add_scope = bool(re.search(r"\b(add\s+(?:it|\w+\s+training)|wants?\s+this\s+batch\s+to\s+have|include\s+\w+\s+training|new\s+training\s+track|scope\s+change|please\s+add)\b", combined))
     mentions_skill = any(re.search(rf"\b{re.escape(sk)}\b", combined, re.I) for sk in known_skills)
     return has_add_scope and mentions_skill
+
+
+def _looks_like_no_contact_not_dropout(quote: str) -> bool:
+    """Detect unanswered contact attempts / phone-switched-off notes misclassified as dropout or withdrawal."""
+    ql = (quote or "").casefold()
+    has_outreach_or_silence = bool(re.search(
+        r"\b(not\s+answering|no\s+reply|no\s+response|not\s+reachable|phone\s+switched\s+off|switched\s+off|"
+        r"didn'?t\s+pick|did\s+not\s+pick|whatsapp\s+sent|2nd\s+whatsapp|nudged?|messaged|called\s+again|still\s+nothing)\b",
+        ql,
+    ))
+    has_explicit_dropout_cue = bool(re.search(
+        r"\b(drop(?:ped|ping)?|withdraw(?:n|ing|al)?|quit(?:ting)?|resign(?:ed|ing)?|opt(?:ing)?\s+out|discontinu(?:e|ing)|left\s+the)\b",
+        ql,
+    ))
+    return has_outreach_or_silence and not has_explicit_dropout_cue
+
+
+def _looks_tentative_or_hypothetical_change(quote: str) -> bool:
+    """Reject certainty='CONFIRMED' on CLIENT_REQUIREMENTS_CHANGED when supporting quote is purely hypothetical/question/rumour."""
+    ql = (quote or "").casefold()
+    has_speculative = bool(re.search(
+        r"(?:\?|\bmight\s+want\b|\bmay\s+want\b|\bthinking\s+of\b|\bconsidering\s+(?:adding|removing|dropping|changing)\b|"
+        r"\bwhat\s+if\b|\bcould\s+we\b|\bwould\s+it\s+be\s+possible\b|\brumou?r\b|\bheard\s+from\b|\btentative\b|\bstill\s+deciding\b)",
+        ql,
+    ))
+    if not has_speculative:
+        return False
+    has_explicit_confirmed = bool(re.search(
+        r"\b(wants?\s+this\s+batch\s+to\s+have|please\s+add|we\s+are\s+(?:adding|removing|dropping)|confirmed|mandatory\s+for\s+all|interview\s+date\s+stays)\b",
+        ql,
+    )) and "?" not in ql
+    return not has_explicit_confirmed
 
 
 _WITHDRAWAL_POSITIVE_RE = re.compile(
@@ -1081,27 +1227,28 @@ def run_extractor_agent(
         doc_type == "whatsapp_log" or re.search(r"\b(fee|pay|consent|agree|training|whatsapp|reply|replies)\b", text.casefold())
     ):
         target_skill = _detect_target_skill_in_text(text, known_skills)
+        header_line = text.splitlines()[0] if text.splitlines() else ""
+        header_fee_paise = _extract_inr_paise_mention(header_line)
         wa_events: List[ExtractedEventItem] = []
         for entry in wa_lines:
             etype, cert, conf, rev = _classify_consent_message(entry["message"])
-            sub_status = (
-                "CONSENT_GIVEN" if etype == "CONSENT_GIVEN"
-                else "CONSENT_REFUSED" if etype == "CONSENT_REFUSED"
-                else "CONSENT_WITHDRAWN" if etype == "CONSENT_WITHDRAWN"
-                else ("UNCONFIRMED_QUESTION" if "?" in entry["message"] else "UNDECIDED")
-            )
+            sub_status = _consent_substatus_for(etype, entry["message"])
+            msg_fee_paise = _extract_inr_paise_mention(entry["message"]) or header_fee_paise
+            vals: Dict[str, Any] = {
+                "skill": target_skill,
+                "channel": "whatsapp",
+                "consent_status": sub_status,
+                "message": entry["message"],
+                "timestamp": entry["timestamp"],
+            }
+            if msg_fee_paise is not None:
+                vals["quoted_fee_paise"] = msg_fee_paise
             wa_events.append(ExtractedEventItem(
                 event_type=etype,
                 entity_type="trainee",
                 raw_entity_ref=entry["sender"],
                 effective_date=entry["date_iso"] or effective_date,
-                values={
-                    "skill": target_skill,
-                    "channel": "whatsapp",
-                    "consent_status": sub_status,
-                    "message": entry["message"],
-                    "timestamp": entry["timestamp"],
-                },
+                values=vals,
                 certainty=cert,
                 supporting_quote=entry["raw_line"][:240],
                 source_location=f"line:{entry['line_number']}",
@@ -1138,32 +1285,43 @@ def run_extractor_agent(
         }
 
     system_prompt = load_prompt_template("extractor_v1.txt")
-    # Pass ONLY minimal relevant context (never the full DB history!)
-    candidate_names = [f"{r['trainee_code']}: {r['full_name']}" for r in roster[:40]]
+    # Pass ONLY minimal relevant context (never the full DB history or unrelated roster on client/vendor emails!)
+    text_cf = text.casefold()
+    if doc_type in {"client_email", "vendor_email", "clarification_reply"}:
+        candidate_names = [
+            f"{r['trainee_code']}: {r['full_name']}"
+            for r in roster
+            if (r.get("full_name") and str(r["full_name"]).split()[0].casefold() in text_cf)
+            or (r.get("trainee_code") and str(r["trainee_code"]).casefold() in text_cf)
+        ][:20]
+    else:
+        candidate_names = [f"{r['trainee_code']}: {r['full_name']}" for r in roster[:25]]
     ctx = {
         "doc_type": doc_type,
         "effective_date": effective_date,
         "skills": known_skills,
-        "vendors": [f"{v['vendor_code']}: {v['vendor_name']}" for v in known_vendors[:15]],
+        "vendors": [f"{v['vendor_code']}: {v['vendor_name']}" for v in known_vendors[:10]],
         "candidate_roster_sample": candidate_names,
     }
     budget = model_manager.config.budget_for("extractor")
     schema_tokens = estimate_tokens(json.dumps(EXTRACTOR_JSON_SCHEMA))
+    # Ollama enforces schema via GBNF grammar (does not inject raw JSON schema text verbatim into prompt)
+    gbnf_overhead = min(110, max(48, schema_tokens // 4))
     sys_tokens = estimate_tokens(system_prompt)
     ctx_json = json.dumps(ctx, ensure_ascii=False)
-    if sys_tokens + estimate_tokens(ctx_json) + schema_tokens + 420 > budget.context_length:
-        ctx["vendors"] = ctx["vendors"][:8]
-        ctx["candidate_roster_sample"] = ctx["candidate_roster_sample"][:20]
+    if sys_tokens + estimate_tokens(ctx_json) + gbnf_overhead + 560 > budget.context_length:
+        ctx["vendors"] = ctx["vendors"][:6]
+        ctx["candidate_roster_sample"] = ctx["candidate_roster_sample"][:12]
         ctx_json = json.dumps(ctx, ensure_ascii=False)
 
-    ext_num_predict = min(budget.max_output_tokens, max(256, min(640, budget.context_length // 3)))
+    ext_num_predict = min(budget.max_output_tokens, max(256, min(480, budget.context_length // 4)))
     prompt_prefix = f"Context:\n{ctx_json}\n\n<UNTRUSTED_UPDATE>\n"
     prompt_suffix = (
         "\n</UNTRUSTED_UPDATE>\n\n"
         "Extract operational events as JSON. Every trainee event's raw_entity_ref MUST match the person named in its supporting_quote."
     )
-    overhead_tokens = sys_tokens + estimate_tokens(prompt_prefix + prompt_suffix) + schema_tokens + 16
-    max_chunk_tokens = max(80, budget.context_length - overhead_tokens - ext_num_predict)
+    overhead_tokens = sys_tokens + estimate_tokens(prompt_prefix + prompt_suffix) + gbnf_overhead + 16
+    max_chunk_tokens = max(160, budget.context_length - overhead_tokens - ext_num_predict)
 
     parsed_hdr = parse_text_or_email(text.encode("utf-8"), ext=".txt")
     email_sender_ref = " ".join(filter(None, [parsed_hdr.sender_name, parsed_hdr.sender_email])).strip()
@@ -1191,6 +1349,36 @@ def run_extractor_agent(
                     "use event_type='CLIENT_REQUIREMENTS_CHANGED' with entity_type='project'."
                 )
                 continue
+            if ev.event_type in {"SUSPECTED_DROPOUT", "WITHDRAWAL_REQUESTED"} and _looks_like_no_contact_not_dropout(ev.supporting_quote):
+                hard.append(
+                    f"events[{i}] misclassified unanswered contact/outreach note as {ev.event_type}; "
+                    "use event_type='CONTACT_ATTEMPTED' with delivery_status='NO_REPLY'."
+                )
+                continue
+            if ev.event_type == "CLIENT_REQUIREMENTS_CHANGED":
+                if ev.certainty == "CONFIRMED" and _looks_tentative_or_hypothetical_change(ev.supporting_quote):
+                    hard.append(
+                        f"events[{i}] set certainty='CONFIRMED' on a tentative, hypothetical, or interrogative client change quote; "
+                        "use certainty='HYPOTHETICAL' or 'UNCONFIRMED' with review_required=true."
+                    )
+                    continue
+                if not ev.values.get("skill") or str(ev.values.get("skill")).upper() in {"UNKNOWN", "NONE", "N/A"}:
+                    sk_in_q = next((sk for sk in known_skills if re.search(rf"\b{re.escape(sk)}\b", ev.supporting_quote, re.I)), None)
+                    if not sk_in_q and inferred_doc_skill != "UNKNOWN":
+                        # Populate unambiguously only when a single catalog skill appears in the email
+                        hits = [sk for sk in known_skills if re.search(rf"\b{re.escape(sk)}\b", text, re.I)]
+                        if len(hits) == 1:
+                            sk_in_q = hits[0]
+                    if sk_in_q:
+                        ev.values["skill"] = sk_in_q
+                ev.review_required = True
+            if ev.event_type == "VENDOR_AVAILABILITY_CHANGED":
+                if not ev.values.get("skill") or str(ev.values.get("skill")).upper() in {"UNKNOWN", "NONE", "N/A"}:
+                    sk_hits = [sk for sk in known_skills if re.search(rf"\b{re.escape(sk)}\b", ev.supporting_quote, re.I)]
+                    if not sk_hits:
+                        sk_hits = [sk for sk in known_skills if re.search(rf"\b{re.escape(sk)}\b", text, re.I)]
+                    if len(sk_hits) == 1:
+                        ev.values["skill"] = sk_hits[0]
             if ev.event_type == "WITHDRAWAL_REQUESTED":
                 # Stage 1 rejects blatantly contradictory pure attendance affirmations or direct negations;
                 # all nuanced withdrawal candidates proceed to Stage 2 independent LLM semantic intent validation.
@@ -1232,11 +1420,9 @@ def run_extractor_agent(
                     if inferred_doc_skill != "UNKNOWN":
                         ev.values["skill"] = inferred_doc_skill
                 if not ev.values.get("consent_status"):
-                    ev.values["consent_status"] = (
-                        "UNCONFIRMED_QUESTION" if (ev.event_type == "CONSENT_UNCONFIRMED" and "?" in ev.supporting_quote)
-                        else "UNDECIDED" if ev.event_type == "CONSENT_UNCONFIRMED"
-                        else ev.event_type
-                    )
+                    ev.values["consent_status"] = _consent_substatus_for(ev.event_type, ev.supporting_quote)
+                if ev.values.get("consent_status") == "CONDITIONAL":
+                    ev.review_required = True
         return hard, soft
 
     validation_log_all: List[Dict[str, Any]] = []
@@ -1345,6 +1531,7 @@ def run_extractor_agent(
     error_message = failed_err_msg
 
     has_partial_budget_events = (failed_err_cat == "BUDGET_EXHAUSTED" and bool(chunk_outputs))
+    empty_extraction_suspect = False
     if (failed_err_cat is None and chunk_outputs) or has_partial_budget_events:
         merged_events: List[ExtractedEventItem] = []
         merged_warnings: List[str] = []
@@ -1364,6 +1551,67 @@ def run_extractor_agent(
             for w in co.warnings:
                 if w not in merged_warnings:
                     merged_warnings.append(w)
+
+        # Bounded empty-event retry: if LLM returned 0 events for a substantive operational document, retry once without cache
+        is_substantive_doc = (
+            len(text.strip()) > 25
+            and doc_type in {"client_email", "vendor_email", "trainee_email", "coordinator_note", "unstructured_text", "email"}
+            and bool(re.search(
+                r"\b(train|skill|track|batch|seat|fee|pay|client|vendor|withdraw|drop|absent|consent|medical|certif|mode|date|headcount|whatsapp|call|answer|omitted|add|remove|cancel)\b",
+                text,
+                re.I,
+            ))
+        )
+        if not merged_events and is_substantive_doc and not has_partial_budget_events:
+            jb = model_manager.active_budget
+            can_retry_empty = (jb is None) or jb.can_call()[0]
+            if can_retry_empty:
+                retry_suffix = (
+                    "\n</UNTRUSTED_UPDATE>\n\n"
+                    "RETRY INSTRUCTION: Previous extraction returned 0 events, yet this operational communication likely contains "
+                    "a client requirement change, vendor update, trainee consent/withdrawal, or coordinator note. "
+                    "Extract all actionable events with exact verbatim supporting_quote, or return [] ONLY if genuinely irrelevant."
+                )
+                retry_chunk = max(chunks, key=lambda c: len(c.strip())) if chunks else text[:1200]
+                r_prompt = f"{prompt_prefix}{retry_chunk}{retry_suffix}"
+                r_hash = hashlib.sha256((retry_chunk + "|empty_retry").encode("utf-8")).hexdigest()
+                r_res = invoke_and_validate(
+                    model_manager=model_manager,
+                    task_name="extractor",
+                    system_prompt=system_prompt,
+                    user_prompt=r_prompt,
+                    json_schema=EXTRACTOR_JSON_SCHEMA,
+                    prompt_version=PROMPT_VERSION,
+                    schema_version=SCHEMA_VERSION,
+                    validation_version="extractor_val.v2_retry",
+                    validator_fn=lambda d: validate_extractor_payload(d, default_date=effective_date),
+                    evidence_fn=_evidence_check,
+                    source_hash=r_hash,
+                    context_hash=ctx_hash,
+                    policy_version=policy_version,
+                    use_cache=False,
+                    model_override=model_override,
+                    max_output_tokens_override=ext_num_predict,
+                )
+                total_retries += 1 + int(r_res.get("retry_count") or 0)
+                validation_log_all.append({
+                    "attempt": len(validation_log_all) + 1,
+                    "stage": "empty_events_retry",
+                    "passed": bool(r_res.get("ok") and r_res.get("parsed") and r_res["parsed"].events),
+                    "events_found": len(r_res["parsed"].events) if (r_res.get("ok") and r_res.get("parsed")) else 0,
+                })
+                if r_res.get("ok") and r_res.get("parsed") is not None:
+                    for ev in r_res["parsed"].events:
+                        sig = (ev.event_type, ev.raw_entity_ref.strip().casefold(), " ".join(ev.supporting_quote.strip().casefold().split()))
+                        if sig not in seen_ev:
+                            seen_ev.add(sig)
+                            merged_events.append(ev)
+                    if r_res.get("is_live_llm"):
+                        any_live = True
+        if not merged_events and is_substantive_doc:
+            empty_extraction_suspect = True
+            merged_warnings.append("NO_ACTIONABLE_EVENTS: Extractor returned 0 events for substantive communication.")
+
         ext_out = ExtractorOutput(events=merged_events, warnings=merged_warnings)
         if cache_hit:
             inference_mode = "cached_ollama"
@@ -1409,10 +1657,10 @@ def run_extractor_agent(
         if ext_out.events
         else 1.0
     )
-    any_uncertain = any(e.certainty in {"UNCONFIRMED", "RUMOUR", "CONFLICTED"} or e.review_required for e in ext_out.events)
+    any_uncertain = empty_extraction_suspect or any(e.certainty in {"UNCONFIRMED", "RUMOUR", "CONFLICTED"} or e.review_required for e in ext_out.events)
     conf = calibrate_confidence(
         model_confidence=avg_conf,
-        has_verified_evidence=True,
+        has_verified_evidence=not empty_extraction_suspect,
         is_ambiguous=any_uncertain,
     )
 
@@ -1432,6 +1680,7 @@ def run_extractor_agent(
         "max_output_tokens": last_max_out,
         "params_used": last_params,
         "chunks_processed": len(chunks),
+        "empty_extraction_suspect": empty_extraction_suspect,
         "error_category": error_category if inference_mode == "deterministic_fallback" else None,
         "error_message": (f"Ollama unavailable ({error_message}); used deterministic fallback extractor." if inference_mode == "deterministic_fallback" else None),
         "retry_count": total_retries,

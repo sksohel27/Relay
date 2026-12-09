@@ -508,6 +508,8 @@ export const relayApi = {
         extraction_status: string;
         ingested_at: string;
         metadata?: Record<string, unknown>;
+        processing_diagnostics?: Record<string, unknown>;
+        last_processed_at?: string | null;
       }>;
     }>(`/api/projects/${projectId}/documents`),
 
@@ -519,6 +521,20 @@ export const relayApi = {
   ) =>
     requestJson<AsyncJobSubmitResponse>(
       `/api/projects/${projectId}/documents/${documentId}/reextract?async=1`,
+      {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey },
+        body: JSON.stringify({ use_cache: false, ...(modelOverride ? { model_override: modelOverride } : {}) }),
+      },
+    ),
+
+  recoverDocumentsAsync: (
+    projectId: number,
+    idempotencyKey: string,
+    modelOverride?: string,
+  ) =>
+    requestJson<AsyncJobSubmitResponse>(
+      `/api/projects/${projectId}/documents/recover?async=1`,
       {
         method: 'POST',
         headers: { 'Idempotency-Key': idempotencyKey },
