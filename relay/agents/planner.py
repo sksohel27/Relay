@@ -34,10 +34,12 @@ from relay.schemas import (
     PlannerOutput,
     TrackRequirement,
     build_planner_fields_schema,
+    build_track_attribute_repair_schema,
     validate_planner_combined_payload,
     validate_planner_fields_payload,
     validate_planner_payload,
     validate_planner_tracks_payload,
+    validate_track_attribute_repair_payload,
 )
 from relay.services.model_manager import OllamaModelManager, estimate_gbnf_overhead_tokens, estimate_tokens
 from relay.tools.cost_calculator import calculate_plan_forecast
@@ -1169,7 +1171,7 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
                 seen_keys.add(fk.casefold())
         else:
             missing_set = {m for m in missing_set if m.casefold() != f"payer:{sk_l}"}
-        if t.certification_required is None or t.certification_status in {"UNKNOWN", "UNCONFIRMED"}:
+        if t.certification_required is None or t.certification_status in {"UNKNOWN", "UNCONFIRMED", "CONFLICTED"}:
             fk = f"certification:{t.skill}"
             missing_set.add(fk)
             if fk.casefold() not in seen_keys:
@@ -2153,9 +2155,36 @@ _TRAINEE_PAYER_RE = re.compile(r"\b(trainees?\s+(?:can|will|to|shall|must)?\s*(?
 _NEGATED_PAYER_RE = re.compile(r"\b(?:not|never|no|won'?t|will\s+not|do\s+not|don'?t|does\s+not|doesn'?t|cannot|can'?t|neither|without)\b", re.I)
 _NON_CLIENT_ORG_PREFIXES = ("abc", "trainee", "candidate", "student", "participant", "fresher", "vendor", "provider", "partner", "nobody", "no one", "none", "they", "them", "anyone", "someone")
 _COST_DEFER_RE = re.compile(r"\b(cost\s+we\s+can\s+discuss|discuss\s+(?:the\s+)?(?:cost|fee|pricing|payer)|who\s+pays|payer\s+tbd)\b", re.I)
-_CERT_REQ_RE = re.compile(r"\b(need\s+(?:them\s+)?(?:to\s+be\s+)?(?:[A-Za-z]+\s+){0,2}certif(?:ied|ication)|certif(?:ied|ication)?\s+(?:is\s+|are\s+)?(?:required|mandatory|must|needed|compulsory)|(?:mandatory|required|compulsory)\s+(?:[A-Za-z]+\s+)?certif(?:ied|ication)|must\s+be\s+certified|with\s+(?:[A-Za-z]+\s+)?certif(?:ied|ication)|get\s+certified)\b|,\s*certified\b", re.I)
-_CERT_NOT_REQ_RE = re.compile(r"\b(no\s+certif(?:ication|ied)?|without\s+certif(?:ication|ied)?|certif(?:ication)?\s+(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory|compulsory)|skip\s+certif(?:ication)?|not\s+need\s+certif(?:ication)?)\b", re.I)
-_CERT_UNCERTAIN_RE = re.compile(r"\b((?:(?:some\s+of\s+them|some\s+trainees?|a\s+few)\s+)?may\s+need\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?|might\s+need\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?|maybe\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?|not\s+sure\s+about\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?|(?:[A-Za-z]+\s+)?certif(?:ied|ication)?\s+(?:is\s+)?optional|if\s+(?:[A-Za-z]+\s+){0,2}certif(?:ied|ication)?|whether\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?)\b", re.I)
+_CERT_REQ_RE = re.compile(
+    r"\b(need\s+(?:them\s+)?(?:to\s+be\s+)?(?:[A-Za-z]+\s+){0,2}certif(?:ied|ication)"
+    r"|certif(?:ied|ication)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:is\s+|are\s+)?(?:required|mandatory|must|needed|compulsory)"
+    r"|(?:mandatory|required|compulsory)\s+(?:[A-Za-z]+\s+)?certif(?:ied|ication)"
+    r"|requires?\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)"
+    r"|must\s+be\s+certified|with\s+(?:[A-Za-z]+\s+)?certif(?:ied|ication)|get\s+certified)\b|,\s*certified\b",
+    re.I,
+)
+_CERT_NOT_REQ_RE = re.compile(
+    r"\b(no\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)?(?:\s+needed|\s+required)?"
+    r"|without\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)?"
+    r"|certif(?:ication)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:exam\s+)?(?:is\s+|are\s+)?(?:not\s+(?:required|needed|mandatory|compulsory)|waived|exempt|unnecessary)"
+    r"|(?:does|do)\s+not\s+(?:need|require)\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)?"
+    r"|skip\s+certif(?:ication)?|not\s+need\s+certif(?:ication)?)\b",
+    re.I,
+)
+_CERT_OPTIONAL_RE = re.compile(
+    r"\b(?:[A-Za-z]+\s+)?certif(?:ication|ied)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:exam\s+)?(?:is\s+|are\s+)?optional\b"
+    r"|\boptional\s+(?:[A-Za-z]+\s+)?certif(?:ication|ied)?\b",
+    re.I,
+)
+_CERT_UNCERTAIN_RE = re.compile(
+    r"\b((?:(?:some\s+of\s+them|some\s+trainees?|a\s+few)\s+)?may\s+need\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?"
+    r"|might\s+need\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?"
+    r"|maybe\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?"
+    r"|not\s+sure\s+about\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?"
+    r"|if\s+(?:[A-Za-z]+\s+){0,2}certif(?:ied|ication)?"
+    r"|whether\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?)\b",
+    re.I,
+)
 _TRACK_EXCL_RE = re.compile(r"\b(not\s+needed|not\s+required|no\s+need\s+for|without|exclude|excluded|skip|omit|don'?t\s+need|do\s+not\s+need)\b", re.I)
 _TRACK_OPTIONAL_RE = re.compile(r"\b(desired|desirable|nice\s+to\s+have|good\s+to\s+have|optional|if\s+possible|if\s+time\s+permits|preferable|bonus|advantageous|should\s+know|good\s+with|familiar\s+with|comfortable\s+with)\b", re.I)
 _TRACK_UNCERTAIN_RE = re.compile(r"\b(maybe|might|could\s+also)\b", re.I)
@@ -2239,12 +2268,13 @@ def _detect_payer_mentions(text: str, *, client_name: Optional[str] = None) -> L
 
 
 _CERT_ONLY_NEG_RE = re.compile(
-    r"\b(?:formal\s+)?certif(?:ication|ied|ications)?\s+(?:exam\s+)?(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory|compulsory)\b"
-    r"|\b(?:no|without|skip|omit)\s+(?:formal\s+)?certif(?:ication|ied|ications)?(?:\s+exam)?\b",
+    r"\b(?:does|do)\s+not\s+(?:need|require)\s+(?:formal\s+)?(?:[A-Za-z]+\s+)?certif(?:ication|ied|ications)?(?:\s+exam)?\b"
+    r"|\b(?:formal\s+)?certif(?:ication|ied|ications)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:exam\s+)?(?:is\s+|are\s+)?(?:not\s+(?:required|needed|mandatory|compulsory)|waived|exempt|unnecessary)\b"
+    r"|\b(?:no|without|skip|omit)\s+(?:formal\s+)?(?:[A-Za-z]+\s+)?certif(?:ication|ied|ications)?(?:\s+exam)?\b",
     re.I,
 )
 _CERT_POS_CLAUSE_RE = re.compile(
-    r"\b(?:formal\s+)?certif(?:ication|ied|ications)?\s+(?:exam\s+)?(?:is\s+|are\s+)?(?:mandatory|required|needed|compulsory|optional)\b",
+    r"\b(?:formal\s+)?certif(?:ication|ied|ications)?\s+(?:for\s+[A-Za-z0-9_+-]+\s+)?(?:exam\s+)?(?:is\s+|are\s+)?(?:mandatory|required|needed|compulsory|optional)\b",
     re.I,
 )
 _SUBSET_CERT_COUNT_RE = re.compile(
@@ -2402,6 +2432,7 @@ def _extract_source_track_signals(
         cert_payer: Optional[str] = None
         cert_saw_req = False
         cert_saw_not_req = False
+        cert_saw_opt = False
         cert_saw_unc = False
         contradictions: List[str] = []
 
@@ -2464,8 +2495,13 @@ def _extract_source_track_signals(
             if re.search(r"\bcertif", nc_low):
                 nc_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", nc)
                 u_c_unc = bool(_CERT_UNCERTAIN_RE.search(nc))
+                u_c_opt = bool(_CERT_OPTIONAL_RE.search(nc))
                 u_c_not_req = bool(_CERT_NOT_REQ_RE.search(nc_sans_unc))
-                u_c_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", nc_sans_unc)))
+                u_c_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", _CERT_OPTIONAL_RE.sub(" ", nc_sans_unc))))
+                if u_c_opt:
+                    cert_saw_opt = True
+                    if not cert_quote:
+                        cert_quote = u
                 if u_c_unc:
                     cert_saw_unc = True
                     if not cert_quote:
@@ -2491,6 +2527,10 @@ def _extract_source_track_signals(
             cert_req = None
             cert_status = "CONFLICTED"
             contradictions.append(f"Conflicting certification instructions detected for {sk}.")
+        elif cert_saw_opt and not (cert_saw_req or cert_saw_not_req):
+            cert_req = False
+            cert_status = "UNCONFIRMED"
+            cert_scope = "NONE"
         elif cert_saw_unc and not (cert_saw_req or cert_saw_not_req):
             cert_req = None
             cert_status = "UNCONFIRMED"
@@ -2536,6 +2576,7 @@ def _extract_source_track_signals(
             "cert_scope": cert_scope,
             "cert_count": cert_count,
             "cert_payer": cert_payer,
+            "cert_is_optional": bool(cert_saw_opt and not cert_saw_req),
             "contradictions": contradictions,
         }
 

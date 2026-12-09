@@ -494,6 +494,113 @@ PLANNER_COMPACT_COMBINED_JSON_SCHEMA: Dict[str, Any] = {
 
 PLANNER_FIELD_REPAIR_JSON_SCHEMA: Dict[str, Any] = build_planner_fields_schema(PLANNER_ALL_SCALAR_KEYS)
 
+
+def build_track_attribute_repair_schema(attribute: str) -> Dict[str, Any]:
+    """Build a minimal (<200 token) JSON Schema for targeted single-track attribute verification."""
+    attr = (attribute or "").strip().casefold()
+    props: Dict[str, Any] = {
+        "skill": {"type": "string"},
+        "confidence_estimate": {"type": "number"},
+    }
+    req: List[str] = ["skill", "confidence_estimate"]
+    if attr == "required":
+        props["required"] = {"type": ["boolean", "null"]}
+        props["requirement_quote"] = {"type": "string"}
+        req.extend(["required", "requirement_quote"])
+    elif attr == "payer":
+        props["payer"] = {"type": "string", "enum": sorted(VALID_PAYERS)}
+        props["payer_status"] = {"type": "string", "enum": LLM_EXTRACTION_STATUSES}
+        props["payer_quote"] = {"type": "string"}
+        req.extend(["payer", "payer_status", "payer_quote"])
+    elif attr in {"certification", "certification_scope"}:
+        props["certification_required"] = {"type": ["boolean", "null"]}
+        props["certification_status"] = {"type": "string", "enum": LLM_EXTRACTION_STATUSES}
+        props["certification_scope"] = {
+            "type": "string",
+            "enum": ["ALL_TRAINEES", "SUBSET", "UNCONFIRMED_SUBSET", "NONE", "UNKNOWN"],
+        }
+        props["certification_count"] = {"type": ["integer", "null"]}
+        props["certification_quote"] = {"type": "string"}
+        props["certification_scope_quote"] = {"type": "string"}
+        req.extend([
+            "certification_required",
+            "certification_status",
+            "certification_scope",
+            "certification_quote",
+        ])
+    else:
+        props["supporting_quote"] = {"type": "string"}
+        req.append("supporting_quote")
+    return {
+        "type": "object",
+        "properties": props,
+        "required": req,
+    }
+
+
+def validate_track_attribute_repair_payload(
+    data: Any,
+    *,
+    expected_skill: str,
+    attribute: str,
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Validate targeted single-track attribute repair output strictly."""
+    if not isinstance(data, dict):
+        return None, ["Track attribute repair output must be a JSON object."]
+    errors: List[str] = []
+    skill = str(data.get("skill") or "").strip()
+    if not skill:
+        errors.append("Missing 'skill' in track attribute repair output.")
+    elif expected_skill and skill.casefold() != expected_skill.strip().casefold():
+        errors.append(f"Targeted repair skill mismatch: expected '{expected_skill}', got '{skill}'.")
+    try:
+        conf = float(data.get("confidence_estimate", 0.0))
+    except (TypeError, ValueError):
+        errors.append("Non-numeric confidence_estimate in track attribute repair.")
+        conf = 0.0
+    if not (0.0 <= conf <= 1.0):
+        errors.append("confidence_estimate out of [0,1].")
+
+    attr = (attribute or "").strip().casefold()
+    out: Dict[str, Any] = {"skill": skill or expected_skill, "confidence_estimate": conf}
+    if attr == "required":
+        out["required"] = parse_tristate_bool(data.get("required"))
+        out["requirement_quote"] = str(data.get("requirement_quote") or "").strip()
+    elif attr == "payer":
+        payer = str(data.get("payer") or "UNKNOWN").strip().upper()
+        if payer not in VALID_PAYERS:
+            errors.append(f"Invalid payer '{payer}'.")
+            payer = "UNKNOWN"
+        p_stat = str(data.get("payer_status") or ("KNOWN" if payer != "UNKNOWN" else "UNKNOWN")).strip().upper()
+        if p_stat not in VALID_EXTRACTION_STATUSES:
+            p_stat = "UNCONFIRMED"
+        out["payer"] = payer
+        out["payer_status"] = p_stat
+        out["payer_quote"] = str(data.get("payer_quote") or "").strip()
+    elif attr in {"certification", "certification_scope"}:
+        cert_v = parse_tristate_bool(data.get("certification_required"))
+        c_stat = str(data.get("certification_status") or "UNKNOWN").strip().upper()
+        if c_stat not in VALID_EXTRACTION_STATUSES:
+            c_stat = "UNKNOWN"
+        c_scope = str(data.get("certification_scope") or "UNKNOWN").strip().upper()
+        if c_scope not in {"ALL_TRAINEES", "SUBSET", "UNCONFIRMED_SUBSET", "NONE", "UNKNOWN"}:
+            c_scope = "UNKNOWN"
+        cnt_raw = data.get("certification_count")
+        c_cnt = int(cnt_raw) if isinstance(cnt_raw, int) and not isinstance(cnt_raw, bool) and cnt_raw > 0 else None
+        out["certification_required"] = cert_v
+        out["certification_status"] = c_stat
+        out["certification_scope"] = c_scope
+        out["certification_count"] = c_cnt
+        out["certification_quote"] = str(data.get("certification_quote") or "").strip()
+        out["certification_scope_quote"] = str(data.get("certification_scope_quote") or "").strip()
+    else:
+        out["supporting_quote"] = str(data.get("supporting_quote") or "").strip()
+
+    if errors:
+        return None, errors
+    return out, []
+
+
 EXTRACTOR_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {

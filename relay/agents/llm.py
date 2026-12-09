@@ -123,6 +123,7 @@ def invoke_and_validate(
     schema_version: str,
     validator_fn: Callable[[Any], Tuple[Optional[Any], List[str]]],
     evidence_fn: Optional[Callable[[Any], Tuple[List[str], List[str]]]] = None,
+    evidence_recovery_fn: Optional[Callable[[Any, List[str]], Tuple[bool, Any, List[str], bool]]] = None,
     validation_version: str = "val.v2",
     requirement_version: str = "",
     source_hash: str = "",
@@ -141,6 +142,7 @@ def invoke_and_validate(
     retry_count = 0
     last_resp: Dict[str, Any] = {}
     last_raw_content: Optional[str] = None
+    used_evidence_recovery = False
 
     def _can_retry(attempt_idx: int, raw_content: Optional[str] = None) -> Tuple[bool, Optional[str]]:
         if attempt_idx >= retries_allowed:
@@ -283,6 +285,24 @@ def invoke_and_validate(
                 "errors": hard_evidence_errs[:8],
                 "warnings": soft_warnings[:8],
             })
+            if hard_evidence_errs and evidence_recovery_fn is not None:
+                rec_ok, rec_obj, rem_errs, mutated_raw = evidence_recovery_fn(obj, hard_evidence_errs)
+                if mutated_raw:
+                    used_evidence_recovery = True
+                if rec_obj is not None:
+                    obj = rec_obj
+                validation_log.append({
+                    "attempt": attempt + 1,
+                    "stage": "attribute_evidence_recovery",
+                    "passed": bool(rec_ok and not rem_errs),
+                    "remaining_errors": list(rem_errs or [])[:8],
+                    "mutated_raw": bool(mutated_raw),
+                })
+                if rec_ok and not rem_errs:
+                    hard_evidence_errs = []
+                else:
+                    hard_evidence_errs = list(rem_errs or hard_evidence_errs)
+
             if hard_evidence_errs:
                 can_r, stop_reason = _can_retry(attempt, raw_content)
                 if can_r:
@@ -312,13 +332,15 @@ def invoke_and_validate(
         else:
             validation_log.append({"attempt": attempt + 1, "stage": "schema_validation", "passed": True})
 
-        if use_cache and attempt == 0 and not resp.get("cache_hit"):
+        # Never cache raw responses that failed initial evidence validation and required recovery/downgrade
+        if use_cache and attempt == 0 and not resp.get("cache_hit") and not used_evidence_recovery:
             model_manager.commit_validated_cache(resp)
 
         return {
             "ok": True,
             "parsed": obj,
             "warnings": soft_warnings,
+            "attribute_recovery_applied": used_evidence_recovery,
             "model_id": resp.get("model_id"),
             "model_digest": resp.get("model_digest", ""),
             "context_length": resp.get("context_length"),
