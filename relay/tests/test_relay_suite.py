@@ -6992,5 +6992,421 @@ class TestClarificationPipelineAndVersioningFixes(unittest.TestCase):
             self.assertEqual(d2["over"], ["text_model"])
 
 
+class TestRealModelClarificationDefectsFixesAToI(unittest.TestCase):
+    """Comprehensive regression suite covering Fixes A through I and diagnostic export."""
+
+    @staticmethod
+    def _exact_prompt_lh01_reply_bytes() -> bytes:
+        return (
+            "From: Anita Rao anita@lumenhealth.example.com\n"
+            "Subject: Re: Clarification Required — Lumen Health LH-01\n\n"
+            "Hi Vikram,\n"
+            "Thank you for your email. Please find our confirmed requirements below:\n"
+            "We require exactly 15 trainees for billing back-office positions in Bhubaneswar.\n"
+            "Employment will be on-site.\n"
+            "We prefer classroom-based training in Bhubaneswar.\n"
+            "Computer and Business training are mandatory for all 15 trainees.\n"
+            "Logic training is not required.\n"
+            "Computer certification is mandatory for all 15 trainees.\n"
+            "Business certification is not required.\n"
+            "Lumen Health will pay for Computer training and certification.\n"
+            "ABC Corp will pay for Business training.\n"
+            "Trainees will not pay any training or certification fees.\n"
+            "The confirmed project dates are:\n"
+            "Training start: 4 January 2027\n"
+            "Interviews: 18 January 2027\n"
+            "Offers: 22 January 2027\n"
+            "Joining: 1 February 2027\n"
+            "Night shifts are mandatory after joining, from 10 PM to 6 AM. Applicable shift allowances will be provided according to company policy.\n"
+            "Please proceed with preparing the training plan.\n"
+            "Thanks,\n"
+            "Anita Rao\n"
+            "Lumen Health\n"
+        ).encode("utf-8")
+
+    @staticmethod
+    def _mock_qwen(chat_handler: Any) -> Any:
+        return TestClarificationPipelineAndVersioningFixes._mock_qwen_transport(chat_handler)
+
+    def test_a_exact_noisy_qwen3_4b_lh01_failure_reproduction_recovers_completely(self) -> None:
+        """Reproduce the exact noisy qwen3:4b failure output (CONFLICTED 100% dates, required=None tracks)
+        and verify deterministic normalization/recovery produces AWAITING_APPROVAL, FEASIBLE, ₹1,15,500, 0 open clars."""
+        call_count = {"n": 0}
+        with tempfile.TemporaryDirectory() as td:
+            def buggy_qwen_chat(_payload: Dict[str, Any], _timeout: int) -> Dict[str, Any]:
+                call_count["n"] += 1
+                return {
+                    "message": {
+                        "content": json.dumps({
+                            "fields": [
+                                {"field_key": "headcount", "value": 15, "extraction_status": "KNOWN", "supporting_quote": "We require exactly 15 trainees for billing back-office positions in Bhubaneswar.", "confidence_estimate": 0.99},
+                                {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "Employment will be on-site.", "confidence_estimate": 0.99},
+                                {"field_key": "training_mode_preference", "value": "classroom", "extraction_status": "KNOWN", "supporting_quote": "We prefer classroom-based training in Bhubaneswar.", "confidence_estimate": 0.99},
+                                # Exact defective CONFLICTED dates reported from live qwen3:4b run:
+                                {"field_key": "start_date", "value": "2027-01-04", "extraction_status": "CONFLICTED", "supporting_quote": "Training start: 4 January 2027", "confidence_estimate": 1.0},
+                                {"field_key": "interview_date", "value": "2027-01-18", "extraction_status": "CONFLICTED", "supporting_quote": "Interviews: 18 January 2027", "confidence_estimate": 1.0},
+                                {"field_key": "offer_date", "value": "2027-01-22", "extraction_status": "CONFLICTED", "supporting_quote": "Offers: 22 January 2027", "confidence_estimate": 1.0},
+                                {"field_key": "joining_date", "value": "2027-02-01", "extraction_status": "CONFLICTED", "supporting_quote": "Joining: 1 February 2027", "confidence_estimate": 1.0},
+                            ],
+                            # Exact defective track payload (required=None + partial supporting_quotes)
+                            "tracks": [
+                                {"skill": "Computer", "required": None, "payer": "CLIENT", "payer_status": "KNOWN", "certification_required": True, "certification_status": "KNOWN", "supporting_quote": "Computer certification is mandatory for all 15 trainees.", "confidence_estimate": 0.9},
+                                {"skill": "Business", "required": None, "payer": "ABC", "payer_status": "KNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "ABC Corp will pay for Business training.", "confidence_estimate": 0.9},
+                                {"skill": "Logic", "required": None, "payer": "UNKNOWN", "payer_status": "UNKNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Logic training is not required.", "confidence_estimate": 0.9},
+                            ],
+                            "contradictions": [],
+                            "client_questions": [],
+                        })
+                    },
+                    "done_reason": "stop",
+                    "prompt_eval_count": 460,
+                    "eval_count": 310,
+                    "total_duration": 650000000,
+                }
+
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                imp = orch.import_sample_pack()
+                pid = int(imp["lumen"]["project_id"])
+                orch.config.allow_deterministic_fallback = False
+                orch.model_manager._transport = self._mock_qwen(buggy_qwen_chat)
+
+                r2 = orch.ingest_brief_and_plan(
+                    project_id=pid,
+                    filename="lh01_exact_repro.txt",
+                    raw_bytes=self._exact_prompt_lh01_reply_bytes(),
+                    is_clarification_reply=True,
+                    use_cache=False,
+                    use_llm=True,
+                )
+                self.assertTrue(r2["ok"], r2)
+                self.assertEqual(call_count["n"], 1, "Exact LH-01 clarification must succeed in 1 live call (no Drafter retry or modular fallback)")
+                self.assertEqual(r2["version_number"], 2)
+                self.assertEqual(r2["status"], "AWAITING_APPROVAL")
+                self.assertEqual(r2["feasibility_status"], "FEASIBLE")
+                self.assertEqual(r2["readiness"]["overall_readiness"], "READY_FOR_APPROVAL")
+                self.assertEqual(r2["contradictions"], [])
+                self.assertIsNone(r2["clarification_draft_id"], "0 open clarifications -> Drafter must be skipped cleanly")
+
+                cmp_data = compare_plan_versions(orch.db, pid)
+                v2 = cmp_data["versions"][1]
+                self.assertEqual(v2["headcount"], 15)
+                self.assertEqual(v2["start_date"], "2027-01-04")
+                self.assertEqual(v2["interview_date"], "2027-01-18")
+                self.assertEqual(v2["offer_date"], "2027-01-22")
+                self.assertEqual(v2["joining_date"], "2027-02-01")
+                self.assertEqual(v2["summary"]["forecast"]["grand_total_paise"], 11550000)
+
+                tracks_v2 = {t["skill"]: t for t in v2["tracks"]}
+                self.assertEqual(set(tracks_v2.keys()), {"Business", "Computer"})
+                self.assertEqual(tracks_v2["Computer"]["batch_code"], "ES-C-02")
+                self.assertEqual(tracks_v2["Business"]["batch_code"], "ES-B-02")
+
+                with orch.db.read() as conn:
+                    clars = [dict(r) for r in conn.execute("SELECT * FROM clarification_requests WHERE project_id = ?", (pid,)).fetchall()]
+                    draft_cnt = conn.execute("SELECT COUNT(*) FROM message_drafts WHERE project_id = ? AND purpose = 'CLIENT_CLARIFICATION'", (pid,)).fetchone()[0]
+                self.assertEqual(len(clars), 13, f"Must NOT spawn extra Logic questions: {clars}")
+                self.assertTrue(all(c["status"] == "ANSWERED" for c in clars), f"All 13 clarifications must be ANSWERED: {clars}")
+                self.assertEqual(draft_cnt, 1, "Only v1 initial brief clarification draft should exist; v2 must NOT create one")
+
+                # Verify diagnostic export endpoint returns complete sanitized structure
+                sc, body, _ = router.dispatch("GET", f"/api/projects/{pid}/diagnostics/export", {}, None)
+                self.assertEqual(sc, 200, body)
+                diag = body["data"]
+                self.assertEqual(diag["clarifications"]["open_count"], 0)
+                self.assertEqual(diag["clarifications"]["answered_count"], 13)
+                v2_diag = diag["plan_versions"][-1]
+                diag_tracks = {t["skill"]: t for t in v2_diag["tracks"]}
+                self.assertIs(diag_tracks["Logic"]["required"], False)
+                self.assertTrue(diag_tracks["Computer"]["evidence_by_attribute"].get("required"), diag_tracks["Computer"])
+                self.assertTrue(diag_tracks["Computer"]["evidence_by_attribute"].get("payer"), diag_tracks["Computer"])
+                self.assertTrue(diag_tracks["Business"]["evidence_by_attribute"].get("certification"), diag_tracks["Business"])
+                self.assertGreaterEqual(len(diag["traces"]), 1)
+                self.assertFalse(diag["traces"][0]["thinking_enabled"])
+            finally:
+                router._executor.shutdown(wait=True)
+
+    def test_b_fix_ab_generalization_dates_genuine_conflicts_and_coordinated_tracks(self) -> None:
+        """Unseen org/city/skills: varied date formats, coordinated tracks, training-vs-cert negation isolation, and real date conflict."""
+        from relay.agents.planner import _generic_deterministic_brief_parse, validate_scalar_fields_semantic
+        from relay.schemas import ExtractedField
+
+        reply = (
+            "From: Rhea Das <rhea@meridianfinops.example.com>\n"
+            "Subject: Re: Cohort MF-01 Details\n\n"
+            "Hi Team,\n"
+            "We need exactly 12 associates in Indore for Reconciliation Operations.\n"
+            "Work mode: on-site, classroom training preferred.\n"
+            "Compliance and Excel training are mandatory for all 12 associates.\n"
+            "Typing training is not needed.\n"
+            "Excel certification is not required.\n"
+            "Meridian FinOps will pay for Compliance and Excel training.\n"
+            "Training start: 4th Nov 2027\n"
+            "Interviews: November 18, 2027\n"
+            "Offers: 25 Nov 2027\n"
+            "Joining: 01/12/2027\n\n"
+            "Regards,\nRhea Das\nMeridian FinOps\n"
+        )
+        p = _generic_deterministic_brief_parse(
+            reply,
+            known_skills=["Compliance", "Excel", "Typing"],
+            known_vendors=[],
+            known_cities=["Indore"],
+            default_year=2027,
+        )
+        self.assertEqual(p.client_name.value, "Meridian FinOps")
+        self.assertEqual(p.location.value, "Indore")
+        self.assertEqual(p.start_date.value, "2027-11-04")
+        self.assertEqual(p.interview_date.value, "2027-11-18")
+        self.assertEqual(p.offer_date.value, "2027-11-25")
+        self.assertEqual(p.joining_date.value, "2027-12-01")
+        self.assertEqual(p.contradictions, [])
+
+        by_sk = {t.skill: t for t in p.tracks}
+        self.assertIs(by_sk["Compliance"].required, True)
+        self.assertEqual(by_sk["Compliance"].payer, "CLIENT")
+        self.assertIs(by_sk["Excel"].required, True)
+        self.assertIs(by_sk["Excel"].certification_required, False)
+        self.assertEqual(by_sk["Excel"].payer, "CLIENT")
+        self.assertIs(by_sk["Typing"].required, False)
+
+        # Genuine conflicting dates + inverted chronology MUST stay CONFLICTED / raise hard error
+        bad_src = "Training starts 18 Nov 2027 or maybe 22 Nov 2027. Interviews on 10 Nov 2027."
+        fmap = {
+            "start_date": ExtractedField("2027-11-18", "CONFLICTED", "Training starts 18 Nov 2027", 0.5),
+            "interview_date": ExtractedField("2027-11-10", "KNOWN", "Interviews on 10 Nov 2027", 0.9),
+        }
+        hard, soft = validate_scalar_fields_semantic(fmap, bad_src, known_vendors=[], known_cities=[], default_year=2027)
+        self.assertEqual(fmap["start_date"].extraction_status, "CONFLICTED")
+        self.assertTrue(any("after interview" in h.lower() or "start_date" in h.lower() for h in hard), hard)
+
+    def test_c_fix_cd_tristate_cert_subset_and_silent_brief_guard(self) -> None:
+        """Uncertain cert subset stays UNCONFIRMED/None; exact count subset becomes SUBSET; silent brief cannot mark cert KNOWN False."""
+        from relay.agents.planner import _generic_deterministic_brief_parse, validate_tracks_semantic
+        from relay.schemas import TrackRequirement
+
+        uncertain_txt = "Need 10 trainees in Pune. Python training is mandatory; ABC pays. Some of them may need Python certification."
+        p_u = _generic_deterministic_brief_parse(uncertain_txt, known_skills=["Python"], known_vendors=[], known_cities=["Pune"], default_year=2027)
+        py_u = next(t for t in p_u.tracks if t.skill == "Python")
+        self.assertIsNone(py_u.certification_required)
+        self.assertEqual(py_u.certification_status, "UNCONFIRMED")
+        self.assertEqual(py_u.certification_scope, "UNCONFIRMED_SUBSET")
+
+        subset_txt = "Need 10 trainees in Pune. Python training is mandatory; Client pays. Only 4 trainees need Python certification."
+        p_s = _generic_deterministic_brief_parse(subset_txt, known_skills=["Python"], known_vendors=[], known_cities=["Pune"], default_year=2027)
+        py_s = next(t for t in p_s.tracks if t.skill == "Python")
+        self.assertIs(py_s.certification_required, True)
+        self.assertEqual(py_s.certification_scope, "SUBSET")
+        self.assertEqual(py_s.certification_count, 4)
+
+        silent_src = "Python training is mandatory and Client pays."
+        llm_tr = TrackRequirement(skill="Python", required=True, payer="CLIENT", payer_status="KNOWN", certification_required=False, certification_status="KNOWN", supporting_quote=silent_src, confidence_estimate=0.9)
+        hard_t, _ = validate_tracks_semantic([llm_tr], silent_src, known_skills=["Python"], client_name=None)
+        self.assertTrue(any("certification" in h.lower() for h in hard_t), hard_t)
+
+    def test_d_fix_eg_dependent_na_closure_dedup_and_drafter_guards(self) -> None:
+        """Verify dependent payer/certification questions close as CLOSED/NOT_APPLICABLE, duplicates deduplicate,
+        Drafter rejects excluded-skill leakage, and skips when 0 open questions remain."""
+        from relay.agents.drafter import run_drafter_agent
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            try:
+                proj = orch.create_project(client_name="Delta Ops", project_code="DO-01", title="Delta Cohort", simulated_date="2027-01-10")
+                pid = int(proj["id"])
+                b1 = b"From: ops@delta.example.com\nSubject: Delta\n\nWe need around 15 trainees in Pune. Python and Logic training."
+                r1 = orch.ingest_brief_and_plan(project_id=pid, filename="b1.txt", raw_bytes=b1, use_llm=False)
+                self.assertEqual(r1["status"], "NEEDS_CLARIFICATION")
+
+                # Inject duplicate alias row & dependent Logic open rows cleanly
+                with orch.db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO clarification_requests (project_id, round_number, field_key, question_text, priority, status, reason, track_skill, created_at) VALUES (?, 1, 'payer:Logic', 'Who pays for Logic training?', 'HIGH', 'OPEN', 'Test dep', 'Logic', '2027-01-10T00:00:00Z')",
+                        (pid,),
+                    )
+                    conn.execute(
+                        "INSERT INTO clarification_requests (project_id, round_number, field_key, question_text, priority, status, reason, track_skill, created_at) VALUES (?, 1, 'certification:Logic', 'Is Logic certification required?', 'HIGH', 'OPEN', 'Test dep', 'Logic', '2027-01-10T00:00:00Z')",
+                        (pid,),
+                    )
+                    conn.execute(
+                        "INSERT INTO clarification_requests (project_id, round_number, field_key, question_text, priority, status, reason, track_skill, created_at) VALUES (?, 1, 'track:Python', 'Confirm if Python is mandatory?', 'HIGH', 'OPEN', 'Dup alias', 'Python', '2027-01-10T00:00:00Z')",
+                        (pid,),
+                    )
+
+                b2 = (
+                    b"From: ops@delta.example.com\nSubject: Re: Delta\n\n"
+                    b"Exact headcount is 15 trainees in Pune. Work mode is on-site.\n"
+                    b"Logic training is not required.\n"
+                )
+                r2 = orch.ingest_brief_and_plan(project_id=pid, filename="b2.txt", raw_bytes=b2, is_clarification_reply=True, use_llm=False)
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["status"], "NEEDS_CLARIFICATION")
+
+                _, bp_body, _ = router.dispatch("GET", f"/api/projects/{pid}/brief-plan", {}, None)
+                clars = {c["field_key"]: c for c in bp_body["data"]["clarifications"]}
+                self.assertEqual(clars["payer:Logic"]["status"], "CLOSED")
+                self.assertTrue(clars["payer:Logic"]["is_not_applicable"])
+                self.assertEqual(clars["certification:Logic"]["status"], "CLOSED")
+                self.assertTrue(clars["certification:Logic"]["is_not_applicable"])
+
+                # No open Logic question should remain, and generated draft must NOT ask about Logic or headcount!
+                open_fks = [c["field_key"] for c in bp_body["data"]["clarifications"] if c["status"] in {"OPEN", "SENT"}]
+                self.assertFalse(any("logic" in k.casefold() for k in open_fks), open_fks)
+                with orch.db.read() as conn:
+                    d_row = conn.execute("SELECT * FROM message_drafts WHERE id = ?", (r2["clarification_draft_id"],)).fetchone()
+                self.assertIsNotNone(d_row)
+                self.assertNotIn("Logic", d_row["body"])
+
+                # Direct Drafter test: 0 open questions -> skipped without LLM call!
+                calls = {"n": 0}
+                def fail_if_called(_p: Any, _t: int) -> Dict[str, Any]:
+                    calls["n"] += 1
+                    return {}
+                orch.model_manager._transport = self._mock_qwen(fail_if_called)
+                dr_skip = run_drafter_agent(
+                    purpose="CLIENT_CLARIFICATION",
+                    recipient_role="CLIENT",
+                    recipient_name="Ops",
+                    project_code="DO-01",
+                    project_title="Delta",
+                    verified_facts={"questions": []},
+                    unresolved_items=[],
+                    fact_ids=["plan:v2"],
+                    model_manager=orch.model_manager,
+                    allow_fallback=False,
+                    use_llm=True,
+                    open_questions=[{"field_key": "payer:Logic", "question_text": "Who pays for Logic?", "status": "CLOSED"}],
+                    excluded_or_na_fields=["Logic"],
+                )
+                self.assertTrue(dr_skip.get("skipped"))
+                self.assertEqual(dr_skip["error_category"], "NO_UNRESOLVED_QUESTIONS")
+                self.assertEqual(calls["n"], 0)
+
+                # Direct Drafter semantic rejection if live LLM asks about excluded track despite open other item
+                def leaky_draft_chat(_p: Any, _t: int) -> Dict[str, Any]:
+                    calls["n"] += 1
+                    return {
+                        "message": {"content": json.dumps({
+                            "purpose": "CLIENT_CLARIFICATION",
+                            "recipient_role": "CLIENT",
+                            "subject": "Clarifications needed for DO-01",
+                            "body": "Hi Ops,\n\nPlease confirm interview_date and whether Logic payer is CLIENT?\n",
+                            "supporting_fact_ids": ["plan:v2"],
+                            "unresolved_items": ["interview_date", "payer:Logic"],
+                        })},
+                        "done_reason": "stop",
+                    }
+                orch.model_manager._transport = self._mock_qwen(leaky_draft_chat)
+                dr_rej = run_drafter_agent(
+                    purpose="CLIENT_CLARIFICATION",
+                    recipient_role="CLIENT",
+                    recipient_name="Ops",
+                    project_code="DO-01",
+                    project_title="Delta",
+                    verified_facts={"questions": ["Could you confirm the interview date?"]},
+                    unresolved_items=["interview_date"],
+                    fact_ids=["plan:v2"],
+                    model_manager=orch.model_manager,
+                    allow_fallback=False,
+                    use_cache=False,
+                    use_llm=True,
+                    excluded_or_na_fields=["Logic"],
+                )
+                self.assertFalse(dr_rej["ok"])
+                self.assertEqual(dr_rej["error_category"], "UNSUPPORTED_OUTPUT")
+            finally:
+                router._executor.shutdown(wait=True)
+
+    def test_e_fix_hi_four_cross_pipeline_merge_modes_and_2048_budget(self) -> None:
+        """All 4 brief/clarification pipeline combinations (Det->Det, Det->Live, Live->Det, Live->Live)
+        yield consistent schema, readiness, forecast, revisions, and 2048-context budget headroom."""
+        from relay.agents.planner import (
+            PLANNER_COMPACT_COMBINED_JSON_SCHEMA,
+            load_prompt_template,
+        )
+        from relay.services.model_manager import estimate_tokens
+
+        brief_b = (ROOT_DIR / "public" / "assets" / "aistudio" / "brief_B_lumen_2a6afb16.txt").read_bytes()
+        clar_b = self._exact_prompt_lh01_reply_bytes()
+        vendors_b = (ROOT_DIR / "public" / "assets" / "aistudio" / "vendors_3f533d5a.csv").read_bytes()
+        batches_b = (ROOT_DIR / "public" / "assets" / "aistudio" / "vendor_batches_21d64297.csv").read_bytes()
+
+        # Verify 2048-ctx budget invariants and 1-slot low-RAM defaults
+        cfg_default = RelayConfig()
+        self.assertEqual(cfg_default.ollama_max_loaded_models, 1)
+        self.assertEqual(cfg_default.ollama_num_parallel, 1)
+        self.assertEqual(cfg_default.max_concurrent_inference, 1)
+        self.assertFalse(cfg_default.think_mode)
+        budget = cfg_default.budget_for("planner")
+        headroom = (
+            budget.context_length
+            - estimate_tokens(load_prompt_template("planner_v1.txt"))
+            - estimate_tokens(json.dumps(PLANNER_COMPACT_COMBINED_JSON_SCHEMA))
+            - estimate_tokens(clar_b.decode("utf-8"))
+            - 140
+        )
+        self.assertGreaterEqual(headroom, 420, f"Prompt+schema budget headroom too tight for 1-call at 2048 ctx: {headroom}")
+
+        def live_v1_chat(_p: Any, _t: int) -> Dict[str, Any]:
+            return {
+                "message": {"content": json.dumps({
+                    "fields": [
+                        {"field_key": "contact_name", "value": "Anita Rao", "extraction_status": "KNOWN", "supporting_quote": "From: Anita Rao <anita@lumenhealth.example.com>", "confidence_estimate": 0.95},
+                        {"field_key": "location", "value": "Bhubaneswar", "extraction_status": "KNOWN", "supporting_quote": "Bhubaneswar", "confidence_estimate": 0.95},
+                        {"field_key": "headcount", "value": 15, "extraction_status": "UNCONFIRMED", "supporting_quote": "we need around 15 freshers", "confidence_estimate": 0.8},
+                        {"field_key": "work_mode", "value": "unknown", "extraction_status": "UNKNOWN", "supporting_quote": "", "confidence_estimate": 0.5},
+                    ],
+                    "tracks": [
+                        {"skill": "Computer", "required": None, "payer": "UNKNOWN", "certification_required": None, "certification_status": "UNCONFIRMED", "supporting_quote": "They should know computers well", "confidence_estimate": 0.8},
+                        {"skill": "Business", "required": None, "payer": "UNKNOWN", "certification_required": None, "certification_status": "UNCONFIRMED", "supporting_quote": "good with customers on the phone", "confidence_estimate": 0.8},
+                    ],
+                    "contradictions": [],
+                    "client_questions": ["Also are your trainees ok with night shifts?"],
+                })},
+                "done_reason": "stop",
+            }
+
+        def live_v2_chat(_p: Any, _t: int) -> Dict[str, Any]:
+            return {
+                "message": {"content": json.dumps({
+                    "fields": [
+                        {"field_key": "headcount", "value": 15, "extraction_status": "KNOWN", "supporting_quote": "We require exactly 15 trainees for billing back-office positions in Bhubaneswar.", "confidence_estimate": 0.99},
+                        {"field_key": "work_mode", "value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "Employment will be on-site.", "confidence_estimate": 0.99},
+                        {"field_key": "training_mode_preference", "value": "classroom", "extraction_status": "KNOWN", "supporting_quote": "We prefer classroom-based training in Bhubaneswar.", "confidence_estimate": 0.99},
+                        {"field_key": "start_date", "value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Training start: 4 January 2027", "confidence_estimate": 0.99},
+                        {"field_key": "interview_date", "value": "2027-01-18", "extraction_status": "KNOWN", "supporting_quote": "Interviews: 18 January 2027", "confidence_estimate": 0.99},
+                        {"field_key": "offer_date", "value": "2027-01-22", "extraction_status": "KNOWN", "supporting_quote": "Offers: 22 January 2027", "confidence_estimate": 0.99},
+                        {"field_key": "joining_date", "value": "2027-02-01", "extraction_status": "KNOWN", "supporting_quote": "Joining: 1 February 2027", "confidence_estimate": 0.99},
+                    ],
+                    "tracks": [
+                        {"skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN", "certification_required": True, "certification_status": "KNOWN", "supporting_quote": "Computer and Business training are mandatory for all 15 trainees. Computer certification is mandatory for all 15 trainees. Lumen Health will pay for Computer training and certification.", "confidence_estimate": 0.99},
+                        {"skill": "Business", "required": True, "payer": "ABC", "payer_status": "KNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Computer and Business training are mandatory for all 15 trainees. Business certification is not required. ABC Corp will pay for Business training.", "confidence_estimate": 0.99},
+                        {"skill": "Logic", "required": False, "payer": "UNKNOWN", "payer_status": "KNOWN", "certification_required": None, "certification_status": "KNOWN", "supporting_quote": "Logic training is not required.", "confidence_estimate": 0.99},
+                    ],
+                    "contradictions": [],
+                    "client_questions": [],
+                })},
+                "done_reason": "stop",
+            }
+
+        for mode1, mode2 in ((False, False), (False, True), (True, False), (True, True)):
+            with tempfile.TemporaryDirectory() as td:
+                orch = _make_temp_orch(td)
+                orch.import_vendors_csv(vendors_b)
+                orch.import_vendor_batches_csv(batches_b)
+                proj = orch.create_project(client_name="Lumen Health", project_code=f"LH-{int(mode1)}{int(mode2)}", title="LH Merge", simulated_date="2026-11-24")
+                pid = int(proj["id"])
+                orch.model_manager._transport = self._mock_qwen(live_v1_chat)
+                r1 = orch.ingest_brief_and_plan(project_id=pid, filename="b1.txt", raw_bytes=brief_b, use_llm=mode1, use_cache=False)
+                self.assertEqual(r1["status"], "NEEDS_CLARIFICATION")
+                orch.model_manager._transport = self._mock_qwen(live_v2_chat)
+                r2 = orch.ingest_brief_and_plan(project_id=pid, filename="b2.txt", raw_bytes=clar_b, is_clarification_reply=True, use_llm=mode2, use_cache=False)
+                self.assertEqual(r2["status"], "AWAITING_APPROVAL", f"Failed ({mode1}->{mode2}): {r2}")
+                self.assertEqual(r2["readiness"]["overall_readiness"], "READY_FOR_APPROVAL")
+                self.assertEqual(r2["forecast"]["grand_total_paise"], 11550000)
+
+
 if __name__ == "__main__":
     unittest.main()

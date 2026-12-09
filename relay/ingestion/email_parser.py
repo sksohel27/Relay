@@ -263,12 +263,22 @@ def parse_text_or_email(data: bytes, ext: str = ".txt", default_year: int = 2026
             break
 
     if ext == ".eml" or re.match(r"^(From|To|Date|Subject):", raw_text.lstrip(), re.I):
-        # Parse simple RFC-822 header block safely
+        # Parse RFC-822 header block safely while avoiding RFC-2822 quoting on unbracketed 'Name email@domain'
+        raw_hdr_lines: Dict[str, str] = {}
+        for ln in raw_text.splitlines()[:15]:
+            if not ln.strip():
+                break
+            hm = re.match(r"^\s*(From|To|Cc|Date|Subject):\s*(.+)$", ln, re.I)
+            if hm:
+                raw_hdr_lines[hm.group(1).lower()] = hm.group(2).strip()
         try:
             msg = email.message_from_string(raw_text, policy=email.policy.default)
             for h in ("From", "To", "Cc", "Date", "Subject"):
-                if msg.get(h):
-                    headers[h.lower()] = str(msg.get(h)).strip()
+                hl = h.lower()
+                if hl in raw_hdr_lines:
+                    headers[hl] = raw_hdr_lines[hl]
+                elif msg.get(h):
+                    headers[hl] = str(msg.get(h)).strip()
             sender_name, sender_email = _split_sender_addr(headers.get("from", ""))
             recipient_name, recipient_email = _split_sender_addr(headers.get("to", ""))
             cc_val = headers.get("cc")

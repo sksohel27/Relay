@@ -95,6 +95,7 @@ class EventType(str, Enum):
 
 
 VALID_EXTRACTION_STATUSES = {e.value for e in ExtractionStatus}
+LLM_EXTRACTION_STATUSES = ["KNOWN", "INFERRED", "UNCONFIRMED", "UNKNOWN"]
 VALID_CERTAINTIES = {e.value for e in Certainty}
 VALID_PAYERS = {e.value for e in Payer}
 VALID_EVENT_TYPES = {e.value for e in EventType}
@@ -300,9 +301,9 @@ _EXTRACTED_FIELD_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "value": {},
-        "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+        "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
         "supporting_quote": {"type": "string"},
-        "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+        "confidence_estimate": {"type": "number"},
         "review_required": {"type": "boolean"},
     },
     "required": ["value", "extraction_status", "supporting_quote", "confidence_estimate"],
@@ -337,11 +338,11 @@ PLANNER_JSON_SCHEMA: Dict[str, Any] = {
                     "skill": {"type": "string"},
                     "required": {"type": ["boolean", "null"]},
                     "payer": {"type": "string", "enum": sorted(VALID_PAYERS)},
-                    "payer_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "payer_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
                     "certification_required": {"type": ["boolean", "null"]},
-                    "certification_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "certification_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
                     "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                    "confidence_estimate": {"type": "number"},
                     "notes": {"type": "string"},
                 },
                 "required": ["skill", "payer", "supporting_quote", "confidence_estimate"],
@@ -400,9 +401,9 @@ PLANNER_PROFILE_JSON_SCHEMA: Dict[str, Any] = {
                 "properties": {
                     "field_key": {"type": "string", "enum": list(PLANNER_PROFILE_KEYS)},
                     "value": {},
-                    "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
                     "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                    "confidence_estimate": {"type": "number"},
                 },
                 "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
             },
@@ -421,9 +422,9 @@ PLANNER_TIMELINE_JSON_SCHEMA: Dict[str, Any] = {
                 "properties": {
                     "field_key": {"type": "string", "enum": list(PLANNER_TIMELINE_KEYS)},
                     "value": {},
-                    "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
                     "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                    "confidence_estimate": {"type": "number"},
                 },
                 "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
             },
@@ -443,16 +444,16 @@ PLANNER_TRACKS_JSON_SCHEMA: Dict[str, Any] = {
                     "skill": {"type": "string"},
                     "required": {"type": ["boolean", "null"]},
                     "payer": {"type": "string", "enum": sorted(VALID_PAYERS)},
-                    "payer_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "payer_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
                     "certification_required": {"type": ["boolean", "null"]},
-                    "certification_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "certification_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
                     "certification_scope": {"type": "string"},
                     "certification_count": {"type": ["integer", "null"]},
                     "supporting_quote": {"type": "string"},
                     "requirement_quote": {"type": "string"},
                     "payer_quote": {"type": "string"},
                     "certification_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                    "confidence_estimate": {"type": "number"},
                     "notes": {"type": "string"},
                 },
                 "required": ["skill", "required", "payer", "certification_required", "supporting_quote", "confidence_estimate"],
@@ -476,9 +477,9 @@ PLANNER_COMPACT_COMBINED_JSON_SCHEMA: Dict[str, Any] = {
                 "properties": {
                     "field_key": {"type": "string", "enum": list(PLANNER_ALL_SCALAR_KEYS)},
                     "value": {},
-                    "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
                     "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                    "confidence_estimate": {"type": "number"},
                 },
                 "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
             },
@@ -500,9 +501,9 @@ PLANNER_FIELD_REPAIR_JSON_SCHEMA: Dict[str, Any] = {
                 "properties": {
                     "field_key": {"type": "string", "enum": list(PLANNER_ALL_SCALAR_KEYS)},
                     "value": {},
-                    "extraction_status": {"type": "string", "enum": sorted(VALID_EXTRACTION_STATUSES)},
+                    "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
                     "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number", "minimum": 0, "maximum": 1},
+                    "confidence_estimate": {"type": "number"},
                 },
                 "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
             },

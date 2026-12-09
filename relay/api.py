@@ -1087,6 +1087,10 @@ class RelayRouter:
                             cl["question"] = clean_q
                             cl["reason"] = clean_reason
                             cl["severity"] = cl.get("priority") or "IMPORTANT"
+                            cl["is_not_applicable"] = bool(
+                                str(cl.get("status") or "").upper() == "CLOSED"
+                                and str(cl.get("answer_text") or "").upper().startswith("NOT_APPLICABLE")
+                            )
                         docs = rows_to_dicts(conn.execute("SELECT id, filename, logical_name, doc_type, mime_type, byte_size, sha256_hash, effective_date, extraction_status, content_text, ingested_at FROM source_documents WHERE project_id = ? AND doc_type IN ('client_brief','clarification_reply','pdf_document','image_document') ORDER BY id DESC", (pid,)).fetchall())
                         pages = rows_to_dicts(conn.execute(
                             "SELECT ep.* FROM extracted_document_pages ep JOIN source_documents sd ON sd.id = ep.document_id WHERE sd.project_id = ? ORDER BY ep.document_id DESC, ep.page_number ASC",
@@ -1168,6 +1172,12 @@ class RelayRouter:
                             "extracted_pages": pages,
                         },
                     }, "application/json"
+
+                if method == "GET" and sub == "/diagnostics/export":
+                    diag = self.orch.export_project_diagnostics(pid)
+                    if not diag:
+                        return 404, {"ok": False, "error": "Project not found."}, "application/json"
+                    return 200, {"ok": True, "data": diag}, "application/json"
 
                 if method == "GET" and sub == "/documents":
                     with self.db.read() as conn:

@@ -353,14 +353,24 @@ def _generic_deterministic_brief_parse(
     offer_f = _extract_date_field(["offer", "offers", "rollout"])
     joining_f = _extract_date_field(["joining", "join", "onboard", "onboarding"])
 
+    tracks: List[TrackRequirement] = []
+    contradictions: List[str] = []
     sig_map = _extract_source_track_signals(
         body_text,
         known_skills=known_skills,
         client_name=client_name_val,
     )
+    has_global_cert_unc = bool(_CERT_UNCERTAIN_RE.search(low_body))
+    all_blocking_scalars_known = (
+        hc_status == "KNOWN"
+        and bool(hc_val)
+        and bool(loc_val)
+        and start_f.extraction_status == "KNOWN"
+        and interview_f.extraction_status == "KNOWN"
+    )
     for sk in sorted(set(known_skills)):
         sig = sig_map.get(sk.casefold())
-        if not sig:
+        if not sig or not sig.get("matched_clauses"):
             continue
         for c_msg in sig.get("contradictions") or []:
             if c_msg not in contradictions:
@@ -375,6 +385,13 @@ def _generic_deterministic_brief_parse(
                 requirement_scope="NOT_REQUIRED",
                 certification_scope="NONE",
                 source_document_id=doc_id,
+                evidence_records=[build_evidence_record(
+                    field_name=f"track:{sk}.required",
+                    supporting_quote=req_q,
+                    source_text=brief_text,
+                    source_document_id=doc_id,
+                    extraction_method="deterministic",
+                )] if req_q else [],
                 evidence_by_attribute={"required": req_q[:240]} if req_q else {},
             ))
             continue
@@ -402,6 +419,18 @@ def _generic_deterministic_brief_parse(
         else:
             track_required = True
             req_scope = "REQUIRED"
+
+        if (
+            cert_req is None
+            and cert_status == "UNKNOWN"
+            and not has_global_cert_unc
+            and track_required is True
+            and payer_status == "KNOWN"
+            and all_blocking_scalars_known
+        ):
+            cert_req = False
+            cert_status = "INFERRED"
+            cert_scope = "NONE"
 
         ev_attr: Dict[str, Any] = {}
         ev_recs: List[EvidenceRecord] = []
@@ -752,15 +781,39 @@ def humanize_clarification_question(field_key: str, raw_question: str = "", reas
 
 
 def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
-    """Drop leaked internal context keys, humanize raw keys, and guarantee questions for every open gap."""
+    """Drop leaked internal context keys, humanize raw keys, unify track aliases, and guarantee questions for open gaps."""
     cleaned: List[ClarificationQuestion] = []
     seen_keys: set[str] = set()
 
-    # Drop any leaked internal noise keys from missing_fields
-    planner_out.missing_fields = [
-        m for m in planner_out.missing_fields
-        if m and m.strip().casefold() not in _INTERNAL_NOISE_KEYS
-    ]
+    def _canonical_q_key(key: str) -> str:
+        kl = (key or "").strip().casefold()
+        if ":" in kl:
+            p, s = kl.split(":", 1)
+            p_c = p.strip()
+            s_c = s.strip()
+            if p_c in {"track", "track_required", "required"}:
+                return f"track_required:{s_c}"
+            if p_c in {"certification", "certification_required", "cert"}:
+                return f"certification:{s_c}"
+            if p_c in {"payer", "track_payer"}:
+                return f"payer:{s_c}"
+        return kl
+
+    # Drop any leaked internal noise keys or excluded-track keys from missing_fields
+    excluded_skills = {t.skill.casefold() for t in planner_out.tracks if t.required is False}
+    cleaned_missing: List[str] = []
+    for m in planner_out.missing_fields:
+        ms = (m or "").strip()
+        if not ms or ms.casefold() in _INTERNAL_NOISE_KEYS:
+            continue
+        if ":" in ms:
+            mp, msk = ms.split(":", 1)
+            if msk.strip().casefold() in excluded_skills and mp.strip().casefold() in {
+                "track", "track_required", "required", "payer", "track_payer", "certification", "certification_required", "cert"
+            }:
+                continue
+        cleaned_missing.append(ms)
+    planner_out.missing_fields = cleaned_missing
 
     for cq in planner_out.clarification_questions:
         fk = (cq.field_key or "").strip()
@@ -769,6 +822,7 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
         if "existing_confirmed" in (cq.question or "").casefold():
             continue
         norm_fk = fk.casefold()
+        canon_fk = _canonical_q_key(fk)
         # Skip questions for scalar fields that are already confirmed KNOWN / HUMAN_VERIFIED
         if norm_fk in _SCALAR_FIELD_KEYS:
             ef: ExtractedField = getattr(planner_out, norm_fk)
@@ -776,16 +830,21 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
                 continue
         if ":" in fk:
             pref, sk = fk.split(":", 1)
-            matched_tr = next((t for t in planner_out.tracks if t.skill.casefold() == sk.strip().casefold()), None)
+            pref_l = pref.strip().casefold()
+            sk_l = sk.strip().casefold()
+            matched_tr = next((t for t in planner_out.tracks if t.skill.casefold() == sk_l), None)
             if matched_tr:
-                if pref.casefold() == "payer" and matched_tr.payer in {"ABC", "CLIENT", "TRAINEE"} and matched_tr.payer_status in {"KNOWN", "HUMAN_VERIFIED"}:
+                if matched_tr.required is False and pref_l in {"track", "track_required", "required", "payer", "track_payer", "certification", "certification_required", "cert"}:
                     continue
-                if pref.casefold() in {"certification", "certification_required", "cert"} and matched_tr.certification_required is not None and matched_tr.certification_status in {"KNOWN", "HUMAN_VERIFIED"}:
+                if pref_l in {"payer", "track_payer"} and matched_tr.payer in {"ABC", "CLIENT", "TRAINEE"} and matched_tr.payer_status in {"KNOWN", "HUMAN_VERIFIED"}:
                     continue
-                if pref.casefold() == "track_required" and matched_tr.required is not None:
+                if pref_l in {"certification", "certification_required", "cert"} and matched_tr.certification_required is not None and matched_tr.certification_status in {"KNOWN", "HUMAN_VERIFIED"}:
                     continue
-        if norm_fk in seen_keys:
+                if pref_l in {"track", "track_required", "required"} and matched_tr.required is not None:
+                    continue
+        if canon_fk in seen_keys or norm_fk in seen_keys:
             continue
+        seen_keys.add(canon_fk)
         seen_keys.add(norm_fk)
         hq, hr = humanize_clarification_question(fk, cq.question, cq.reason)
         cleaned.append(ClarificationQuestion(field_key=fk, question=hq, priority=cq.priority, reason=hr))
@@ -819,19 +878,31 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
         missing_set.discard("tracks")
 
     for t in planner_out.tracks:
+        sk_l = t.skill.casefold()
         if t.required is False:
-            missing_set.discard(f"payer:{t.skill}")
-            missing_set.discard(f"certification:{t.skill}")
-            missing_set.discard(f"track_required:{t.skill}")
+            missing_set = {
+                m for m in missing_set
+                if m.casefold() not in {
+                    f"payer:{sk_l}", f"certification:{sk_l}", f"certification_required:{sk_l}",
+                    f"track_required:{sk_l}", f"track:{sk_l}",
+                }
+            }
             continue
         if t.required is None:
             fk = f"track_required:{t.skill}"
+            canon_fk = _canonical_q_key(fk)
             missing_set.add(fk)
-            if fk.casefold() not in seen_keys:
+            if canon_fk not in seen_keys:
                 hq, hr = humanize_clarification_question(fk)
                 cleaned.append(ClarificationQuestion(field_key=fk, question=hq, priority="HIGH", reason=hr))
+                seen_keys.add(canon_fk)
                 seen_keys.add(fk.casefold())
-        if t.payer == "UNKNOWN" or t.payer_status == "UNKNOWN":
+        else:
+            missing_set = {
+                m for m in missing_set
+                if m.casefold() not in {f"track_required:{sk_l}", f"track:{sk_l}"}
+            }
+        if t.payer == "UNKNOWN" or t.payer_status in {"UNKNOWN", "CONFLICTED"}:
             fk = f"payer:{t.skill}"
             missing_set.add(fk)
             if fk.casefold() not in seen_keys:
@@ -839,7 +910,7 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
                 cleaned.append(ClarificationQuestion(field_key=fk, question=hq, priority="CRITICAL", reason=hr))
                 seen_keys.add(fk.casefold())
         else:
-            missing_set.discard(f"payer:{t.skill}")
+            missing_set = {m for m in missing_set if m.casefold() != f"payer:{sk_l}"}
         if t.certification_required is None or t.certification_status in {"UNKNOWN", "UNCONFIRMED"}:
             fk = f"certification:{t.skill}"
             missing_set.add(fk)
@@ -848,7 +919,10 @@ def sanitize_and_complete_clarifications(planner_out: PlannerOutput) -> None:
                 cleaned.append(ClarificationQuestion(field_key=fk, question=hq, priority="HIGH", reason=hr))
                 seen_keys.add(fk.casefold())
         else:
-            missing_set.discard(f"certification:{t.skill}")
+            missing_set = {
+                m for m in missing_set
+                if m.casefold() not in {f"certification:{sk_l}", f"certification_required:{sk_l}"}
+            }
 
     planner_out.missing_fields = sorted(missing_set)
     planner_out.clarification_questions = cleaned
@@ -1153,13 +1227,19 @@ def merge_planner_with_existing(
             sk_key = sk_name.casefold()
             seen_skills.add(sk_key)
             p_req = pt.get("required")
+            if isinstance(p_req, str):
+                low_r = p_req.strip().casefold()
+                p_req = True if low_r in {"true", "yes", "1", "required"} else (False if low_r in {"false", "no", "0", "not_required"} else None)
             p_payer = str(pt.get("payer") or "UNKNOWN").upper()
             p_payer_st = str(pt.get("payer_status") or ("KNOWN" if p_payer != "UNKNOWN" else "UNKNOWN")).upper()
             p_cert = pt.get("certification_required")
             p_cert_st = str(pt.get("certification_status") or ("KNOWN" if p_cert is not None else "UNKNOWN")).upper()
+            if p_cert_st not in confirmed_statuses and p_cert is False and str(pt.get("certification_status") or "").upper() in {"", "UNKNOWN", "UNCONFIRMED"}:
+                p_cert = None
             p_quote = str(pt.get("supporting_quote") or "")
             p_doc_id = pt.get("source_document_id")
             p_ev = _hydrate_prior_evidence_records(f"track:{sk_name}", pt)
+            p_attr_ev = dict(pt.get("evidence_by_attribute") or {}) if isinstance(pt.get("evidence_by_attribute"), dict) else {}
 
             cur_t = cur_by_skill.get(sk_key)
             if cur_t is None:
@@ -1174,8 +1254,13 @@ def merge_planner_with_existing(
                     supporting_quote=p_quote,
                     confidence_estimate=float(pt.get("confidence_estimate") or 0.9),
                     notes="Preserved from prior requirement.",
+                    requirement_scope=str(pt.get("requirement_scope") or ("REQUIRED" if p_req is True else ("NOT_REQUIRED" if p_req is False else "PROPOSED"))),
+                    certification_scope=str(pt.get("certification_scope") or ("NONE" if p_cert is False else ("ALL_TRAINEES" if p_cert is True else "UNKNOWN"))),
+                    certification_count=pt.get("certification_count"),
+                    certification_payer=pt.get("certification_payer"),
                     source_document_id=p_doc_id,
                     evidence_records=p_ev,
+                    evidence_by_attribute=p_attr_ev,
                 ))
                 revisions.append({
                     "field_key": f"track:{sk_name}",
@@ -1210,7 +1295,13 @@ def merge_planner_with_existing(
                 if cur_t.certification_required is None and p_cert is not None:
                     final_cert = p_cert
                     final_cert_st = p_cert_st
-                elif p_cert is not None and p_cert_st in confirmed_statuses and cur_t.certification_required is not None and bool(cur_t.certification_required) != bool(p_cert):
+                elif (
+                    final_req is not False
+                    and p_cert is not None
+                    and p_cert_st in confirmed_statuses
+                    and cur_t.certification_required is not None
+                    and bool(cur_t.certification_required) != bool(p_cert)
+                ):
                     c_msg = f"Track '{sk_name}' certification changed from confirmed '{p_cert}' to '{cur_t.certification_required}' — confirm override."
                     if c_msg not in planner_out.contradictions:
                         planner_out.contradictions.append(c_msg)
@@ -1218,11 +1309,26 @@ def merge_planner_with_existing(
                     if p_cert_st == "HUMAN_VERIFIED":
                         final_cert = p_cert
 
+                if final_req is False:
+                    final_payer_st = "KNOWN" if final_payer_st != "CONFLICTED" else final_payer_st
+                    final_cert_st = "KNOWN"
+                    final_c_scope = "NONE"
+                    final_c_cnt = None
+                else:
+                    final_c_cnt = cur_t.certification_count if cur_t.certification_count is not None else pt.get("certification_count")
+                    if final_cert is True:
+                        final_c_scope = cur_t.certification_scope if cur_t.certification_scope in {"SUBSET", "ALL_TRAINEES"} else ("SUBSET" if final_c_cnt else "ALL_TRAINEES")
+                    elif final_cert is False:
+                        final_c_scope = "NONE"
+                    else:
+                        final_c_scope = str(cur_t.certification_scope or pt.get("certification_scope") or "UNKNOWN")
+
+                upgraded_req = (p_req is None and final_req is not None)
+                upgraded_payer = (p_payer_st not in confirmed_statuses and final_payer_st in confirmed_statuses)
+                upgraded_cert = (p_cert_st not in confirmed_statuses and final_cert_st in confirmed_statuses)
                 if final_payer_st == "CONFLICTED" or final_cert_st == "CONFLICTED":
                     rev_decision = "CONFLICT_FLAGGED"
-                elif (p_payer_st not in confirmed_statuses and final_payer_st in confirmed_statuses) or (
-                    p_cert_st not in confirmed_statuses and final_cert_st in confirmed_statuses
-                ):
+                elif upgraded_req or upgraded_payer or upgraded_cert:
                     rev_decision = "RESOLVED_FROM_UNCONFIRMED"
                 elif (final_req, final_payer, final_cert) != (p_req, p_payer, p_cert):
                     rev_decision = "UPDATED_TRACK"
@@ -1239,10 +1345,7 @@ def merge_planner_with_existing(
                         extraction_method="llm",
                         evidence_status="VERIFIED",
                     ))
-                final_c_scope = (
-                    "ALL_TRAINEES" if final_cert is True
-                    else ("NONE" if final_cert is False else str(pt.get("certification_scope") or "UNKNOWN"))
-                )
+                merged_attr_ev = {**p_attr_ev, **(cur_t.evidence_by_attribute or {})}
                 merged_tracks.append(TrackRequirement(
                     skill=cur_t.skill,
                     required=final_req,
@@ -1255,8 +1358,11 @@ def merge_planner_with_existing(
                     notes=cur_t.notes or "Merged with prior track.",
                     requirement_scope="REQUIRED" if final_req is True else ("NOT_REQUIRED" if final_req is False else "PROPOSED"),
                     certification_scope=final_c_scope,
+                    certification_count=final_c_cnt,
+                    certification_payer=cur_t.certification_payer or pt.get("certification_payer"),
                     source_document_id=(cur_t.source_document_id or doc_id) if cur_t.supporting_quote else p_doc_id,
                     evidence_records=_merge_evidence_records(p_ev, cur_t_ev),
+                    evidence_by_attribute=merged_attr_ev,
                 ))
                 revisions.append({
                     "field_key": f"track:{cur_t.skill}",
@@ -1543,9 +1649,9 @@ _TRAINEE_PAYER_RE = re.compile(r"\b(trainees?\s+(?:can|will|to|shall|must)?\s*(?
 _NEGATED_PAYER_RE = re.compile(r"\b(?:not|never|no|won'?t|will\s+not|do\s+not|don'?t|does\s+not|doesn'?t|cannot|can'?t|neither|without)\b", re.I)
 _NON_CLIENT_ORG_PREFIXES = ("abc", "trainee", "candidate", "student", "participant", "fresher", "vendor", "provider", "partner", "nobody", "no one", "none", "they", "them", "anyone", "someone")
 _COST_DEFER_RE = re.compile(r"\b(cost\s+we\s+can\s+discuss|discuss\s+(?:the\s+)?(?:cost|fee|pricing|payer)|who\s+pays|payer\s+tbd)\b", re.I)
-_CERT_REQ_RE = re.compile(r"\b(need\s+(?:them\s+)?certif(?:ied|ication)|certif(?:ied|ication)?\s+(?:is\s+|are\s+)?(?:required|mandatory|must|needed|compulsory)|(?:mandatory|required|compulsory)\s+certif(?:ied|ication)|must\s+be\s+certified|with\s+certif(?:ied|ication)|get\s+certified)\b|,\s*certified\b", re.I)
+_CERT_REQ_RE = re.compile(r"\b(need\s+(?:them\s+)?(?:to\s+be\s+)?(?:[A-Za-z]+\s+){0,2}certif(?:ied|ication)|certif(?:ied|ication)?\s+(?:is\s+|are\s+)?(?:required|mandatory|must|needed|compulsory)|(?:mandatory|required|compulsory)\s+(?:[A-Za-z]+\s+)?certif(?:ied|ication)|must\s+be\s+certified|with\s+(?:[A-Za-z]+\s+)?certif(?:ied|ication)|get\s+certified)\b|,\s*certified\b", re.I)
 _CERT_NOT_REQ_RE = re.compile(r"\b(no\s+certif(?:ication|ied)?|without\s+certif(?:ication|ied)?|certif(?:ication)?\s+(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory|compulsory)|skip\s+certif(?:ication)?|not\s+need\s+certif(?:ication)?)\b", re.I)
-_CERT_UNCERTAIN_RE = re.compile(r"\b((?:some\s+of\s+them\s+)?may\s+need\s+certif(?:ied|ication)?|might\s+need\s+certif(?:ied|ication)?|maybe\s+certif(?:ied|ication)?|not\s+sure\s+about\s+certif(?:ied|ication)?|certif(?:ied|ication)?\s+(?:is\s+)?optional|if\s+certif(?:ied|ication)?|whether\s+certif(?:ied|ication)?)\b", re.I)
+_CERT_UNCERTAIN_RE = re.compile(r"\b((?:(?:some\s+of\s+them|some\s+trainees?|a\s+few)\s+)?may\s+need\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?|might\s+need\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?|maybe\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?|not\s+sure\s+about\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?|(?:[A-Za-z]+\s+)?certif(?:ied|ication)?\s+(?:is\s+)?optional|if\s+(?:[A-Za-z]+\s+){0,2}certif(?:ied|ication)?|whether\s+(?:[A-Za-z]+\s+){0,3}certif(?:ied|ication)?)\b", re.I)
 _TRACK_EXCL_RE = re.compile(r"\b(not\s+needed|not\s+required|no\s+need\s+for|without|exclude|excluded|skip|omit|don'?t\s+need|do\s+not\s+need)\b", re.I)
 _TRACK_OPTIONAL_RE = re.compile(r"\b(desired|desirable|nice\s+to\s+have|good\s+to\s+have|optional|if\s+possible|if\s+time\s+permits|preferable|bonus|advantageous|should\s+know|good\s+with|familiar\s+with|comfortable\s+with)\b", re.I)
 _TRACK_UNCERTAIN_RE = re.compile(r"\b(maybe|might|could\s+also)\b", re.I)
@@ -1626,6 +1732,326 @@ def _detect_payer_mentions(text: str, *, client_name: Optional[str] = None) -> L
                 if client_hit:
                     break
     return found
+
+
+_CERT_ONLY_NEG_RE = re.compile(
+    r"\b(?:formal\s+)?certif(?:ication|ied|ications)?\s+(?:exam\s+)?(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory|compulsory)\b"
+    r"|\b(?:no|without|skip|omit)\s+(?:formal\s+)?certif(?:ication|ied|ications)?(?:\s+exam)?\b",
+    re.I,
+)
+_CERT_POS_CLAUSE_RE = re.compile(
+    r"\b(?:formal\s+)?certif(?:ication|ied|ications)?\s+(?:exam\s+)?(?:is\s+|are\s+)?(?:mandatory|required|needed|compulsory|optional)\b",
+    re.I,
+)
+_SUBSET_CERT_COUNT_RE = re.compile(
+    r"\b(?:only\s+(?:for\s+)?|for\s+only\s+)?(\d{1,4})\s+(?:of\s+(?:the\s+)?\d+\s+)?(?:trainees?|candidates?|learners?|freshers?|associates?|students?)\b",
+    re.I,
+)
+_SUBSET_CERT_WORD_RE = re.compile(
+    r"\b(?:some(?:\s+of\s+them)?|subset|selected|few|half|several|\d+\s+of)\b",
+    re.I,
+)
+
+
+def _strip_cert_negation_phrases(text: str) -> str:
+    """Remove certification-specific exclusion phrases so they are never misread as training exclusion."""
+    if not text:
+        return ""
+    return _CERT_ONLY_NEG_RE.sub(" ", text)
+
+
+def _split_source_units_for_tracks(
+    text: str,
+    syns_map: Optional[Dict[str, List[str]]] = None,
+) -> List[str]:
+    """Split source body into clean sentence/bullet/semicolon units while keeping single-skill coreference on a bullet line."""
+    clean = _strip_rfc822_envelope_lines(text or "")
+    skill_pats: List[Tuple[str, re.Pattern[str]]] = []
+    if syns_map:
+        for sk_k, slist in syns_map.items():
+            skill_pats.append((sk_k, re.compile(r"\b(?:" + "|".join(slist) + r")\b", re.I)))
+    coref_pat = re.compile(r"\b(?:this\s+one|that\s+one|this\s+track|them|it|our\s+auditors)\b", re.I)
+    other_excl_pat = re.compile(r"\b[A-Z][A-Za-z0-9_-]{2,}\s+(?:is\s+|are\s+)?(?:not\s+needed|not\s+required)\b")
+    units: List[str] = []
+    for raw_ln in clean.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", ln) if s.strip()]
+        if skill_pats and len(sents) > 1:
+            matched_skills = [sk_k for sk_k, pat in skill_pats if pat.search(ln)]
+            has_other_excl = any(
+                other_excl_pat.search(s) and not any(pat.search(s) for _, pat in skill_pats)
+                for s in sents
+            )
+            if len(matched_skills) == 1 and ";" not in ln and not has_other_excl:
+                # Attach skill-less coreference follow-up sentences on the same single-skill line
+                merged_sents: List[str] = []
+                for s in sents:
+                    s_has_skill = any(pat.search(s) for _, pat in skill_pats)
+                    if not s_has_skill and merged_sents and coref_pat.search(s):
+                        merged_sents[-1] = f"{merged_sents[-1]} {s}"
+                    else:
+                        merged_sents.append(s)
+                sents = merged_sents
+        for s in sents:
+            if ";" in s:
+                subs = [p.strip() for p in s.split(";") if p.strip()]
+                skill_sub_cnt = sum(1 for p in subs if any(pat.search(p) for _, pat in skill_pats) or other_excl_pat.search(p)) if skill_pats else len(subs)
+                units.extend(subs if (len(subs) > 1 and skill_sub_cnt >= 2) else [s])
+            else:
+                units.append(s)
+    return units
+
+
+def _narrow_unit_to_skill(
+    unit: str,
+    skill: str,
+    syns_map: Dict[str, List[str]],
+) -> str:
+    """Narrow a multi-skill unit ONLY when contrasting clauses separate skills (never split coordinated '<A> and <B> are mandatory')."""
+    if not unit:
+        return ""
+    sk_low = skill.casefold()
+    sk_syns = syns_map.get(sk_low, [re.escape(sk_low)])
+    pat = re.compile(r"\b(?:" + "|".join(sk_syns) + r")\b", re.I)
+    other_syns = [s for k, slist in syns_map.items() if k != sk_low for s in slist]
+    other_pat = re.compile(r"\b(?:" + "|".join(other_syns) + r")\b", re.I) if other_syns else None
+    if not other_pat or not other_pat.search(unit):
+        return unit
+
+    # Split contrasting connectors ("while", "whereas", "but", "however", ", not X", ", except X")
+    contrast_parts = [
+        p.strip()
+        for p in re.split(r"\s+(?:while|whereas|however|but)\s+|,\s*(?=(?:not|no|except|excluding)\b)", unit, flags=re.I)
+        if p.strip()
+    ]
+    if len(contrast_parts) > 1 and any(pat.search(p) for p in contrast_parts):
+        kept = [p for p in contrast_parts if pat.search(p)]
+        if kept:
+            return " ".join(kept)
+
+    # Split comma-separated independent skill clauses only when >=2 parts contain distinct skill+predicate pairs
+    comma_parts = [p.strip() for p in re.split(r"\s*,\s*", unit) if p.strip()]
+    pred_pat = re.compile(r"\b(?:is|are|mandatory|required|optional|not\s+required|not\s+needed|needed|pay|pays|paid|certif|exclude|skip|desired|prefer)\b", re.I)
+    if len(comma_parts) > 1:
+        skill_pred_parts = [p for p in comma_parts if (pat.search(p) or other_pat.search(p)) and pred_pat.search(p)]
+        if len(skill_pred_parts) >= 2 and any(pat.search(p) for p in comma_parts):
+            kept_c = [p for p in comma_parts if pat.search(p)]
+            if kept_c:
+                return " ".join(kept_c)
+    return unit
+
+
+def _extract_source_track_signals(
+    text: str,
+    *,
+    known_skills: List[str],
+    client_name: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Scan all source sentences/clauses to assemble field-level track evidence without dataset hardcoding."""
+    all_skills = sorted({s.strip() for s in known_skills if s and s.strip()})
+    syns_map = _skill_synonyms_map(all_skills)
+    units = _split_source_units_for_tracks(text or "", syns_map=syns_map)
+
+    # Identify any global (non-skill-specific) uncertain certification sentence in the text
+    any_skill_pat = (
+        re.compile(r"\b(?:" + "|".join(s for slist in syns_map.values() for s in slist) + r")\b", re.I)
+        if syns_map
+        else None
+    )
+    global_cert_unc_quote = ""
+    global_cert_unc_subset = False
+    global_has_any_uncertain_cert = False
+    for u in units:
+        if _CERT_UNCERTAIN_RE.search(u):
+            global_has_any_uncertain_cert = True
+            if not any_skill_pat or not any_skill_pat.search(u):
+                if not global_cert_unc_quote:
+                    global_cert_unc_quote = u
+                if _SUBSET_CERT_WORD_RE.search(u):
+                    global_cert_unc_subset = True
+
+    out: Dict[str, Dict[str, Any]] = {}
+    any_track_explicit_cert = False
+
+    for sk in all_skills:
+        sk_l = sk.casefold()
+        sk_syns = syns_map.get(sk_l, [re.escape(sk_l)])
+        sk_pat = re.compile(r"\b(?:" + "|".join(sk_syns) + r")\b", re.I)
+
+        matched_clauses: List[str] = []
+        has_train_mand = False
+        has_train_excl = False
+        has_train_opt = False
+        has_train_unc = False
+        req_quote = ""
+
+        payers_found: List[str] = []
+        payer_quote = ""
+
+        cert_req: Optional[bool] = None
+        cert_status = "UNKNOWN"
+        cert_scope = "UNKNOWN"
+        cert_count: Optional[int] = None
+        cert_quote = ""
+        cert_payer: Optional[str] = None
+        cert_saw_req = False
+        cert_saw_not_req = False
+        cert_saw_unc = False
+        contradictions: List[str] = []
+
+        for u in units:
+            if not sk_pat.search(u):
+                continue
+            nc = _narrow_unit_to_skill(u, sk, syns_map)
+            matched_clauses.append(nc)
+            nc_low = nc.casefold()
+            nc_no_cert_neg = _strip_cert_negation_phrases(nc)
+            nc_train_only = _CERT_POS_CLAUSE_RE.sub(" ", nc_no_cert_neg)
+            nc_train_pos = re.sub(
+                r"\b(?:(?:is|are|will\s+be|was|were)\s+)?not\s+(?:mandatory|required|needed|essential|compulsory)\b",
+                " ",
+                nc_train_only,
+                flags=re.I,
+            )
+
+            # Training requirement signals
+            u_excl = bool(
+                _TRACK_EXCL_RE.search(nc_no_cert_neg)
+                or re.search(rf"\bno\s+{re.escape(sk_l)}\b", nc_no_cert_neg, re.I)
+                or re.search(rf"\b{re.escape(sk_l)}\s+(?:training\s+)?(?:is|are)\s+not\s+(?:needed|required)\b", nc_no_cert_neg, re.I)
+            )
+            u_mand = bool(
+                _TRACK_MANDATORY_RE.search(nc_train_pos)
+                or re.search(r"\b(?:training|skills?)\s+(?:is|are)\s+(?:mandatory|required|compulsory|essential)\b", nc_train_pos, re.I)
+            )
+            u_opt = bool(_TRACK_OPTIONAL_RE.search(nc_train_pos))
+            u_unc = bool(_TRACK_UNCERTAIN_RE.search(nc_train_pos))
+
+            if u_excl:
+                has_train_excl = True
+                if not req_quote:
+                    req_quote = u
+            if u_mand:
+                has_train_mand = True
+                req_quote = u  # Prefer explicit mandatory sentence
+            if u_opt and not u_mand:
+                has_train_opt = True
+                if not req_quote:
+                    req_quote = u
+            if u_unc and not u_mand:
+                has_train_unc = True
+                if not req_quote:
+                    req_quote = u
+
+            # Payer signals
+            unit_payers = _detect_payer_mentions(nc, client_name=client_name)
+            if unit_payers:
+                for p in unit_payers:
+                    if p not in payers_found:
+                        payers_found.append(p)
+                if not payer_quote:
+                    payer_quote = u
+                if re.search(r"\bcertif", nc, re.I) and not re.search(r"\btraining\b", nc, re.I) and len(unit_payers) == 1:
+                    cert_payer = unit_payers[0]
+
+            # Certification signals
+            if re.search(r"\bcertif", nc_low):
+                nc_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", nc)
+                u_c_unc = bool(_CERT_UNCERTAIN_RE.search(nc))
+                u_c_not_req = bool(_CERT_NOT_REQ_RE.search(nc_sans_unc))
+                u_c_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", nc_sans_unc)))
+                if u_c_unc:
+                    cert_saw_unc = True
+                    if not cert_quote:
+                        cert_quote = u
+                    if _SUBSET_CERT_WORD_RE.search(nc):
+                        cert_scope = "UNCONFIRMED_SUBSET"
+                if u_c_not_req:
+                    cert_saw_not_req = True
+                    cert_quote = u
+                if u_c_req:
+                    cert_saw_req = True
+                    cert_quote = u
+                    sub_m = _SUBSET_CERT_COUNT_RE.search(nc)
+                    if sub_m and not re.search(rf"\ball\s+{sub_m.group(1)}\b", nc, re.I):
+                        cert_count = int(sub_m.group(1))
+                        cert_scope = "SUBSET"
+                    elif _SUBSET_CERT_WORD_RE.search(nc) and not re.search(r"\ball\s+(?:\d+\s+)?(?:trainees?|candidates?|learners?|freshers?)\b", nc, re.I):
+                        cert_scope = "SUBSET"
+                    elif cert_scope == "UNKNOWN":
+                        cert_scope = "ALL_TRAINEES"
+
+        if cert_saw_req and cert_saw_not_req:
+            cert_req = None
+            cert_status = "CONFLICTED"
+            contradictions.append(f"Conflicting certification instructions detected for {sk}.")
+        elif cert_saw_unc and not (cert_saw_req or cert_saw_not_req):
+            cert_req = None
+            cert_status = "UNCONFIRMED"
+            if cert_scope == "UNKNOWN" and _SUBSET_CERT_WORD_RE.search(cert_quote):
+                cert_scope = "UNCONFIRMED_SUBSET"
+        elif cert_saw_req:
+            cert_req = True
+            cert_status = "KNOWN"
+            any_track_explicit_cert = True
+            if cert_scope == "UNKNOWN":
+                cert_scope = "SUBSET" if cert_count is not None else "ALL_TRAINEES"
+        elif cert_saw_not_req:
+            cert_req = False
+            cert_status = "KNOWN"
+            cert_scope = "NONE"
+            any_track_explicit_cert = True
+        elif not has_train_excl and global_cert_unc_quote:
+            cert_req = None
+            cert_status = "UNCONFIRMED"
+            cert_scope = "UNCONFIRMED_SUBSET" if global_cert_unc_subset else "UNKNOWN"
+            cert_quote = global_cert_unc_quote
+
+        if has_train_mand and has_train_excl:
+            contradictions.append(f"Conflicting scope statements for track '{sk}' (both mandatory and excluded).")
+        if len(payers_found) > 1:
+            contradictions.append(f"Conflicting payer instructions detected for {sk}: {', '.join(payers_found)}.")
+
+        best_quote = req_quote or payer_quote or cert_quote or (matched_clauses[0] if matched_clauses else "")
+        out[sk_l] = {
+            "skill": sk,
+            "matched_clauses": matched_clauses,
+            "has_train_mand": has_train_mand,
+            "has_train_excl": has_train_excl,
+            "has_train_opt": has_train_opt,
+            "has_train_unc": has_train_unc,
+            "requirement_quote": req_quote,
+            "payer_quote": payer_quote,
+            "certification_quote": cert_quote,
+            "best_quote": best_quote,
+            "detected_payers": payers_found,
+            "cert_req": cert_req,
+            "cert_status": cert_status,
+            "cert_scope": cert_scope,
+            "cert_count": cert_count,
+            "cert_payer": cert_payer,
+            "contradictions": contradictions,
+        }
+
+    # If another mentioned track explicitly established certification expectations and there is zero global
+    # certification uncertainty, an active mentioned track with an explicit known payer but zero cert mention
+    # carries INFERRED non-certification.
+    if any_track_explicit_cert and not global_has_any_uncertain_cert:
+        for sig in out.values():
+            if (
+                sig["matched_clauses"]
+                and not sig["has_train_excl"]
+                and sig["cert_req"] is None
+                and sig["cert_status"] == "UNKNOWN"
+                and len(sig["detected_payers"]) == 1
+            ):
+                sig["cert_req"] = False
+                sig["cert_status"] = "INFERRED"
+                sig["cert_scope"] = "NONE"
+
+    return out
 
 
 def _try_locate_value_span_in_source(fname: str, val: Any, source_text: str) -> Optional[str]:
@@ -1792,7 +2218,17 @@ def validate_scalar_fields_semantic(
                 hard_errs.append(f"Field 'location' value '{city_val}' is negated in quote '{enclosing}'.")
                 continue
             # Also verify brief does not contradict if enclosing has another primary city cue without city_val
-            if status == "KNOWN":
+            if status == "CONFLICTED" and not re.search(rf"\b(?:not\s+(?:in|at)|except)\s+{re.escape(city_low)}\b", target_source.casefold()):
+                other_hits = [
+                    c for c in known_cities_clean
+                    if c.casefold() != city_low and re.search(rf"\b{re.escape(c.casefold())}\b", target_source.casefold())
+                ]
+                if not other_hits:
+                    f.extraction_status = "KNOWN"
+                    f.review_required = False
+                    f.validation_status = "VERIFIED"
+                    warnings.append(f"Field 'location' false CONFLICTED normalized to KNOWN ({city_val}).")
+            if f.extraction_status == "KNOWN":
                 f.validation_status = "VERIFIED"
 
         elif fname == "headcount":
@@ -1809,42 +2245,70 @@ def validate_scalar_fields_semantic(
             if status == "KNOWN" and (_APPROX_QTY_RE.search(q_no_dates) or _APPROX_QTY_RE.search(enc_no_dates)):
                 hard_errs.append(f"Field 'headcount' marked KNOWN despite approximate/uncertain phrasing in '{enclosing}'.")
                 continue
-            if status == "KNOWN":
+            if status == "CONFLICTED" and not _APPROX_QTY_RE.search(enc_no_dates):
+                hc_hits = {
+                    int(m.group(1))
+                    for m in re.finditer(r"\b(\d{1,4})\s+(?:trainees?|freshers?|candidates?|people|associates?|profiles?)\b", target_source, re.I)
+                }
+                if len(hc_hits) <= 1:
+                    f.extraction_status = "KNOWN"
+                    f.review_required = False
+                    f.validation_status = "VERIFIED"
+                    warnings.append(f"Field 'headcount' false CONFLICTED normalized to KNOWN ({val}).")
+            if f.extraction_status == "KNOWN":
                 f.validation_status = "VERIFIED"
 
         elif fname in {"start_date", "interview_date", "offer_date", "joining_date"}:
             norm_iso = normalize_field_value(fname, val, default_year=default_year)
-            if status == "KNOWN":
+            milestone_kw_map = {
+                "start_date": r"\b(start|starts|starting|begin|commence|kickoff|kick\s+off|training)\b",
+                "interview_date": r"\b(interview|interviews|assessment|selection)\b",
+                "offer_date": r"\b(offer|offers|rollout)\b",
+                "joining_date": r"\b(join|joining|onboard|onboarding)\b",
+            }
+            if status in {"KNOWN", "CONFLICTED"}:
                 if not isinstance(norm_iso, str) or not re.match(r"^\d{4}-\d{2}-\d{2}$", norm_iso):
-                    hard_errs.append(f"Field '{fname}' marked KNOWN without exact ISO date (got {val!r}).")
+                    if status == "KNOWN":
+                        hard_errs.append(f"Field '{fname}' marked KNOWN without exact ISO date (got {val!r}).")
                     continue
                 if _RFC822_ENVELOPE_LINE_RE.match(q) and not re.search(r"\b(start|interview|offer|join|onboard|training)\b", q_low):
                     hard_errs.append(f"Field '{fname}' cannot cite email envelope header '{q}' as a project milestone.")
                     continue
+                milestone_kw = fname.replace("_date", "")
                 if _VAGUE_DATE_RE.search(q_low) or _VAGUE_DATE_RE.search(enc_low):
-                    milestone_kw = fname.replace("_date", "")
                     sub_clauses = [c.strip() for c in re.split(r"[.;,]", enclosing) if c.strip()]
                     matching_subs = [c for c in sub_clauses if milestone_kw in c.casefold() or _parse_human_date(c, default_year=default_year) == norm_iso]
                     check_target = " ".join(matching_subs) if matching_subs else enclosing
                     if _VAGUE_DATE_RE.search(check_target.casefold()):
-                        hard_errs.append(f"Field '{fname}' marked KNOWN despite vague/tentative phrasing in '{check_target}'.")
+                        if status == "KNOWN":
+                            hard_errs.append(f"Field '{fname}' marked KNOWN despite vague/tentative phrasing in '{check_target}'.")
                         continue
                 dates_in_q = _extract_all_dates_from_text(q, default_year=default_year)
                 if norm_iso not in dates_in_q:
-                    hard_errs.append(f"Field '{fname}' date '{norm_iso}' does not match any date in supporting_quote '{q}'.")
+                    if status == "KNOWN":
+                        hard_errs.append(f"Field '{fname}' date '{norm_iso}' does not match any date in supporting_quote '{q}'.")
                     continue
-                milestone_kw_map = {
-                    "start_date": r"\b(start|starts|starting|begin|commence|kickoff|kick\s+off|training)\b",
-                    "interview_date": r"\b(interview|interviews|assessment|selection)\b",
-                    "offer_date": r"\b(offer|offers|rollout)\b",
-                    "joining_date": r"\b(join|joining|onboard|onboarding)\b",
-                }
                 other_kws = [pat for k, pat in milestone_kw_map.items() if k != fname]
                 if not re.search(milestone_kw_map[fname], enc_low) and any(re.search(op, enc_low) for op in other_kws):
                     hard_errs.append(f"Field '{fname}' quote '{enclosing}' describes a different milestone.")
                     continue
-                f.value = norm_iso
-                f.validation_status = "VERIFIED"
+                if status == "CONFLICTED":
+                    # Only keep CONFLICTED if target_source actually contains contradictory dates for THIS milestone
+                    ms_pat = re.compile(milestone_kw_map[fname], re.I)
+                    ms_dates: set[str] = set()
+                    for ln in _strip_rfc822_envelope_lines(target_source).splitlines():
+                        if ms_pat.search(ln):
+                            ms_dates.update(_extract_all_dates_from_text(ln, default_year=default_year))
+                    if len(ms_dates) <= 1:
+                        f.extraction_status = "KNOWN"
+                        f.review_required = False
+                        f.validation_status = "VERIFIED"
+                        f.value = norm_iso
+                        warnings.append(f"Field '{fname}' false CONFLICTED normalized to KNOWN (single unambiguous date {norm_iso}).")
+                else:
+                    f.value = norm_iso
+                    f.validation_status = "VERIFIED"
+                    f.review_required = False
 
         elif fname == "work_mode":
             wm = str(val).casefold()
@@ -1862,7 +2326,15 @@ def validate_scalar_fields_semantic(
             elif wm == "hybrid" and "hybrid" not in enc_low:
                 hard_errs.append(f"Field 'work_mode'='hybrid' unsupported by quote '{enclosing}'.")
                 continue
-            if status == "KNOWN":
+            if status == "CONFLICTED":
+                has_off = bool(re.search(r"\b(off[- ]?site|remote(?:ly)?|work\s+from\s+home|wfh)\b", target_source.casefold()))
+                has_on = bool(re.search(r"\b(on[- ]?site|in[- ]?office|wfo)\b", target_source.casefold()))
+                if not (has_off and has_on):
+                    f.extraction_status = "KNOWN"
+                    f.review_required = False
+                    f.validation_status = "VERIFIED"
+                    warnings.append(f"Field 'work_mode' false CONFLICTED normalized to KNOWN ({wm}).")
+            if f.extraction_status == "KNOWN":
                 f.validation_status = "VERIFIED"
 
         elif fname == "training_mode_preference":
@@ -1881,7 +2353,15 @@ def validate_scalar_fields_semantic(
                 if not re.search(r"\b(online|virtual|live\s+remote|zoom|teams)\b", enc_low):
                     hard_errs.append(f"Field 'training_mode_preference'='online' unsupported by quote '{enclosing}'.")
                     continue
-            if status == "KNOWN":
+            if status == "CONFLICTED":
+                has_cls = bool(re.search(r"\b(classroom|in[- ]?person|offline\s+training)\b", target_source.casefold()))
+                has_onl = bool(re.search(r"\b(?:(?:online|virtual|live\s+remote)(?:[- ]based)?\s+training|online\s+delivery)\b", target_source.casefold()))
+                if not (has_cls and has_onl):
+                    f.extraction_status = "KNOWN"
+                    f.review_required = False
+                    f.validation_status = "VERIFIED"
+                    warnings.append(f"Field 'training_mode_preference' false CONFLICTED normalized to KNOWN ({tm}).")
+            if f.extraction_status == "KNOWN":
                 f.validation_status = "VERIFIED"
 
         elif fname == "preferred_vendor":
@@ -1951,10 +2431,11 @@ def validate_tracks_semantic(
     client_name: Optional[str] = None,
     source_texts_by_doc_id: Optional[Dict[int, str]] = None,
 ) -> Tuple[List[str], List[str]]:
-    """Semantic validation for TrackRequirements: verifies skill, scope (mandatory vs desired/excluded), payer, and certification."""
+    """Semantic validation & attribute reconciliation for TrackRequirements across multi-sentence evidence."""
     hard_errs: List[str] = []
     warnings: List[str] = []
-    syns_map = _skill_synonyms_map(known_skills + [t.skill for t in tracks])
+    all_skills = list(dict.fromkeys(known_skills + [t.skill for t in tracks]))
+    syns_map = _skill_synonyms_map(all_skills)
     src_map = dict(source_texts_by_doc_id or {})
     clean_brief = _strip_rfc822_envelope_lines(brief_text or "")
     low_brief = clean_brief.casefold()
@@ -1968,11 +2449,31 @@ def validate_tracks_semantic(
         if re.search(r"\bcertif", ln, re.I)
     ).casefold()
 
+    signals_cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    def _get_signals(src_txt: str) -> Dict[str, Dict[str, Any]]:
+        key = str(hash(src_txt))
+        if key not in signals_cache:
+            signals_cache[key] = _extract_source_track_signals(
+                src_txt,
+                known_skills=all_skills,
+                client_name=client_name,
+            )
+        return signals_cache[key]
+
     for t in tracks:
         target_src = brief_text
         if t.source_document_id is not None and t.source_document_id in src_map:
             target_src = src_map[t.source_document_id]
+        # Accept valid quote from supporting_quote OR verified attribute-level quotes
         quote_ok = bool(t.supporting_quote and verify_quote_in_source(t.supporting_quote, target_src))
+        if not quote_ok and t.evidence_by_attribute:
+            for attr_q in t.evidence_by_attribute.values():
+                aq_s = str(attr_q or "").strip()
+                if aq_s and verify_quote_in_source(aq_s, target_src):
+                    t.supporting_quote = aq_s
+                    quote_ok = True
+                    break
         if not quote_ok and src_map:
             for alt_id, alt_txt in src_map.items():
                 if t.supporting_quote and verify_quote_in_source(t.supporting_quote, alt_txt):
@@ -1985,28 +2486,73 @@ def validate_tracks_semantic(
             continue
 
         target_body = _strip_rfc822_envelope_lines(target_src or "")
+        src_sigs = _get_signals(target_body or target_src or "")
+        sig = src_sigs.get(t.skill.casefold())
         enclosing = _expand_quote_in_source(t.supporting_quote, target_src)
-        skill_clause = _extract_skill_clause(t.skill, enclosing, known_skills)
+        skill_clause = _extract_skill_clause(t.skill, enclosing, all_skills)
         # If brief has more context on the skill than the partial snippet, also inspect brief's clause for this skill
-        brief_skill_clause = _extract_skill_clause(t.skill, target_body or brief_text, known_skills)
-        combined_skill_ctx = f"{t.supporting_quote} {skill_clause} {brief_skill_clause}".casefold()
+        brief_skill_clause = _extract_skill_clause(t.skill, target_body or brief_text, all_skills)
+        attr_q_joined = " ".join(str(v) for v in (t.evidence_by_attribute or {}).values() if v)
+        combined_skill_ctx = f"{t.supporting_quote} {attr_q_joined} {skill_clause} {brief_skill_clause}".casefold()
 
-        # Verify quote actually references this skill or one of its known synonyms
+        # Verify quote (or attribute quotes) actually references this skill or one of its known synonyms
         sk_syns = syns_map.get(t.skill.casefold(), [re.escape(t.skill.casefold())])
         sk_pat = re.compile(r"\b(?:" + "|".join(sk_syns) + r")\b", re.I)
-        if not sk_pat.search(enclosing) and not sk_pat.search(t.supporting_quote):
+        if not sk_pat.search(enclosing) and not sk_pat.search(t.supporting_quote) and not sk_pat.search(attr_q_joined):
             hard_errs.append(f"Track '{t.skill}' supporting_quote '{t.supporting_quote}' does not mention '{t.skill}'.")
             continue
 
-        # 1. Training scope (required: True vs False vs None)
-        has_excl = bool(_TRACK_EXCL_RE.search(combined_skill_ctx) or re.search(rf"\bno\s+{re.escape(t.skill.casefold())}\b", combined_skill_ctx))
-        # Do not treat "<skill> certification is not required" as excluding the skill training itself
-        if has_excl and re.search(rf"\b{re.escape(t.skill.casefold())}\s+certif(?:ication|ied)?\s+(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory)\b", combined_skill_ctx):
-            non_cert_ctx = re.sub(rf"\b{re.escape(t.skill.casefold())}\s+certif(?:ication|ied)?\s+(?:is\s+|are\s+)?not\s+(?:required|needed|mandatory)\b", "", combined_skill_ctx)
-            has_excl = bool(_TRACK_EXCL_RE.search(non_cert_ctx) or re.search(rf"\bno\s+{re.escape(t.skill.casefold())}\b", non_cert_ctx))
-        has_mandatory = bool(_TRACK_MANDATORY_RE.search(combined_skill_ctx))
-        has_optional = bool(_TRACK_OPTIONAL_RE.search(combined_skill_ctx))
-        has_uncertain_mod = bool(_TRACK_UNCERTAIN_RE.search(combined_skill_ctx))
+        # Attach grounded attribute-level quotes & EvidenceRecords from source signals
+        if sig:
+            if not isinstance(t.evidence_by_attribute, dict):
+                t.evidence_by_attribute = {}
+            for a_name, q_key in (("required", "requirement_quote"), ("payer", "payer_quote"), ("certification", "certification_quote")):
+                q_str = str(sig.get(q_key) or "").strip()
+                if q_str and not t.evidence_by_attribute.get(a_name):
+                    t.evidence_by_attribute[a_name] = q_str[:240]
+                    ev_rec = build_evidence_record(
+                        field_name=f"track:{t.skill}.{a_name}",
+                        supporting_quote=q_str,
+                        source_text=target_src,
+                        source_document_id=t.source_document_id,
+                        extraction_method="source_signal",
+                    )
+                    if ev_rec.verified_in_source:
+                        t.evidence_records = _merge_evidence_records(t.evidence_records, [ev_rec])
+
+        # 1. Training scope (required: True vs False vs None) — strip cert-only negations before checking training exclusion!
+        ctx_no_cert_neg = _strip_cert_negation_phrases(combined_skill_ctx)
+        ctx_train_pos = re.sub(
+            r"\b(?:(?:is|are|will\s+be|was|were)\s+)?not\s+(?:mandatory|required|needed|essential|compulsory)\b",
+            " ",
+            ctx_no_cert_neg,
+            flags=re.I,
+        )
+        has_excl = bool(_TRACK_EXCL_RE.search(ctx_no_cert_neg) or re.search(rf"\bno\s+{re.escape(t.skill.casefold())}\b", ctx_no_cert_neg))
+        if sig and sig["has_train_excl"] and not sig["has_train_mand"]:
+            has_excl = True
+        has_mandatory = bool(_TRACK_MANDATORY_RE.search(ctx_train_pos) or (sig and sig["has_train_mand"]))
+        has_optional = bool(_TRACK_OPTIONAL_RE.search(ctx_train_pos) or (sig and sig["has_train_opt"]))
+        has_uncertain_mod = bool(_TRACK_UNCERTAIN_RE.search(ctx_train_pos) or (sig and sig["has_train_unc"]))
+
+        if t.required is None:
+            if has_excl and not has_mandatory:
+                t.required = False
+                t.requirement_scope = "NOT_REQUIRED"
+                t.certification_scope = "NONE"
+                # Prevent 4B confusion where "Logic training is not required" was mapped to certification_required=False
+                if t.certification_required is False and (not sig or sig["cert_req"] is not False):
+                    t.certification_required = None
+                    t.certification_status = "KNOWN"
+                t.notes = (t.notes + " Reconciled to not_required from explicit training exclusion.").strip()
+                warnings.append(f"Track '{t.skill}' required=None reconciled to False from explicit exclusion in source.")
+            elif has_mandatory and not has_excl and not has_uncertain_mod:
+                t.required = True
+                t.requirement_scope = "REQUIRED"
+                t.notes = (t.notes + " Reconciled to required=True from explicit mandatory statement.").strip()
+                warnings.append(f"Track '{t.skill}' required=None reconciled to True from explicit mandatory clause.")
+            elif has_optional and not has_mandatory:
+                t.requirement_scope = "PROPOSED"
 
         if t.required is True:
             if has_excl and not has_mandatory:
@@ -2017,17 +2563,34 @@ def validate_tracks_semantic(
                 continue
             if has_uncertain_mod and not has_mandatory:
                 t.required = None
+                t.requirement_scope = "PROPOSED"
                 t.notes = (t.notes + " Uncertain requirement — confirm if mandatory.").strip()
                 warnings.append(f"Track '{t.skill}' downgraded from mandatory to uncertain based on '{skill_clause}'.")
-        elif t.required is False:
+            else:
+                t.requirement_scope = "REQUIRED"
+        if t.required is False:
             if not has_excl:
                 hard_errs.append(f"Track '{t.skill}' marked excluded (required=False) without exclusion evidence in '{enclosing}'.")
                 continue
+            t.requirement_scope = "NOT_REQUIRED"
+            t.certification_scope = "NONE"
+            if t.certification_required is False and (not sig or sig["cert_req"] is not False):
+                t.certification_required = None
+            t.certification_status = "KNOWN"
+            if t.payer == "UNKNOWN":
+                t.payer_status = "KNOWN"
             continue  # Excluded tracks do not need payer/cert verification
 
         # 2. Payer validation (negation-safe and dynamic client-org-name-aware)
-        payer_scope_ctx = "\n".join(p for p in (t.supporting_quote, skill_clause, brief_skill_clause, global_payer_lines) if p)
-        detected_payers = _detect_payer_mentions(payer_scope_ctx, client_name=client_name)
+        payer_scope_ctx = "\n".join(p for p in (t.supporting_quote, attr_q_joined, skill_clause, brief_skill_clause, global_payer_lines) if p)
+        detected_payers = list(sig["detected_payers"]) if (sig and sig["detected_payers"]) else _detect_payer_mentions(payer_scope_ctx, client_name=client_name)
+        if not detected_payers:
+            detected_payers = _detect_payer_mentions(payer_scope_ctx, client_name=client_name)
+
+        if t.payer == "UNKNOWN" and len(detected_payers) == 1 and t.payer_status != "CONFLICTED":
+            t.payer = detected_payers[0]
+            t.payer_status = "KNOWN"
+            warnings.append(f"Track '{t.skill}' payer reconciled to '{t.payer}' from verified source clause.")
 
         if t.payer != "UNKNOWN" or t.payer_status == "KNOWN":
             if t.payer == "UNKNOWN" and t.payer_status == "KNOWN":
@@ -2040,14 +2603,28 @@ def validate_tracks_semantic(
                 hard_errs.append(f"Track '{t.skill}' assigned payer '{t.payer}' without supporting payer evidence in brief/quote.")
             elif _COST_DEFER_RE.search(payer_scope_ctx.casefold()) and not detected_payers:
                 hard_errs.append(f"Track '{t.skill}' assigned payer '{t.payer}' while source says cost is to be discussed.")
+            elif len(detected_payers) == 1 and t.payer == detected_payers[0] and t.payer_status in {"UNKNOWN", "UNCONFIRMED", "CONFLICTED"}:
+                t.payer_status = "KNOWN"
 
-        # 3. Certification validation (explicit per-skill yes/no outside uncertain/negative phrases overrides vague brief-wide phrasing)
-        cert_ctx = f"{t.supporting_quote.casefold()} {skill_clause.casefold()} {brief_skill_clause.casefold()}"
+        # 3. Certification validation & reconciliation (tri-state + scope-aware)
+        cert_ctx = f"{t.supporting_quote.casefold()} {attr_q_joined.casefold()} {skill_clause.casefold()} {brief_skill_clause.casefold()}"
         cert_ctx_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", cert_ctx)
         brief_cert_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", brief_cert_lines)
-        cert_has_not_req = bool(_CERT_NOT_REQ_RE.search(cert_ctx_sans_unc))
-        cert_has_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", cert_ctx_sans_unc)))
-        cert_has_uncertain = bool(_CERT_UNCERTAIN_RE.search(cert_ctx) or (not cert_has_req and not cert_has_not_req and _CERT_UNCERTAIN_RE.search(brief_cert_lines or low_brief)))
+        cert_has_not_req = bool(_CERT_NOT_REQ_RE.search(cert_ctx_sans_unc) or (sig and sig["cert_req"] is False))
+        cert_has_req = bool(_CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", cert_ctx_sans_unc)) or (sig and sig["cert_req"] is True))
+        cert_has_uncertain = bool(
+            _CERT_UNCERTAIN_RE.search(cert_ctx)
+            or (sig and sig["cert_status"] == "UNCONFIRMED")
+            or (not cert_has_req and not cert_has_not_req and _CERT_UNCERTAIN_RE.search(brief_cert_lines or low_brief))
+        )
+
+        if t.certification_required is None and sig and sig["cert_status"] == "KNOWN" and sig["cert_req"] is not None and not cert_has_uncertain:
+            t.certification_required = sig["cert_req"]
+            t.certification_status = "KNOWN"
+            t.certification_scope = sig["cert_scope"]
+            if sig.get("cert_count") is not None:
+                t.certification_count = sig["cert_count"]
+            warnings.append(f"Track '{t.skill}' certification reconciled to {t.certification_required} from verified source clause.")
 
         if t.certification_required is True:
             if cert_has_uncertain and not cert_has_req:
@@ -2056,13 +2633,35 @@ def validate_tracks_semantic(
             if not cert_has_req and not _CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", brief_cert_sans_unc)):
                 hard_errs.append(f"Track '{t.skill}' marked certification_required=True without supporting certification requirement in brief.")
                 continue
+            t.certification_status = "KNOWN"
+            if sig and sig.get("cert_scope") in {"ALL_TRAINEES", "SUBSET"}:
+                t.certification_scope = sig["cert_scope"]
+                if sig.get("cert_count") is not None:
+                    t.certification_count = sig["cert_count"]
+            elif t.certification_scope not in {"ALL_TRAINEES", "SUBSET"}:
+                t.certification_scope = "SUBSET" if t.certification_count else "ALL_TRAINEES"
         elif t.certification_required is False:
             if cert_has_uncertain:
                 hard_errs.append(f"Track '{t.skill}' converted uncertain certification into Not Required (False).")
                 continue
-            if t.certification_status == "KNOWN" and not cert_has_not_req and not _CERT_NOT_REQ_RE.search(brief_cert_sans_unc):
+            if cert_has_not_req or _CERT_NOT_REQ_RE.search(brief_cert_sans_unc):
+                t.certification_status = "KNOWN"
+                t.certification_scope = "NONE"
+            elif t.certification_status == "KNOWN":
                 hard_errs.append(f"Track '{t.skill}' marked certification_status='KNOWN' (Not Required) without explicit exclusion evidence.")
                 continue
+            elif t.certification_status == "INFERRED":
+                pass  # Preserve explicit INFERRED marker when supplied cleanly
+            else:
+                # Model left certification_required=False without explicit negation or INFERRED claim -> keep tri-state uncertain
+                t.certification_required = None
+                t.certification_status = "UNCONFIRMED" if cert_has_uncertain else "UNKNOWN"
+                t.certification_scope = sig["cert_scope"] if sig else "UNKNOWN"
+        else:
+            if cert_has_uncertain:
+                t.certification_status = "UNCONFIRMED"
+                if sig and sig.get("cert_scope") != "UNKNOWN":
+                    t.certification_scope = sig["cert_scope"]
 
     return hard_errs, warnings
 
@@ -2198,8 +2797,10 @@ def _merge_track_chunk_results(
             prev = by_skill[k]
             if prev.required is None and t.required is not None:
                 prev.required = t.required
+                prev.requirement_scope = t.requirement_scope
             elif prev.required is not None and t.required is not None and prev.required != t.required:
                 prev.required = None
+                prev.requirement_scope = "PROPOSED"
                 contradictions.append(f"Conflicting requirement scope across brief sections for track '{t.skill}'.")
             if prev.payer == "UNKNOWN" and t.payer != "UNKNOWN":
                 prev.payer = t.payer
@@ -2211,9 +2812,15 @@ def _merge_track_chunk_results(
             if prev.certification_required is None and t.certification_required is not None:
                 prev.certification_required = t.certification_required
                 prev.certification_status = t.certification_status
+                prev.certification_scope = t.certification_scope
+                prev.certification_count = t.certification_count
             elif prev.certification_status != "KNOWN" and t.certification_status == "KNOWN":
                 prev.certification_required = t.certification_required
                 prev.certification_status = t.certification_status
+                prev.certification_scope = t.certification_scope
+                prev.certification_count = t.certification_count
+            if t.evidence_by_attribute:
+                prev.evidence_by_attribute = {**(prev.evidence_by_attribute or {}), **t.evidence_by_attribute}
             prev.evidence_records = _merge_evidence_records(prev.evidence_records, t.evidence_records)
             if not (prev.supporting_quote or "").strip() and (t.supporting_quote or "").strip():
                 prev.supporting_quote = t.supporting_quote.strip()
@@ -2297,20 +2904,21 @@ def run_planner_agent(
                 unresolved_keys.append(k)
         if existing_requirements.get("_tracks"):
             prior_compact["tracks"] = [
-                {"skill": t.get("skill"), "required": t.get("required"), "payer": t.get("payer"), "cert": t.get("certification_required")}
+                f"{t.get('skill')}(req={t.get('required')},pay={t.get('payer')},cert={t.get('certification_required')})"
                 for t in (existing_requirements.get("_tracks") or [])
                 if isinstance(t, dict) and t.get("skill")
             ]
 
     ctx_summary: Dict[str, Any] = {
         "available_skills": known_skills,
-        "available_cities": [c for c in known_cities if not c.startswith("(")][:25],
         "policy_version": policy.get("version_tag"),
     }
+    if not prior_compact.get("location"):
+        ctx_summary["available_cities"] = [c for c in known_cities if not c.startswith("(")][:25]
     if prior_compact:
-        ctx_summary["already_confirmed_do_not_reask"] = prior_compact
+        ctx_summary["confirmed"] = prior_compact
         if unresolved_keys:
-            ctx_summary["focus_unresolved_fields"] = unresolved_keys
+            ctx_summary["focus_unresolved"] = unresolved_keys
     if parsed_meta.is_gmail_export or parsed_meta.is_forwarded:
         ctx_summary["email_note"] = {
             "is_forwarded": parsed_meta.is_forwarded,
@@ -2331,6 +2939,11 @@ def run_planner_agent(
     # Trim optional context fields cleanly if tight on low-RAM context window
     if sys_tokens + estimate_tokens(ctx_json) + max(max_schema_tokens, combined_schema_tokens) + 420 > budget.context_length:
         ctx_summary.pop("available_cities", None)
+        ctx_json = json.dumps(ctx_summary, ensure_ascii=False)
+    if sys_tokens + estimate_tokens(ctx_json) + combined_schema_tokens + 420 > budget.context_length and "confirmed" in ctx_summary:
+        # Keep only client_name & tracks hint if ultra-tight at 1536/2048
+        trimmed_c = {k: v for k, v in prior_compact.items() if k in {"client_name", "location", "tracks"}}
+        ctx_summary["confirmed"] = trimmed_c
         ctx_json = json.dumps(ctx_summary, ensure_ascii=False)
 
     module_num_predict = min(budget.max_output_tokens, max(256, min(512, budget.context_length // 3)))
