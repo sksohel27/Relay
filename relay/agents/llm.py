@@ -218,6 +218,9 @@ def invoke_and_validate(
                 "duration_ms": total_ms,
                 "cache_hit": bool(resp.get("cache_hit")),
                 "is_live_llm": bool(resp.get("is_live_llm")),
+                "prompt_eval_count": resp.get("prompt_eval_count"),
+                "eval_count": resp.get("eval_count"),
+                "done_reason": resp.get("done_reason", ""),
                 "validation_results": validation_log,
             }
 
@@ -301,6 +304,9 @@ def invoke_and_validate(
                     "duration_ms": total_ms,
                     "cache_hit": bool(resp.get("cache_hit")),
                     "is_live_llm": bool(resp.get("is_live_llm")),
+                    "prompt_eval_count": resp.get("prompt_eval_count"),
+                    "eval_count": resp.get("eval_count"),
+                    "done_reason": resp.get("done_reason", ""),
                     "validation_results": validation_log,
                 }
         else:
@@ -332,6 +338,7 @@ def invoke_and_validate(
             "is_live_llm": bool(resp.get("is_live_llm")),
             "prompt_eval_count": resp.get("prompt_eval_count"),
             "eval_count": resp.get("eval_count"),
+            "done_reason": resp.get("done_reason", ""),
             "validation_results": validation_log,
         }
 

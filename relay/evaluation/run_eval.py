@@ -1269,6 +1269,11 @@ def run_evaluation_suite(
     live_skipped = 0 if probe_case["status"] == "AVAILABLE" else 1
     det_executed = det_passed + det_failed
     mem_snapshot = get_memory_metrics()
+    unseen_benchmark = run_unseen_generic_benchmark(
+        model_manager=model_manager,
+        include_live_llm=include_live_llm,
+        models=models,
+    )
 
     report: Dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1287,12 +1292,16 @@ def run_evaluation_suite(
             "ev16_note": "EV-16 is an Ollama availability probe only, excluded from extraction accuracy counts.",
             "live_llm_status": live_llm_report.get("execution_status"),
             "real_ocr_status": real_ocr_report.get("execution_status"),
+            "unseen_generic_20_offline_passed": unseen_benchmark["offline_summary"]["passed"],
+            "unseen_generic_20_offline_total": unseen_benchmark["offline_summary"]["total"],
+            "unseen_generic_20_live_status": unseen_benchmark["live_summary"]["execution_status"],
         },
         "cases": all_cases,
         "deterministic_cases": det_cases,
         "availability_probe": probe_case,
         "live_llm_eval": live_llm_report,
         "real_ocr_eval": real_ocr_report,
+        "unseen_generic_benchmark": unseen_benchmark,
         "cached_inference_checks": {
             "note": "Live LLM evaluation always executes with use_cache=False; inference cache behavior is tested independently in relay/tests/test_relay_suite.py.",
         },
@@ -1314,6 +1323,456 @@ def run_evaluation_suite(
         save_path.parent.mkdir(parents=True, exist_ok=True)
         save_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
+
+
+def run_unseen_generic_benchmark(
+    model_manager: Optional[OllamaModelManager] = None,
+    include_live_llm: bool = True,
+    models: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """20-case unseen generic extraction, temporal, attribute-grounding, and reconciliation benchmark.
+
+    Uses completely synthetic organizations/cities outside all assessment fixtures.
+    Clearly separates offline deterministic/simulated metrics from live Ollama uncached execution.
+    """
+    from relay.agents.planner import (
+        _detect_unextracted_source_cues,
+        extract_temporal_metadata,
+        merge_planner_with_existing,
+        validate_tracks_semantic,
+    )
+    from relay.schemas import (
+        PLANNER_COMPACT_COMBINED_JSON_SCHEMA,
+        ExtractedField,
+        PlannerOutput,
+        TrackRequirement,
+    )
+    from relay.services.communication_service import create_draft
+    from relay.services.model_manager import estimate_gbnf_overhead_tokens, estimate_tokens
+
+    policy = {
+        "version_tag": "bench-v1",
+        "min_attendance_pct": 80,
+        "pass_score": 60,
+        "max_assessment_attempts": 2,
+        "trainee_fee_cap_paise": 300000,
+        "abc_approval_threshold_paise": 6000000,
+    }
+    catalog = [
+        {
+            "vendor_batch_id": 901, "vendor_id": 91, "vendor_code": "V-KCH", "vendor_name": "Malabar Skill Works",
+            "city": "Kochi", "mode": "on-site", "skill": "Computer", "batch_code": "MSW-C1",
+            "start_date": "2027-01-04", "end_date": "2027-01-08", "sessions_schedule": "Mon-Fri 10:00-13:00",
+            "seats_left": 30, "seats_total": 30, "fee_per_trainee_paise": 250000, "certification_offered": 1, "certification_fee_paise": 50000,
+        },
+        {
+            "vendor_batch_id": 902, "vendor_id": 92, "vendor_code": "V-SRT", "vendor_name": "Tapi Academy",
+            "city": "Surat", "mode": "online", "skill": "Business", "batch_code": "TAP-B1",
+            "start_date": "2027-02-01", "end_date": "2027-02-05", "sessions_schedule": "Mon-Fri 14:00-17:00",
+            "seats_left": 30, "seats_total": 30, "fee_per_trainee_paise": 220000, "certification_offered": 0, "certification_fee_paise": 0,
+        },
+        {
+            "vendor_batch_id": 903, "vendor_id": 93, "vendor_code": "V-NGP", "vendor_name": "OrangeCity Logic",
+            "city": "Nagpur", "mode": "classroom", "skill": "Logic", "batch_code": "OCL-L1",
+            "start_date": "2027-04-05", "end_date": "2027-04-09", "sessions_schedule": "Mon-Fri 09:00-12:00",
+            "seats_left": 30, "seats_total": 30, "fee_per_trainee_paise": 240000, "certification_offered": 1, "certification_fee_paise": 40000,
+        },
+    ]
+
+    def _run_20_offline() -> List[Dict[str, Any]]:
+        out_rows: List[Dict[str, Any]] = []
+
+        def _make_po(**kw: Any) -> PlannerOutput:
+            def _ef() -> ExtractedField:
+                return ExtractedField(value=None, extraction_status="UNKNOWN", supporting_quote="", confidence_estimate=0.0)
+
+            defaults = {
+                "client_name": _ef(), "contact_name": _ef(), "contact_email": _ef(), "role_title": _ef(),
+                "location": _ef(), "headcount": _ef(), "work_mode": _ef(), "training_mode_preference": _ef(),
+                "preferred_vendor": _ef(), "start_date": _ef(), "interview_date": _ef(), "offer_date": _ef(), "joining_date": _ef(),
+            }
+            defaults.update(kw)
+            return PlannerOutput(**defaults)
+
+        def _rec(cid: str, dim: str, fn: Callable[[], str]) -> None:
+            out_rows.append(_run_case(cid, dim, cid, "deterministic_or_simulated", fn))
+
+        def ev01() -> str:
+            with tempfile.TemporaryDirectory() as td:
+                o = _offline_orch(Path(td))
+                txt = (
+                    "From: Rhea Kulkarni <rhea@kestrellogistics.example.com>\nSubject: Kochi Intake\n\n"
+                    "Kestrel Logistics needs 16 trainees for dispatch coordinator roles in Kochi, employment on-site. "
+                    "We prefer classroom training. Computer training is required, paid by client, certification required. "
+                    "Business and Logic not needed. Start 2027-01-04, interview 2027-01-14, offers 2027-01-18, joining 2027-01-25."
+                )
+                r = run_planner_agent(brief_text=txt, catalog_batches=catalog, reserved_by_batch={}, policy=policy, model_manager=o.model_manager, doc_id=1, allow_fallback=True, default_year=2027)
+                po = r["planner_output"]
+                assert po.headcount.value == 16 and po.start_date.value == "2027-01-04" and po.work_mode.value == "on_site"
+                comp = [t for t in po.tracks if t.skill == "Computer"][0]
+                assert comp.required is True and comp.payer == "CLIENT" and comp.certification_required is True
+                return "EV-GEN-01 explicit brief schema+fields+track ok"
+
+        def ev02() -> str:
+            with tempfile.TemporaryDirectory() as td:
+                o = _offline_orch(Path(td))
+                txt = (
+                    "Banyan FinServe needs 24 trainees in Surat for claims desk, online training preferred, hybrid work. "
+                    "Computer training mandatory, client will pay for Computer training and certification, certification mandatory. "
+                    "Business training mandatory, ABC will pay for Business training, no certification needed. Logic excluded. "
+                    "Training starts 2027-02-01. Interviews 2027-02-11."
+                )
+                r = run_planner_agent(brief_text=txt, catalog_batches=catalog, reserved_by_batch={}, policy=policy, model_manager=o.model_manager, doc_id=1, allow_fallback=True, default_year=2027)
+                by_s = {t.skill: t for t in r["planner_output"].tracks}
+                assert by_s["Computer"].payer == "CLIENT" and by_s["Computer"].certification_required is True
+                assert by_s["Business"].payer == "ABC" and by_s["Business"].certification_required is False
+                assert by_s["Logic"].required is False
+                return "EV-GEN-02 split payer & cert across tracks ok"
+
+        def ev03() -> str:
+            tm = extract_temporal_metadata("early January", quote="starting early January", default_year=2027)
+            assert tm and tm["precision"] == "part_of_month" and tm["normalized_date"] is None
+            assert tm["interval_start"] == "2027-01-01" and tm["interval_end"] == "2027-01-10"
+            return "EV-GEN-03 early January interval 2027-01-01..2027-01-10 ok"
+
+        def ev04() -> str:
+            tm = extract_temporal_metadata("late Jan - early Feb", quote="late Jan - early Feb", default_year=2027)
+            assert tm and tm["precision"] == "multi_month_window"
+            assert tm["interval_start"] == "2027-01-21" and tm["interval_end"] == "2027-02-10"
+            return "EV-GEN-04 cross-month range ok"
+
+        def ev05() -> str:
+            tm = extract_temporal_metadata("Q2 2027", quote="starting Q2 2027", default_year=2027)
+            assert tm and tm["precision"] == "quarter" and tm["interval_start"] == "2027-04-01" and tm["interval_end"] == "2027-06-30"
+            return "EV-GEN-05 quarter interval ok"
+
+        def ev06() -> str:
+            tm = extract_temporal_metadata("first week of May 2027", quote="first week of May 2027", default_year=2027)
+            assert tm and tm["precision"] == "week_of_month" and tm["interval_start"] == "2027-05-01" and tm["interval_end"] == "2027-05-07"
+            return "EV-GEN-06 week-of-month interval ok"
+
+        def ev07() -> str:
+            tm = extract_temporal_metadata("next week", quote="interviews next week", default_year=2027, doc_date_iso="2027-03-03")
+            assert tm and tm["precision"] == "relative" and tm["anchor_source"] == "document_date" and tm["interval_start"] == "2027-03-08"
+            return "EV-GEN-07 anchored relative interval ok"
+
+        def ev08() -> str:
+            prior = {
+                "start_date": {
+                    "value": "early January", "extraction_status": "UNCONFIRMED", "supporting_quote": "starting early January",
+                    "confidence_estimate": 0.65,
+                    "temporal_metadata": extract_temporal_metadata("early January", quote="starting early January", default_year=2026),
+                },
+                "_tracks": [],
+            }
+            new_po = _make_po(
+                start_date=ExtractedField(value="2027-01-05", extraction_status="KNOWN", supporting_quote="Training start: 5 January 2027", confidence_estimate=0.98, source_document_id=2),
+            )
+            decs: List[Dict[str, Any]] = []
+            confs: List[Dict[str, Any]] = []
+            merge_planner_with_existing(new_po, prior, doc_id=2, merge_decisions_out=decs, temporal_conflicts_out=confs)
+            assert new_po.start_date.value == "2027-01-05" and new_po.start_date.extraction_status == "KNOWN"
+            assert confs == [] and any(d["field_key"] == "start_date" and d["action"] == "REFINE" for d in decs)
+            return "EV-GEN-08 temporal REFINE without false conflict ok"
+
+        def ev09() -> str:
+            prior = {
+                "start_date": {
+                    "value": "early January 2027", "extraction_status": "UNCONFIRMED", "supporting_quote": "early January 2027",
+                    "confidence_estimate": 0.65,
+                    "temporal_metadata": extract_temporal_metadata("early January 2027", quote="early January 2027", default_year=2027),
+                },
+                "_tracks": [],
+            }
+            new_po = _make_po(
+                start_date=ExtractedField(value="2027-03-18", extraction_status="KNOWN", supporting_quote="Start date 2027-03-18", confidence_estimate=0.98, source_document_id=2),
+            )
+            decs: List[Dict[str, Any]] = []
+            confs: List[Dict[str, Any]] = []
+            merge_planner_with_existing(new_po, prior, doc_id=2, merge_decisions_out=decs, temporal_conflicts_out=confs)
+            assert new_po.start_date.extraction_status == "CONFLICTED" and len(confs) == 1
+            assert any(d["field_key"] == "start_date" and d["action"] == "CONFLICT" for d in decs)
+            return "EV-GEN-09 out-of-window temporal CONFLICT ok"
+
+        def ev10() -> str:
+            prior = {
+                "start_date": {"value": "2027-01-05", "extraction_status": "KNOWN", "supporting_quote": "Start 2027-01-05", "confidence_estimate": 0.98},
+                "_tracks": [],
+            }
+            new_po = _make_po(
+                start_date=ExtractedField(value="2027-01-19", extraction_status="KNOWN", supporting_quote="Update: we are moving training start to 2027-01-19", confidence_estimate=0.98, source_document_id=2),
+            )
+            decs: List[Dict[str, Any]] = []
+            merge_planner_with_existing(new_po, prior, doc_id=2, merge_decisions_out=decs)
+            assert new_po.start_date.value == "2027-01-19" and new_po.start_date.extraction_status == "KNOWN"
+            assert any(d["field_key"] == "start_date" and d["action"] == "CORRECT" for d in decs)
+            return "EV-GEN-10 explicit correction override CORRECT ok"
+
+        def ev11() -> str:
+            prior = {
+                "headcount": {"value": 22, "extraction_status": "HUMAN_VERIFIED", "supporting_quote": "Phone sign-off", "confidence_estimate": 1.0},
+                "_tracks": [],
+            }
+            new_po = _make_po(
+                headcount=ExtractedField(value=15, extraction_status="KNOWN", supporting_quote="we want 15 people", confidence_estimate=0.95, source_document_id=2),
+            )
+            decs: List[Dict[str, Any]] = []
+            merge_planner_with_existing(new_po, prior, doc_id=2, merge_decisions_out=decs)
+            assert new_po.headcount.value == 22 and new_po.headcount.extraction_status == "HUMAN_VERIFIED"
+            assert any(d["field_key"] == "headcount" and d["action"] == "NO_CHANGE" for d in decs)
+            return "EV-GEN-11 HUMAN_VERIFIED field protected ok"
+
+        def ev12() -> str:
+            prior = {
+                "_tracks": [{"skill": "Logic", "required": True, "payer": "CLIENT", "certification_required": False, "supporting_quote": "Logic required", "confidence_estimate": 0.9}],
+            }
+            new_po = _make_po(
+                tracks=[TrackRequirement(skill="Logic", required=False, payer="UNKNOWN", certification_required=None, supporting_quote="Actually skip Logic training", confidence_estimate=0.98, source_document_id=2)],
+            )
+            decs: List[Dict[str, Any]] = []
+            merge_planner_with_existing(new_po, prior, doc_id=2, merge_decisions_out=decs)
+            lt = [t for t in new_po.tracks if t.skill == "Logic"][0]
+            assert lt.required is False and any(d["field_key"] == "track:Logic" and d["action"] == "REMOVE" for d in decs)
+            return "EV-GEN-12 track exclusion REMOVE ok"
+
+        def ev13() -> str:
+            src = "We need 18 trainees in Nagpur starting 2027-04-05. Computer training mandatory."
+            partial = _make_po(location=ExtractedField(value="Nagpur", extraction_status="KNOWN", supporting_quote="in Nagpur", confidence_estimate=0.95))
+            cues = _detect_unextracted_source_cues(src, partial, known_skills=["Computer", "Business", "Logic"], known_cities=["Nagpur"], known_vendors=[])
+            assert "headcount" in cues["missed_scalar_keys"] and "start_date" in cues["missed_scalar_keys"] and "Computer" in cues["missed_tracks"]
+            cues_skip = _detect_unextracted_source_cues(src, partial, known_skills=["Computer"], known_cities=["Nagpur"], known_vendors=[], prior_confirmed_keys={"headcount", "start_date"})
+            assert "headcount" not in cues_skip["missed_scalar_keys"] and "start_date" not in cues_skip["missed_scalar_keys"]
+            return "EV-GEN-13 missing-field cue detector + prior-key skip ok"
+
+        def ev14() -> str:
+            src = "Computer training is required. Client will pay for Computer training. Certification is not required."
+            bad_tracks = [TrackRequirement(
+                skill="Computer", required=True, payer="CLIENT", payer_status="KNOWN",
+                certification_required=False, certification_status="KNOWN",
+                supporting_quote="Computer training is required.",
+                evidence_by_attribute={
+                    "required": "Computer training is required.",
+                    "payer": "Computer training is required.",
+                    "certification": "Computer training is required.",
+                },
+            )]
+            errs_bad, _ = validate_tracks_semantic(bad_tracks, src, known_skills=["Computer"])
+            assert errs_bad and "single-quote reuse rejected" in " ".join(errs_bad).lower()
+            good_tracks = [TrackRequirement(
+                skill="Computer", required=True, payer="CLIENT", payer_status="KNOWN",
+                certification_required=False, certification_status="KNOWN",
+                supporting_quote="Computer training is required. Client will pay for Computer training. Certification is not required.",
+                evidence_by_attribute={
+                    "required": "Computer training is required.",
+                    "payer": "Client will pay for Computer training.",
+                    "certification": "Certification is not required.",
+                },
+            )]
+            errs_good, _ = validate_tracks_semantic(good_tracks, src, known_skills=["Computer"])
+            assert not errs_good, errs_good
+            return "EV-GEN-14 attribute quote grounding & anti-reuse ok"
+
+        def ev15() -> str:
+            with tempfile.TemporaryDirectory() as td:
+                o = _offline_orch(Path(td))
+                txt = "Cedar MedTech needs 12 trainees in Indore. Computer training required, client pays. Around half of them may need certification."
+                r = run_planner_agent(brief_text=txt, catalog_batches=catalog, reserved_by_batch={}, policy=policy, model_manager=o.model_manager, doc_id=1, allow_fallback=True, default_year=2027)
+                ct = [t for t in r["planner_output"].tracks if t.skill == "Computer"][0]
+                assert ct.certification_status == "UNCONFIRMED" and ct.certification_required is None
+                return "EV-GEN-15 ambiguous cert subset stays UNCONFIRMED ok"
+
+        def ev16() -> str:
+            with tempfile.TemporaryDirectory() as td:
+                o = _offline_orch(Path(td))
+                txt = "Cobalt Retail needs 20 trainees in Kochi. Work will be on-site, but we prefer online training. Business required, paid by ABC, no cert."
+                r = run_planner_agent(brief_text=txt, catalog_batches=catalog, reserved_by_batch={}, policy=policy, model_manager=o.model_manager, doc_id=1, allow_fallback=True, default_year=2027)
+                po = r["planner_output"]
+                assert po.work_mode.value == "on_site" and po.training_mode_preference.value == "online"
+                return "EV-GEN-16 work_mode vs training_mode_preference separation ok"
+
+        def ev17() -> str:
+            with tempfile.TemporaryDirectory() as td:
+                o = _offline_orch(Path(td))
+                txt = "Verve Mobility needs around 18 trainees in Nagpur for Logic training starting 2027-04-05. Interviews 2027-04-16."
+                r = run_planner_agent(brief_text=txt, catalog_batches=catalog, reserved_by_batch={}, policy=policy, model_manager=o.model_manager, doc_id=1, allow_fallback=True, default_year=2027)
+                po = r["planner_output"]
+                assert po.headcount.extraction_status != "KNOWN" and po.start_date.value == "2027-04-05" and po.start_date.extraction_status == "KNOWN"
+                return "EV-GEN-17 approximate headcount isolated from exact date ok"
+
+        def ev18() -> str:
+            gbnf_tok = estimate_gbnf_overhead_tokens(PLANNER_COMPACT_COMBINED_JSON_SCHEMA)
+            raw_tok = estimate_tokens(json.dumps(PLANNER_COMPACT_COMBINED_JSON_SCHEMA))
+            assert gbnf_tok <= raw_tok and gbnf_tok < 420
+            return f"EV-GEN-18 schema overhead reserve {gbnf_tok} <= raw {raw_tok} ok"
+
+        def ev19() -> str:
+            def _t(endpoint: str, _p: Any, _tmo: int) -> Dict[str, Any]:
+                if endpoint.endswith("/api/version"):
+                    return {"version": "0.9.0"}
+                if endpoint.endswith("/api/tags"):
+                    return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:ev19"}]}
+                if endpoint.endswith("/api/ps"):
+                    return {"models": []}
+                _unk = {"value": None, "extraction_status": "UNKNOWN", "supporting_quote": "", "confidence_estimate": 0.0}
+                _f = {
+                    k: dict(_unk)
+                    for k in (
+                        "client_name", "contact_name", "contact_email", "role_title",
+                        "location", "headcount", "work_mode", "training_mode_preference",
+                        "preferred_vendor", "start_date", "interview_date", "offer_date", "joining_date",
+                    )
+                }
+                _f["headcount"] = {"value": 16, "extraction_status": "KNOWN", "supporting_quote": "16 trainees in Kochi", "confidence_estimate": 0.96}
+                _f["location"] = {"value": "Kochi", "extraction_status": "KNOWN", "supporting_quote": "16 trainees in Kochi", "confidence_estimate": 0.96}
+                return {
+                    "model": "qwen3:4b",
+                    "done_reason": "stop",
+                    "prompt_eval_count": 612,
+                    "eval_count": 144,
+                    "message": {"content": json.dumps({
+                        "fields": _f,
+                        "tracks": [
+                            {
+                                "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                                "certification_required": False, "certification_status": "KNOWN",
+                                "supporting_quote": "Computer training required, client pays, no certification.",
+                                "requirement_quote": "Computer training required",
+                                "payer_quote": "client pays",
+                                "certification_quote": "no certification",
+                                "certification_scope_quote": "no certification",
+                                "confidence_estimate": 0.96,
+                            }
+                        ],
+                        "contradictions": [],
+                        "client_questions": [],
+                    })},
+                }
+
+            with tempfile.TemporaryDirectory() as td:
+                o = _make_temp_orch_helper(Path(td), transport_fn=_t)
+                r = run_planner_agent(
+                    brief_text="We need 16 trainees in Kochi. Computer training required, client pays, no certification.",
+                    catalog_batches=catalog, reserved_by_batch={}, policy=policy, model_manager=o.model_manager,
+                    doc_id=1, allow_fallback=False, use_cache=False, default_year=2027,
+                )
+                tel = r.get("token_telemetry") or {}
+                assert r["ok"], r.get("error_message")
+                assert tel.get("total_prompt_eval_tokens", 0) >= 612 and tel.get("total_eval_tokens", 0) >= 144
+                return f"EV-GEN-19 token telemetry prompt={tel.get('total_prompt_eval_tokens')} eval={tel.get('total_eval_tokens')} ok"
+
+        def ev20() -> str:
+            with tempfile.TemporaryDirectory() as td:
+                o = _offline_orch(Path(td))
+                o.import_vendors_csv(b"vendor_id,vendor_name,city,mode,skill,fee_per_trainee,certification_offered,certification_fee,seats_per_batch,contact_email\nV9,Malabar,Kochi,on-site,Computer,2500,no,0,30,a@m.example.com\n")
+                o.import_vendor_batches_csv(b"vendor_id,skill,batch_code,start_date,end_date,sessions,test_day,seats_left,notes\nV9,Computer,MSW-1,2027-01-04,2027-01-08,Mon-Fri 10:00-13:00,2027-01-08,30,\n")
+                p = o.create_project(client_name="Kestrel", project_code="KS-20", title="Kochi Ops", simulated_date="2026-12-20", location="Kochi")
+                pid = int(p["id"])
+                r1 = o.ingest_brief_and_plan(project_id=pid, filename="b1.txt", raw_bytes=b"Need around 16 trainees in Kochi starting early January. Computer training.")
+                _, did = create_draft(o.db, project_id=pid, purpose="CLIENT_CLARIFICATION", recipient_role="CLIENT", recipient_ref="c:1", recipient_name="Kestrel", recipient_contact="r@kestrel.example.com", subject="Clarify", body="Need details", supporting_fact_ids=[f"pv:{r1['plan_version_id']}"], idempotency_key="ev20_d1")
+                r2 = o.ingest_brief_and_plan(project_id=pid, filename="b2.txt", raw_bytes=b"Confirmed: 16 trainees on-site in Kochi, classroom preferred, Computer paid by client, no certification. Logic not needed. Business not needed. Start 2027-01-04, interview 2027-01-14, offers 2027-01-18, joining 2027-01-25.", is_clarification_reply=True)
+                with o.db.read() as conn:
+                    d_row = dict(conn.execute("SELECT approval_status FROM message_drafts WHERE id = ?", (did,)).fetchone())
+                assert r2["version_number"] == 2 and d_row["approval_status"] == "REJECTED"
+                return "EV-GEN-20 v1->v2 merge invalidated stale CLIENT_CLARIFICATION draft ok"
+
+        specs = [
+            ("EV-GEN-01", "Explicit Extraction", ev01),
+            ("EV-GEN-02", "Split Payer/Cert Tracks", ev02),
+            ("EV-GEN-03", "Temporal Part-of-Month", ev03),
+            ("EV-GEN-04", "Temporal Multi-Month", ev04),
+            ("EV-GEN-05", "Temporal Quarter", ev05),
+            ("EV-GEN-06", "Temporal Week-of-Month", ev06),
+            ("EV-GEN-07", "Temporal Relative Anchored", ev07),
+            ("EV-GEN-08", "Temporal REFINE No-Conflict", ev08),
+            ("EV-GEN-09", "Temporal Out-of-Window CONFLICT", ev09),
+            ("EV-GEN-10", "Explicit Correction CORRECT", ev10),
+            ("EV-GEN-11", "HUMAN_VERIFIED Protection", ev11),
+            ("EV-GEN-12", "Track Exclusion REMOVE", ev12),
+            ("EV-GEN-13", "Bounded Cue Detector", ev13),
+            ("EV-GEN-14", "Attribute Quote Grounding", ev14),
+            ("EV-GEN-15", "Ambiguous Cert Subset", ev15),
+            ("EV-GEN-16", "Work vs Training Mode", ev16),
+            ("EV-GEN-17", "Approx Qty vs Exact Date", ev17),
+            ("EV-GEN-18", "GBNF Budget Overhead", ev18),
+            ("EV-GEN-19", "Token Telemetry Aggregation", ev19),
+            ("EV-GEN-20", "Draft Supersede Sync", ev20),
+        ]
+        for cid, dim, fn in specs:
+            _rec(cid, dim, fn)
+        return out_rows
+
+    def _make_temp_orch_helper(td: Path, transport_fn: Any) -> RelayOrchestrator:
+        cfg_t = RelayConfig(db_path=td / "ev_sim.db", uploads_dir=td / "u", backups_dir=td / "b", allow_deterministic_fallback=False)
+        o_t = RelayOrchestrator(config=cfg_t)
+        o_t.model_manager = OllamaModelManager(cfg_t, o_t.db, transport_fn=transport_fn)
+        return o_t
+
+    offline_cases = _run_20_offline()
+    off_passed = sum(1 for c in offline_cases if c["status"] == "PASSED")
+
+    live_summary: Dict[str, Any] = {
+        "execution_status": "SKIPPED_BY_FLAG" if not include_live_llm else "NOT_EXECUTED_OLLAMA_OFFLINE",
+        "models": [],
+    }
+    if include_live_llm:
+        cfg_live = model_manager.config if model_manager is not None else RelayConfig()
+        with tempfile.TemporaryDirectory() as td_l:
+            mm_live = model_manager or OllamaModelManager(cfg_live, Database(Path(td_l) / "live_probe.db"))
+            hl = mm_live.check_health(force=True)
+            if hl.get("ollama_status") == "online":
+                installed = {m["name"] for m in hl.get("installed_models", [])}
+                targets = models or [cfg_live.text_model]
+                live_models_out: List[Dict[str, Any]] = []
+                for mname in targets:
+                    if not mm_live._match_installed(mname, installed):
+                        continue
+                    live_probes = [
+                        ("LIVE-GEN-01", "From: Rhea <r@kestrel.example.com>\n\nKestrel needs 16 trainees in Kochi on-site. Computer training required, client pays, no cert. Start 2027-01-04, interview 2027-01-14."),
+                        ("LIVE-GEN-02", "Banyan FinServe needs around 20 trainees in Surat starting early February. Some may need Business certification."),
+                        ("LIVE-GEN-03", "Cedar MedTech needs 12 trainees in Nagpur. Computer paid by client with cert. Logic not needed. Training starts 2027-04-05."),
+                    ]
+                    m_rows = []
+                    for lid, txt in live_probes:
+                        t0 = time.perf_counter()
+                        res = run_planner_agent(
+                            brief_text=txt, catalog_batches=catalog, reserved_by_batch={}, policy=policy,
+                            model_manager=mm_live, doc_id=1, allow_fallback=False, use_cache=False, default_year=2027, model_override=mname,
+                        )
+                        tel = res.get("token_telemetry") or {}
+                        m_rows.append({
+                            "id": lid,
+                            "ok": bool(res.get("ok")),
+                            "duration_ms": int((time.perf_counter() - t0) * 1000),
+                            "token_telemetry": tel,
+                            "error_message": res.get("error_message"),
+                        })
+                    live_models_out.append({
+                        "model": mname,
+                        "passed": sum(1 for r in m_rows if r["ok"]),
+                        "total": len(m_rows),
+                        "cases": m_rows,
+                    })
+                live_summary = {
+                    "execution_status": "EXECUTED_LIVE" if live_models_out else "NOT_EXECUTED_MODEL_NOT_INSTALLED",
+                    "models": live_models_out,
+                }
+            else:
+                live_summary = {
+                    "execution_status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+                    "reason": f"Ollama offline at {cfg_live.effective_ollama_url()}",
+                    "models": [],
+                }
+
+    return {
+        "offline_summary": {
+            "total": len(offline_cases),
+            "passed": off_passed,
+            "failed": len(offline_cases) - off_passed,
+            "pass_rate_pct": round((off_passed / len(offline_cases)) * 100.0, 1),
+        },
+        "offline_cases": offline_cases,
+        "live_summary": live_summary,
+    }
 
 
 if __name__ == "__main__":
@@ -1338,4 +1797,4 @@ if __name__ == "__main__":
                 f"recalc={b['recalc_ms']}ms page={b['paginated_query_ms']}ms ledger={b['ledger_reconcile_ms']}ms "
                 f"db={b['db_size_kb']}KB curr_rss={b['current_rss_mb']}MB peak_ws={b['peak_working_set_mb']}MB ({b['memory_method']})"
             )
-    sys.exit(0 if rep["summary"]["failed"] == 0 else 1)
+    sys.exit(0 if rep["summary"]["failed"] == 0 and rep["unseen_generic_benchmark"]["offline_summary"]["failed"] == 0 else 1)

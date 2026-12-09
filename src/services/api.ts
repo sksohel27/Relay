@@ -375,6 +375,8 @@ export const relayApi = {
       content_base64?: string;
       content_text?: string;
       is_clarification_reply?: boolean;
+      base_plan_version_id?: number;
+      force_new_brief?: boolean;
       use_cache?: boolean;
       model_override?: string;
     },
@@ -395,6 +397,8 @@ export const relayApi = {
       content_base64?: string;
       content_text?: string;
       is_clarification_reply?: boolean;
+      base_plan_version_id?: number;
+      force_new_brief?: boolean;
       use_cache?: boolean;
       model_override?: string;
     },

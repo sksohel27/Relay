@@ -1022,6 +1022,14 @@ class RelayRouter:
                 if method == "POST" and sub == "/brief":
                     fname, raw_b = _decode_file_payload(body)
                     is_clar = _parse_strict_bool(body, "is_clarification_reply", False)
+                    force_new = _parse_strict_bool(body, "force_new_brief", False)
+                    raw_base_pv = body.get("base_plan_version_id")
+                    base_pv_id: Optional[int] = None
+                    if raw_base_pv is not None and raw_base_pv != "":
+                        try:
+                            base_pv_id = int(raw_base_pv)
+                        except (TypeError, ValueError):
+                            return 400, {"ok": False, "error": "Invalid base_plan_version_id; must be an integer."}, "application/json"
                     use_cache = _parse_strict_bool(body, "use_cache", True)
                     model_ov = _parse_optional_str(body, "model_override", "", max_len=160) or None
                     if is_async:
@@ -1030,6 +1038,8 @@ class RelayRouter:
                             "filename": fname,
                             "sha256": hashlib.sha256(raw_b).hexdigest(),
                             "is_clarification_reply": is_clar,
+                            "base_plan_version_id": base_pv_id,
+                            "force_new_brief": force_new,
                             "use_cache": use_cache,
                             "model_override": model_ov,
                         })
@@ -1044,6 +1054,8 @@ class RelayRouter:
                                 filename=fname,
                                 raw_bytes=raw_b,
                                 is_clarification_reply=is_clar,
+                                base_plan_version_id=base_pv_id,
+                                force_new_brief=force_new,
                                 use_cache=use_cache,
                                 model_override=model_ov,
                                 progress_callback=cb,
@@ -1055,6 +1067,8 @@ class RelayRouter:
                         filename=fname,
                         raw_bytes=raw_b,
                         is_clarification_reply=is_clar,
+                        base_plan_version_id=base_pv_id,
+                        force_new_brief=force_new,
                         use_cache=use_cache,
                         model_override=model_ov,
                     )
@@ -1077,6 +1091,8 @@ class RelayRouter:
                             r["value"] = json.loads(r.pop("value_json") or "null")
                             raw_orig = r.pop("ai_original_value_json", None)
                             r["ai_original_value"] = json.loads(raw_orig) if raw_orig else None
+                            raw_tmeta = r.pop("temporal_metadata_json", None)
+                            r["temporal_metadata"] = json.loads(raw_tmeta) if raw_tmeta else None
                         clars = rows_to_dicts(conn.execute("SELECT * FROM clarification_requests WHERE project_id = ? ORDER BY round_number DESC, id ASC", (pid,)).fetchall())
                         for cl in clars:
                             fk = str(cl.get("field_key") or "")

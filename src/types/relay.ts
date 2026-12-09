@@ -426,6 +426,18 @@ export interface ProjectOverview {
   completed_dates: string[];
 }
 
+export interface TemporalMetadata {
+  original_text?: string;
+  normalized_date?: string | null;
+  interval_start?: string | null;
+  interval_end?: string | null;
+  precision?: string;
+  milestone_type?: string;
+  uncertainty_status?: string;
+  document_date?: string | null;
+  evidence_quote?: string;
+}
+
 export interface ClientRequirement {
   id: number;
   plan_version_id: number;
@@ -437,6 +449,8 @@ export interface ClientRequirement {
   source_location: string;
   supporting_quote: string;
   confidence_estimate: number | null;
+  temporal_metadata?: TemporalMetadata | null;
+  reconciliation_action?: string | null;
   last_edited_by?: string | null;
   edit_reason?: string | null;
 }

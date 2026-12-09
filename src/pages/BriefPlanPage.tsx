@@ -69,6 +69,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [isClarReply, setIsClarReply] = useState(false);
+  const [forceNewBrief, setForceNewBrief] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [pasteName, setPasteName] = useState('client_clarification.txt');
   const [comment, setComment] = useState('');
@@ -81,6 +82,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   const pollAbortRef = useRef<AbortController | null>(null);
   const prevLatestVersionIdRef = useRef<number | null>(null);
   const prevProjectIdRef = useRef<number>(projectId);
+  const manualModeProjectRef = useRef<number | null>(null);
 
   // Manual correction modal state
   const [showEditModal, setShowEditModal] = useState(false);
@@ -106,8 +108,15 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
       const res = await relayApi.getBriefPlan(projectId);
       setData(res.data);
       const versions = Array.isArray(res.data?.versions) ? res.data.versions : [];
-      if (versions.length > 0) {
-        const latest = versions[versions.length - 1];
+      const clars = Array.isArray(res.data?.clarifications) ? res.data.clarifications : [];
+      const latest = versions.length > 0 ? versions[versions.length - 1] : null;
+      const openClars = clars.some((c) => c.status === 'OPEN' || c.status === 'SENT');
+      const shouldDefaultClar = Boolean(latest && (latest.status === 'NEEDS_CLARIFICATION' || openClars));
+      if (manualModeProjectRef.current !== projectId) {
+        setIsClarReply(shouldDefaultClar);
+        setForceNewBrief(false);
+      }
+      if (versions.length > 0 && latest) {
         const projectChanged = prevProjectIdRef.current !== projectId;
         const newVersionCreated =
           prevLatestVersionIdRef.current !== null && latest.id !== prevLatestVersionIdRef.current;
@@ -131,6 +140,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   }, [projectId, onNotify]);
 
   useEffect(() => {
+    manualModeProjectRef.current = null;
     void load(true);
   }, [load]);
 
@@ -169,7 +179,14 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   }, [projectId, load, onRefreshGlobal]);
 
   const submitBriefPayloadAsync = async (
-    payload: { filename: string; content_base64?: string; content_text?: string; is_clarification_reply: boolean },
+    payload: {
+      filename: string;
+      content_base64?: string;
+      content_text?: string;
+      is_clarification_reply: boolean;
+      base_plan_version_id?: number;
+      force_new_brief?: boolean;
+    },
     label: string,
     retryNonce = '',
     onSuccess?: () => void,
@@ -187,6 +204,8 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
           projectId,
           filename: payload.filename,
           is_clarification_reply: payload.is_clarification_reply,
+          base_plan_version_id: payload.base_plan_version_id ?? null,
+          force_new_brief: Boolean(payload.force_new_brief),
           content: payload.content_base64 ?? payload.content_text ?? '',
         },
         retryNonce,
@@ -200,6 +219,8 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
         return;
       }
       const res = done.result || {};
+      manualModeProjectRef.current = null;
+      setForceNewBrief(false);
       onSuccess?.();
       onNotify(
         `Processed ${label} → Plan v${String(res.version_number ?? '')} (${String(res.status ?? '')}, mode: ${String(res.inference_mode ?? 'unknown')}).${sub.deduplicated ? ' (reused job)' : ''}`,
@@ -249,6 +270,20 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
   };
 
   const handleFileUpload = async (file: File) => {
+    const versionsList = Array.isArray(data?.versions) ? data.versions : [];
+    const curLatest = versionsList.length > 0 ? versionsList[versionsList.length - 1] : null;
+    const hasOpenClar =
+      Boolean(curLatest && curLatest.status === 'NEEDS_CLARIFICATION') ||
+      (Array.isArray(data?.clarifications) ? data.clarifications : []).some(
+        (c) => c.status === 'OPEN' || c.status === 'SENT',
+      );
+    if (hasOpenClar && !isClarReply && !forceNewBrief) {
+      onNotify(
+        'Open clarification items exist. Choose Clarification Reply or explicitly confirm creating a standalone new brief.',
+        'err',
+      );
+      return;
+    }
     try {
       const b64 = await fileToBase64(file);
       await submitBriefPayloadAsync(
@@ -256,6 +291,8 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
           filename: file.name,
           content_base64: b64,
           is_clarification_reply: isClarReply,
+          base_plan_version_id: curLatest?.id,
+          force_new_brief: forceNewBrief,
         },
         file.name,
       );
@@ -266,12 +303,28 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
 
   const handlePasteSubmit = async () => {
     if (!pasteText.trim()) return;
+    const versionsList = Array.isArray(data?.versions) ? data.versions : [];
+    const curLatest = versionsList.length > 0 ? versionsList[versionsList.length - 1] : null;
+    const hasOpenClar =
+      Boolean(curLatest && curLatest.status === 'NEEDS_CLARIFICATION') ||
+      (Array.isArray(data?.clarifications) ? data.clarifications : []).some(
+        (c) => c.status === 'OPEN' || c.status === 'SENT',
+      );
+    if (hasOpenClar && !isClarReply && !forceNewBrief) {
+      onNotify(
+        'Open clarification items exist. Choose Clarification Reply or explicitly confirm creating a standalone new brief.',
+        'err',
+      );
+      return;
+    }
     const fname = pasteName.trim() || 'brief.txt';
     await submitBriefPayloadAsync(
       {
         filename: fname,
         content_text: pasteText,
         is_clarification_reply: isClarReply,
+        base_plan_version_id: curLatest?.id,
+        force_new_brief: forceNewBrief,
       },
       'text brief',
       '',
@@ -545,11 +598,25 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
     return 0;
   };
 
+  const hasActiveOpenClarification = Boolean(
+    (latestPlan && latestPlan.status === 'NEEDS_CLARIFICATION') ||
+      projectClarifications.some((c) => c.status === 'OPEN' || c.status === 'SENT'),
+  );
+  const blockStandaloneWithoutConfirm = hasActiveOpenClarification && !isClarReply && !forceNewBrief;
+  const reqByFieldKey = new Map(reqs.map((r) => [r.field_key, r]));
+  const formatMilestoneCell = (fieldKey: string, confirmedVal: string | null | undefined) => {
+    if (confirmedVal) return confirmedVal;
+    const row = reqByFieldKey.get(fieldKey);
+    if (!row || row.value === null || row.value === undefined || row.value === '') return 'Missing';
+    const rawStr = displayValue(row.value);
+    return row.extraction_status === 'UNCONFIRMED' ? `${rawStr} (unconfirmed)` : rawStr;
+  };
+
   return (
     <div className="space-y-6">
       {/* Brief / Clarification Upload Panel */}
       <section className="relay-card p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#DDDDDD]">
+        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[#DDDDDD]">
           <div>
             <h2 className="font-display text-[15px] font-bold text-[#303030] heading-accent">
               Ingest Client Brief or Clarification Reply
@@ -558,20 +625,70 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
               Supports TXT, EML, MD, DOCX, native/scanned PDF, PNG, and JPEG (local Ollama GLM-OCR when online).
             </p>
           </div>
-          <label className="inline-flex items-center gap-2 text-[12px] text-[#303030] cursor-pointer select-none font-medium">
-            <input
-              type="checkbox"
-              checked={isClarReply}
-              onChange={(e) => setIsClarReply(e.target.checked)}
-              className="rounded border-[#DDDDDD]"
-            />
-            Merge as clarification reply (preserves confirmed fields)
-          </label>
+          <div className="flex flex-wrap items-center gap-2 text-[12px]" role="radiogroup" aria-label="Document ingestion mode">
+            <button
+              type="button"
+              disabled={!latestPlan}
+              onClick={() => {
+                manualModeProjectRef.current = projectId;
+                setIsClarReply(true);
+                setForceNewBrief(false);
+              }}
+              className={`px-3 py-1.5 rounded border cursor-pointer font-medium transition-colors ${
+                isClarReply
+                  ? 'bg-[#303030] text-white border-[#303030]'
+                  : 'bg-white text-[#303030] border-[#CCCCCC] hover:bg-[#FAFAFA]'
+              } ${!latestPlan ? 'opacity-50 cursor-not-allowed' : ''}`}
+            >
+              Clarification reply {latestPlan ? `(v${latestPlan.version_number} → v${latestPlan.version_number + 1})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                manualModeProjectRef.current = projectId;
+                setIsClarReply(false);
+              }}
+              className={`px-3 py-1.5 rounded border cursor-pointer font-medium transition-colors ${
+                !isClarReply
+                  ? 'bg-[#303030] text-white border-[#303030]'
+                  : 'bg-white text-[#303030] border-[#CCCCCC] hover:bg-[#FAFAFA]'
+              }`}
+            >
+              New standalone brief
+            </button>
+          </div>
         </div>
+
+        {hasActiveOpenClarification && isClarReply && latestPlan && (
+          <div className="mt-3 bg-[#F4F8FB] border border-[#CBD5E1] rounded px-3 py-2 text-[12px] text-[#1E3A5F]">
+            Routing as <strong>Clarification reply against Plan v{latestPlan.version_number}</strong> — confirmed prior fields and human edits will be preserved, and a new <strong>Plan v{latestPlan.version_number + 1}</strong> will be created.
+          </div>
+        )}
+
+        {hasActiveOpenClarification && !isClarReply && latestPlan && (
+          <div className="mt-3 bg-[#FFF8EB] border border-[#F59E0B] rounded px-3 py-2.5 text-[12px] text-[#92400E] space-y-2">
+            <div>
+              <strong>Warning:</strong> Plan v{latestPlan.version_number} has open clarification items. Submitting a <strong>New standalone brief</strong> creates a brand-new plan version without merging prior answers or requirements from Plan v{latestPlan.version_number}.
+            </div>
+            <label className="inline-flex items-center gap-2 font-semibold cursor-pointer select-none text-[#78350F]">
+              <input
+                type="checkbox"
+                checked={forceNewBrief}
+                onChange={(e) => setForceNewBrief(e.target.checked)}
+                className="rounded border-[#F59E0B]"
+              />
+              Confirm submitting as a standalone brief instead of a clarification reply
+            </label>
+          </div>
+        )}
 
         <div className="mt-4 grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div>
-            <label className="flex flex-col items-center justify-center h-28 px-4 border border-dashed border-[#CCCCCC] rounded cursor-pointer hover:bg-[#FAFAFA] hover:border-[#FFA500] transition-colors text-center">
+            <label className={`flex flex-col items-center justify-center h-28 px-4 border border-dashed rounded text-center transition-colors ${
+              blockStandaloneWithoutConfirm
+                ? 'border-[#DDDDDD] bg-[#FAFAFA] opacity-60 cursor-not-allowed'
+                : 'border-[#CCCCCC] cursor-pointer hover:bg-[#FAFAFA] hover:border-[#FFA500]'
+            }`}>
               <Upload className="w-5 h-5 text-[#A34E00] mb-1.5" />
               <span className="text-[12px] font-semibold text-[#303030]">
                 {busy ? 'Processing...' : 'Choose brief file'}
@@ -579,7 +696,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
               <span className="text-[11px] text-[#666666] mt-0.5">.txt, .eml, .pdf, .docx, .png, .jpg</span>
               <input
                 type="file"
-                disabled={busy}
+                disabled={busy || blockStandaloneWithoutConfirm}
                 accept=".txt,.eml,.md,.pdf,.docx,.png,.jpg,.jpeg"
                 className="hidden"
                 onChange={(e) => {
@@ -596,7 +713,11 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
               rows={3}
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
-              placeholder="Or paste a client brief / clarification email reply directly..."
+              placeholder={
+                isClarReply
+                  ? 'Paste the client clarification email reply to merge into a new plan version...'
+                  : 'Or paste a new client brief directly...'
+              }
               className="relay-input w-full text-[13px]"
             />
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -609,7 +730,7 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
               />
               <button
                 type="button"
-                disabled={busy || !pasteText.trim()}
+                disabled={busy || !pasteText.trim() || blockStandaloneWithoutConfirm}
                 onClick={() => void handlePasteSubmit()}
                 className="btn-brand px-4 py-1.5 text-[12px] rounded cursor-pointer whitespace-nowrap shrink-0"
               >
@@ -748,25 +869,25 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
             <div>
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#666666]">Start</div>
               <div className="font-mono tabular-nums text-[#303030] mt-0.5">
-                {selectedPlan.start_date || 'Missing'}
+                {formatMilestoneCell('start_date', selectedPlan.start_date)}
               </div>
             </div>
             <div>
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#666666]">Interview</div>
               <div className="font-mono tabular-nums text-[#303030] mt-0.5">
-                {selectedPlan.interview_date || 'Missing'}
+                {formatMilestoneCell('interview_date', selectedPlan.interview_date)}
               </div>
             </div>
             <div>
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#666666]">Offers</div>
               <div className="font-mono tabular-nums text-[#303030] mt-0.5">
-                {selectedPlan.offer_date || 'Missing'}
+                {formatMilestoneCell('offer_date', selectedPlan.offer_date)}
               </div>
             </div>
             <div>
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#666666]">Joining</div>
               <div className="font-mono tabular-nums text-[#303030] mt-0.5">
-                {selectedPlan.joining_date || 'Missing'}
+                {formatMilestoneCell('joining_date', selectedPlan.joining_date)}
               </div>
             </div>
           </div>
@@ -1205,6 +1326,13 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
                     <td className="px-5 py-2.5 font-mono text-[#303030] font-medium">{r.field_key}</td>
                     <td className="px-4 py-2.5 text-[#303030] max-w-[230px] break-words">
                       <div className="font-medium">{curStr}</div>
+                      {r.temporal_metadata && (r.temporal_metadata.interval_start || r.temporal_metadata.precision) && (
+                        <div className="text-[10px] font-mono text-[#666666] mt-0.5">
+                          {r.temporal_metadata.interval_start && r.temporal_metadata.interval_end
+                            ? `${r.temporal_metadata.interval_start} → ${r.temporal_metadata.interval_end} (${r.temporal_metadata.precision || 'window'})`
+                            : `Precision: ${r.temporal_metadata.precision || 'unspecified'}`}
+                        </div>
+                      )}
                       {wasEdited && (
                         <div className="text-[10px] font-mono text-[#666666] mt-0.5">
                           AI original: {aiStr}
@@ -1212,7 +1340,12 @@ export function BriefPlanPage({ projectId, reviewer, onRefreshGlobal, onNotify }
                       )}
                     </td>
                     <td className={`px-4 py-2.5 font-mono font-semibold ${stageToneClass(r.extraction_status)}`}>
-                      {r.extraction_status}
+                      <div>{r.extraction_status}</div>
+                      {r.reconciliation_action && (
+                        <div className="text-[10px] font-mono font-normal text-[#666666]">
+                          {r.reconciliation_action}
+                        </div>
+                      )}
                       {r.last_edited_by && (
                         <div className="text-[10px] font-sans font-normal text-[#666666]">
                           by {r.last_edited_by}

@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-12-08T18:57:38.959765+00:00",
+  "generated_at": "2026-12-09T06:27:55.909859+00:00",
   "platform": "linux",
   "memory_snapshot": {
     "platform": "linux",
-    "current_rss_mb": 36.18,
-    "peak_working_set_mb": 36.2,
-    "memory_method": "proc_status+posix_rusage"
+    "current_rss_mb": 38.81,
+    "peak_working_set_mb": 38.81,
+    "memory_method": "proc_status"
   },
   "ollama_live_status": "offline",
   "requested_models": null,
@@ -19,7 +19,10 @@
     "ev16_probe_status": "SKIPPED_OLLAMA_OFFLINE",
     "ev16_note": "EV-16 is an Ollama availability probe only, excluded from extraction accuracy counts.",
     "live_llm_status": "NOT_EXECUTED_OLLAMA_OFFLINE",
-    "real_ocr_status": "NOT_EXECUTED_OLLAMA_OFFLINE"
+    "real_ocr_status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+    "unseen_generic_20_offline_passed": 20,
+    "unseen_generic_20_offline_total": 20,
+    "unseen_generic_20_live_status": "NOT_EXECUTED_OLLAMA_OFFLINE"
   },
   "cases": [
     {
@@ -28,7 +31,7 @@
       "title": "Clear brief extraction & allocation (fallback parser)",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 91,
+      "duration_ms": 98,
       "details": "Extracted headcount=18, mode=on-site, Computer (CLIENT, cert=True), allocated NV-1"
     },
     {
@@ -37,8 +40,8 @@
       "title": "Vague brief emits clarifications & blocks activation",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 77,
-      "details": "Flagged 8 missing fields and generated 9 clarification questions"
+      "duration_ms": 73,
+      "details": "Flagged 9 missing fields and generated 10 clarification questions"
     },
     {
       "id": "EV-03",
@@ -46,7 +49,7 @@
       "title": "Multi-round clarification merges into v2",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 104,
+      "duration_ms": 112,
       "details": "Merged clarification round v1 -> v2 (NEEDS_CLARIFICATION)"
     },
     {
@@ -127,7 +130,7 @@
       "title": "Unapproved send block & edit hash invalidation",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 62,
+      "duration_ms": 63,
       "details": "Blocked unapproved dispatch and invalidated approval on body edit"
     },
     {
@@ -136,7 +139,7 @@
       "title": "Account Lead & PR-05 enforcement + no double charge",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 132,
+      "duration_ms": 119,
       "details": "Blocked Coordinator on v1 & v2; enforced Account Lead + PR-05 at \u20b91,00,000 COMMITTED ABC spend (\u20b90 premature INCURRED); zero double-charging"
     },
     {
@@ -154,7 +157,7 @@
       "title": "Synthetic native PDF page extraction",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 1,
+      "duration_ms": 0,
       "details": "Extracted 41 chars natively from synthetic PDF (pages=1)"
     },
     {
@@ -163,7 +166,7 @@
       "title": "Multi-source clarification merge without synthetic quotes",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 102,
+      "duration_ms": 101,
       "details": "Merged v1->v2 across 13 fields with 0 synthetic pipe concatenations and preserved source_document_id lineage"
     },
     {
@@ -172,7 +175,7 @@
       "title": "Generic provisional ranking on unseen city & tentative dates",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 2,
+      "duration_ms": 1,
       "details": "Provisional optimizer ranked timeline-aligned cert-capable local batch JT-MAR-02 #1 on unseen Jaipur cohort"
     },
     {
@@ -181,8 +184,8 @@
       "title": "SQLite 006 index query plans & indexed N=500 identity resolution",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 665,
-      "details": "Verified 006 index query plans (0 table scans/temp sorts) and N=500 RosterIndex (200 exact + 50 fuzzy in 596.1ms)"
+      "duration_ms": 414,
+      "details": "Verified 006 index query plans (0 table scans/temp sorts) and N=500 RosterIndex (200 exact + 50 fuzzy in 355.0ms)"
     },
     {
       "id": "EV-20",
@@ -200,7 +203,7 @@
       "mode": "availability_probe",
       "is_health_probe": true,
       "status": "SKIPPED_OLLAMA_OFFLINE",
-      "duration_ms": 8,
+      "duration_ms": 7,
       "details": "Ollama not reachable or qwen3:4b not ready at http://127.0.0.1:11434; live inference not executed."
     }
   ],
@@ -211,7 +214,7 @@
       "title": "Clear brief extraction & allocation (fallback parser)",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 91,
+      "duration_ms": 98,
       "details": "Extracted headcount=18, mode=on-site, Computer (CLIENT, cert=True), allocated NV-1"
     },
     {
@@ -220,8 +223,8 @@
       "title": "Vague brief emits clarifications & blocks activation",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 77,
-      "details": "Flagged 8 missing fields and generated 9 clarification questions"
+      "duration_ms": 73,
+      "details": "Flagged 9 missing fields and generated 10 clarification questions"
     },
     {
       "id": "EV-03",
@@ -229,7 +232,7 @@
       "title": "Multi-round clarification merges into v2",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 104,
+      "duration_ms": 112,
       "details": "Merged clarification round v1 -> v2 (NEEDS_CLARIFICATION)"
     },
     {
@@ -310,7 +313,7 @@
       "title": "Unapproved send block & edit hash invalidation",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 62,
+      "duration_ms": 63,
       "details": "Blocked unapproved dispatch and invalidated approval on body edit"
     },
     {
@@ -319,7 +322,7 @@
       "title": "Account Lead & PR-05 enforcement + no double charge",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 132,
+      "duration_ms": 119,
       "details": "Blocked Coordinator on v1 & v2; enforced Account Lead + PR-05 at \u20b91,00,000 COMMITTED ABC spend (\u20b90 premature INCURRED); zero double-charging"
     },
     {
@@ -337,7 +340,7 @@
       "title": "Synthetic native PDF page extraction",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 1,
+      "duration_ms": 0,
       "details": "Extracted 41 chars natively from synthetic PDF (pages=1)"
     },
     {
@@ -346,7 +349,7 @@
       "title": "Multi-source clarification merge without synthetic quotes",
       "mode": "deterministic_fallback",
       "status": "PASSED",
-      "duration_ms": 102,
+      "duration_ms": 101,
       "details": "Merged v1->v2 across 13 fields with 0 synthetic pipe concatenations and preserved source_document_id lineage"
     },
     {
@@ -355,7 +358,7 @@
       "title": "Generic provisional ranking on unseen city & tentative dates",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 2,
+      "duration_ms": 1,
       "details": "Provisional optimizer ranked timeline-aligned cert-capable local batch JT-MAR-02 #1 on unseen Jaipur cohort"
     },
     {
@@ -364,8 +367,8 @@
       "title": "SQLite 006 index query plans & indexed N=500 identity resolution",
       "mode": "deterministic",
       "status": "PASSED",
-      "duration_ms": 665,
-      "details": "Verified 006 index query plans (0 table scans/temp sorts) and N=500 RosterIndex (200 exact + 50 fuzzy in 596.1ms)"
+      "duration_ms": 414,
+      "details": "Verified 006 index query plans (0 table scans/temp sorts) and N=500 RosterIndex (200 exact + 50 fuzzy in 355.0ms)"
     },
     {
       "id": "EV-20",
@@ -384,7 +387,7 @@
     "mode": "availability_probe",
     "is_health_probe": true,
     "status": "SKIPPED_OLLAMA_OFFLINE",
-    "duration_ms": 8,
+    "duration_ms": 7,
     "details": "Ollama not reachable or qwen3:4b not ready at http://127.0.0.1:11434; live inference not executed."
   },
   "live_llm_eval": {
@@ -559,6 +562,201 @@
     ],
     "metric_unit_checks_note": "Levenshtein CER/WER math unit checks ONLY \u2014 never reported as measured GLM-OCR accuracy."
   },
+  "unseen_generic_benchmark": {
+    "offline_summary": {
+      "total": 20,
+      "passed": 20,
+      "failed": 0,
+      "pass_rate_pct": 100.0
+    },
+    "offline_cases": [
+      {
+        "id": "EV-GEN-01",
+        "category": "Explicit Extraction",
+        "title": "EV-GEN-01",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 63,
+        "details": "EV-GEN-01 explicit brief schema+fields+track ok"
+      },
+      {
+        "id": "EV-GEN-02",
+        "category": "Split Payer/Cert Tracks",
+        "title": "EV-GEN-02",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 53,
+        "details": "EV-GEN-02 split payer & cert across tracks ok"
+      },
+      {
+        "id": "EV-GEN-03",
+        "category": "Temporal Part-of-Month",
+        "title": "EV-GEN-03",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 2,
+        "details": "EV-GEN-03 early January interval 2027-01-01..2027-01-10 ok"
+      },
+      {
+        "id": "EV-GEN-04",
+        "category": "Temporal Multi-Month",
+        "title": "EV-GEN-04",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-04 cross-month range ok"
+      },
+      {
+        "id": "EV-GEN-05",
+        "category": "Temporal Quarter",
+        "title": "EV-GEN-05",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-05 quarter interval ok"
+      },
+      {
+        "id": "EV-GEN-06",
+        "category": "Temporal Week-of-Month",
+        "title": "EV-GEN-06",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-06 week-of-month interval ok"
+      },
+      {
+        "id": "EV-GEN-07",
+        "category": "Temporal Relative Anchored",
+        "title": "EV-GEN-07",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-07 anchored relative interval ok"
+      },
+      {
+        "id": "EV-GEN-08",
+        "category": "Temporal REFINE No-Conflict",
+        "title": "EV-GEN-08",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-08 temporal REFINE without false conflict ok"
+      },
+      {
+        "id": "EV-GEN-09",
+        "category": "Temporal Out-of-Window CONFLICT",
+        "title": "EV-GEN-09",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-09 out-of-window temporal CONFLICT ok"
+      },
+      {
+        "id": "EV-GEN-10",
+        "category": "Explicit Correction CORRECT",
+        "title": "EV-GEN-10",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-10 explicit correction override CORRECT ok"
+      },
+      {
+        "id": "EV-GEN-11",
+        "category": "HUMAN_VERIFIED Protection",
+        "title": "EV-GEN-11",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-11 HUMAN_VERIFIED field protected ok"
+      },
+      {
+        "id": "EV-GEN-12",
+        "category": "Track Exclusion REMOVE",
+        "title": "EV-GEN-12",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-12 track exclusion REMOVE ok"
+      },
+      {
+        "id": "EV-GEN-13",
+        "category": "Bounded Cue Detector",
+        "title": "EV-GEN-13",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 2,
+        "details": "EV-GEN-13 missing-field cue detector + prior-key skip ok"
+      },
+      {
+        "id": "EV-GEN-14",
+        "category": "Attribute Quote Grounding",
+        "title": "EV-GEN-14",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 1,
+        "details": "EV-GEN-14 attribute quote grounding & anti-reuse ok"
+      },
+      {
+        "id": "EV-GEN-15",
+        "category": "Ambiguous Cert Subset",
+        "title": "EV-GEN-15",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 60,
+        "details": "EV-GEN-15 ambiguous cert subset stays UNCONFIRMED ok"
+      },
+      {
+        "id": "EV-GEN-16",
+        "category": "Work vs Training Mode",
+        "title": "EV-GEN-16",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 58,
+        "details": "EV-GEN-16 work_mode vs training_mode_preference separation ok"
+      },
+      {
+        "id": "EV-GEN-17",
+        "category": "Approx Qty vs Exact Date",
+        "title": "EV-GEN-17",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 58,
+        "details": "EV-GEN-17 approximate headcount isolated from exact date ok"
+      },
+      {
+        "id": "EV-GEN-18",
+        "category": "GBNF Budget Overhead",
+        "title": "EV-GEN-18",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 0,
+        "details": "EV-GEN-18 schema overhead reserve 169 <= raw 676 ok"
+      },
+      {
+        "id": "EV-GEN-19",
+        "category": "Token Telemetry Aggregation",
+        "title": "EV-GEN-19",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 57,
+        "details": "EV-GEN-19 token telemetry prompt=612 eval=144 ok"
+      },
+      {
+        "id": "EV-GEN-20",
+        "category": "Draft Supersede Sync",
+        "title": "EV-GEN-20",
+        "mode": "deterministic_or_simulated",
+        "status": "PASSED",
+        "duration_ms": 170,
+        "details": "EV-GEN-20 v1->v2 merge invalidated stale CLIENT_CLARIFICATION draft ok"
+      }
+    ],
+    "live_summary": {
+      "execution_status": "NOT_EXECUTED_OLLAMA_OFFLINE",
+      "reason": "Ollama offline at http://127.0.0.1:11434",
+      "models": []
+    }
+  },
   "cached_inference_checks": {
     "note": "Live LLM evaluation always executes with use_cache=False; inference cache behavior is tested independently in relay/tests/test_relay_suite.py."
   },
@@ -624,62 +822,5 @@
       }
     ]
   },
-  "scale_benchmarks": [
-    {
-      "trainees": 20,
-      "seed_ms": 13,
-      "attendance_ingest_ms": 1,
-      "recalc_ms": 3,
-      "paginated_query_ms": 2,
-      "ledger_reconcile_ms": 1,
-      "db_size_kb": 464,
-      "current_rss_mb": 36.19,
-      "peak_working_set_mb": 36.44,
-      "rss_mb": 36.19,
-      "memory_method": "proc_status+posix_rusage",
-      "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
-    },
-    {
-      "trainees": 100,
-      "seed_ms": 49,
-      "attendance_ingest_ms": 3,
-      "recalc_ms": 5,
-      "paginated_query_ms": 2,
-      "ledger_reconcile_ms": 3,
-      "db_size_kb": 520,
-      "current_rss_mb": 36.27,
-      "peak_working_set_mb": 36.52,
-      "rss_mb": 36.27,
-      "memory_method": "proc_status+posix_rusage",
-      "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
-    },
-    {
-      "trainees": 1000,
-      "seed_ms": 74,
-      "attendance_ingest_ms": 15,
-      "recalc_ms": 25,
-      "paginated_query_ms": 2,
-      "ledger_reconcile_ms": 17,
-      "db_size_kb": 1184,
-      "current_rss_mb": 39.27,
-      "peak_working_set_mb": 39.96,
-      "rss_mb": 39.27,
-      "memory_method": "proc_status+posix_rusage",
-      "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
-    },
-    {
-      "trainees": 10000,
-      "seed_ms": 734,
-      "attendance_ingest_ms": 136,
-      "recalc_ms": 241,
-      "paginated_query_ms": 8,
-      "ledger_reconcile_ms": 165,
-      "db_size_kb": 7608,
-      "current_rss_mb": 64.45,
-      "peak_working_set_mb": 72.87,
-      "rss_mb": 64.45,
-      "memory_method": "proc_status+posix_rusage",
-      "note": "Deterministic SQLite bulk path (no LLM invoked per row); peak_working_set_mb is process high-water mark."
-    }
-  ]
+  "scale_benchmarks": []
 }

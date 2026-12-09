@@ -377,6 +377,8 @@ class RelayOrchestrator:
         filename: str,
         raw_bytes: bytes,
         is_clarification_reply: bool = False,
+        base_plan_version_id: Optional[int] = None,
+        force_new_brief: bool = False,
         job_id: Optional[str] = None,
         use_cache: bool = True,
         model_override: Optional[str] = None,
@@ -394,11 +396,39 @@ class RelayOrchestrator:
         run_id = f"plan_{uuid.uuid4().hex[:10]}"
         with self.db.read() as conn:
             proj_exists = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            latest_existing_pv = conn.execute(
+                "SELECT id, version_number, status FROM plan_versions WHERE project_id = ? ORDER BY version_number DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            open_clar_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM clarification_requests WHERE project_id = ? AND status IN ('OPEN','SENT')",
+                    (project_id,),
+                ).fetchone()["c"]
+            )
         if not proj_exists:
             return self._plan_error_response(
                 project_id=project_id,
                 error=f"Project #{project_id} not found.",
                 error_category="NOT_FOUND",
+                run_id=run_id,
+            )
+
+        if (
+            exclude_plan_version_id is None
+            and not is_clarification_reply
+            and not force_new_brief
+            and latest_existing_pv is not None
+            and (latest_existing_pv["status"] == "NEEDS_CLARIFICATION" or open_clar_cnt > 0)
+        ):
+            return self._plan_error_response(
+                project_id=project_id,
+                plan_version_id=int(latest_existing_pv["id"]),
+                error=(
+                    f"Plan v{latest_existing_pv['version_number']} has active open clarifications. "
+                    "Submit this document as a clarification reply (is_clarification_reply=true) or explicitly set force_new_brief=true."
+                ),
+                error_category="ACTIVE_CLARIFICATION_REQUIRES_MERGE_OR_FORCE",
                 run_id=run_id,
             )
 
@@ -473,6 +503,14 @@ class RelayOrchestrator:
                         """,
                         (project_id, exclude_plan_version_id, exclude_plan_version_id),
                     ).fetchone()
+                elif base_plan_version_id is not None:
+                    latest_pv = conn.execute(
+                        "SELECT id, summary_json, source_document_id FROM plan_versions WHERE project_id = ? AND id = ?",
+                        (project_id, base_plan_version_id),
+                    ).fetchone() or conn.execute(
+                        "SELECT id, summary_json, source_document_id FROM plan_versions WHERE project_id = ? ORDER BY version_number DESC LIMIT 1",
+                        (project_id,),
+                    ).fetchone()
                 else:
                     latest_pv = conn.execute(
                         "SELECT id, summary_json, source_document_id FROM plan_versions WHERE project_id = ? ORDER BY version_number DESC LIMIT 1",
@@ -501,6 +539,7 @@ class RelayOrchestrator:
                         "source_location": pr["source_location"] or "",
                         "supporting_quote": pr["supporting_quote"] or "",
                         "confidence_estimate": pr["confidence_estimate"],
+                        "temporal_metadata": json.loads(pr["temporal_metadata_json"]) if ("temporal_metadata_json" in pr.keys() and pr["temporal_metadata_json"]) else None,
                     }
                 # Also load prior tracks (preserving tri-state cert/requirement_scope from DB columns + summary)
                 prior_tracks: List[Dict[str, Any]] = []
@@ -720,15 +759,31 @@ class RelayOrchestrator:
 
             pv_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_versions)").fetchall()}
             has_pv_m5 = "headcount_qualification" in pv_cols and "readiness_json" in pv_cols
+            has_pv_diag = "diagnostics_json" in pv_cols
+            diag_payload = {
+                "prompt_version": plan_res.get("prompt_version"),
+                "schema_version": plan_res.get("schema_version"),
+                "token_telemetry": (plan_res.get("confidence_indicators") or {}).get("token_telemetry", {}),
+                "completeness_diagnostics": plan_res.get("completeness_diagnostics", {}),
+                "merge_decisions": plan_res.get("merge_decisions", []),
+                "temporal_conflicts": plan_res.get("temporal_conflicts", []),
+            }
+            summary["diagnostics"] = diag_payload
 
-            # Reuse unapproved draft v1 if re-planning initial brief before activation; else create new version
-            existing_v1 = conn.execute(
-                "SELECT id, version_number, status FROM plan_versions WHERE project_id = ? AND version_number = 1",
-                (project_id,),
-            ).fetchone()
-            if existing_v1 and existing_v1["status"] in {"DRAFT", "NEEDS_CLARIFICATION", "BLOCKED", "AWAITING_APPROVAL"} and not is_clarification_reply:
-                pv_id = int(existing_v1["id"])
-                v_num = 1
+            # Preserve historical Plan v1 immutability! Only update a plan version in place when
+            # explicit reextract_brief_plan() (`exclude_plan_version_id == target_pv["id"]`) was requested.
+            in_place_target = None
+            if exclude_plan_version_id is not None:
+                in_place_target = conn.execute(
+                    "SELECT id, version_number, status FROM plan_versions WHERE project_id = ? AND id = ?",
+                    (project_id, exclude_plan_version_id),
+                ).fetchone()
+            if (
+                in_place_target is not None
+                and in_place_target["status"] in {"DRAFT", "NEEDS_CLARIFICATION", "BLOCKED", "AWAITING_APPROVAL"}
+            ):
+                pv_id = int(in_place_target["id"])
+                v_num = int(in_place_target["version_number"])
                 if has_pv_m5:
                     conn.execute(
                         """
@@ -749,12 +804,22 @@ class RelayOrchestrator:
                         """,
                         (pv_status, chash, hc_val, p_out.headcount.extraction_status, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(summary, default=str), doc_id, pv_id),
                     )
+                if has_pv_diag:
+                    conn.execute(
+                        "UPDATE plan_versions SET diagnostics_json = ? WHERE id = ?",
+                        (json.dumps(diag_payload, default=str), pv_id),
+                    )
                 conn.execute("DELETE FROM plan_version_tracks WHERE plan_version_id = ?", (pv_id,))
                 conn.execute("DELETE FROM vendor_allocations WHERE plan_version_id = ?", (pv_id,))
                 conn.execute("DELETE FROM client_requirements WHERE plan_version_id = ?", (pv_id,))
             else:
                 max_v = int(conn.execute("SELECT COALESCE(MAX(version_number), 0) AS m FROM plan_versions WHERE project_id = ?", (project_id,)).fetchone()["m"])
                 v_num = max_v + 1
+                ch_reason = (
+                    "Clarification round merge"
+                    if is_clarification_reply
+                    else ("New standalone brief (forced override)" if (max_v > 0 and force_new_brief) else "Initial client brief")
+                )
                 if has_pv_m5:
                     cur_pv = conn.execute(
                         """
@@ -764,7 +829,7 @@ class RelayOrchestrator:
                             feasibility_status, readiness_json, summary_json, change_reason, source_document_id, created_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (project_id, v_num, pv_status, policy["policy_version_id"], chash, hc_val, p_out.headcount.extraction_status, hc_qual, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(readiness, default=str), json.dumps(summary, default=str), "Clarification round merge" if is_clarification_reply else "Initial client brief", doc_id, now),
+                        (project_id, v_num, pv_status, policy["policy_version_id"], chash, hc_val, p_out.headcount.extraction_status, hc_qual, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(readiness, default=str), json.dumps(summary, default=str), ch_reason, doc_id, now),
                     )
                 else:
                     cur_pv = conn.execute(
@@ -775,13 +840,19 @@ class RelayOrchestrator:
                             feasibility_status, summary_json, change_reason, source_document_id, created_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (project_id, v_num, pv_status, policy["policy_version_id"], chash, hc_val, p_out.headcount.extraction_status, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(summary, default=str), "Clarification round merge" if is_clarification_reply else "Initial client brief", doc_id, now),
+                        (project_id, v_num, pv_status, policy["policy_version_id"], chash, hc_val, p_out.headcount.extraction_status, start_val, iv_val, off_val, join_val, db_feasibility, json.dumps(summary, default=str), ch_reason, doc_id, now),
                     )
                 pv_id = int(cur_pv.lastrowid)
+                if has_pv_diag:
+                    conn.execute(
+                        "UPDATE plan_versions SET diagnostics_json = ? WHERE id = ?",
+                        (json.dumps(diag_payload, default=str), pv_id),
+                    )
 
-            # Save structured extracted requirements with evidence quotes & preserved source_document_id
+            # Save structured extracted requirements with evidence quotes, temporal metadata & reconciliation action
             cr_cols = {r[1] for r in conn.execute("PRAGMA table_info(client_requirements)").fetchall()}
             has_ai_orig = "ai_original_value_json" in cr_cols
+            has_tmeta_col = "temporal_metadata_json" in cr_cols and "reconciliation_action" in cr_cols
             field_specs = [
                 ("client_name", "mandatory"), ("contact_name", "mandatory"), ("contact_email", "mandatory"),
                 ("role_title", "mandatory"), ("location", "mandatory"), ("headcount", "mandatory"),
@@ -792,8 +863,10 @@ class RelayOrchestrator:
                 ef = getattr(p_out, fkey)
                 src_doc = ef.source_document_id if getattr(ef, "source_document_id", None) is not None else doc_id
                 val_json = json.dumps(ef.value)
+                tmeta_json = json.dumps(ef.temporal_metadata, default=str) if getattr(ef, "temporal_metadata", None) else None
+                rec_act = str(getattr(ef, "reconciliation_action", "") or "")
                 if has_ai_orig:
-                    conn.execute(
+                    cur_cr = conn.execute(
                         """
                         INSERT INTO client_requirements (
                             project_id, plan_version_id, field_key, value_json, ai_original_value_json, requirement_type,
@@ -804,7 +877,7 @@ class RelayOrchestrator:
                         (project_id, pv_id, fkey, val_json, val_json, rtype, ef.extraction_status, src_doc, ef.source_location, ef.supporting_quote, ef.confidence_estimate, ef.validation_status, 1 if ef.review_required else 0, now, now),
                     )
                 else:
-                    conn.execute(
+                    cur_cr = conn.execute(
                         """
                         INSERT INTO client_requirements (
                             project_id, plan_version_id, field_key, value_json, requirement_type,
@@ -813,6 +886,11 @@ class RelayOrchestrator:
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (project_id, pv_id, fkey, val_json, rtype, ef.extraction_status, src_doc, ef.source_location, ef.supporting_quote, ef.confidence_estimate, ef.validation_status, 1 if ef.review_required else 0, now),
+                    )
+                if has_tmeta_col and (tmeta_json or rec_act):
+                    conn.execute(
+                        "UPDATE client_requirements SET temporal_metadata_json = ?, reconciliation_action = ? WHERE id = ?",
+                        (tmeta_json, rec_act, int(cur_cr.lastrowid)),
                     )
 
             # Persist requirement revision history entries from clarification merge (if migration 004 applied)
@@ -1039,6 +1117,20 @@ class RelayOrchestrator:
                     idempotency_key=f"forecast:{project_id}:pv{v_num}:{tb['skill'].lower()}:cert",
                 )
 
+        # Invalidate any prior unapproved CLIENT_CLARIFICATION drafts so stale clarification prompts cannot be sent
+        with self.db.write() as conn:
+            conn.execute(
+                """
+                UPDATE message_drafts
+                SET approval_status = 'REJECTED',
+                    updated_at = ?
+                WHERE project_id = ?
+                  AND purpose = 'CLIENT_CLARIFICATION'
+                  AND approval_status IN ('DRAFTED', 'NEEDS_REAPPROVAL')
+                """,
+                (now, project_id),
+            )
+
         # Deduplicate remaining open clarification requests; generate draft ONLY when >=1 open question remains!
         remaining_open_clars: List[Dict[str, Any]] = []
         seen_rem_canon: set[str] = set()
@@ -1145,6 +1237,10 @@ class RelayOrchestrator:
             "rule_results": [r.to_dict() for r in rules],
             "forecast": forecast,
             "revision_entries": plan_res.get("revision_entries", []),
+            "completeness_diagnostics": plan_res.get("completeness_diagnostics", {}),
+            "merge_decisions": plan_res.get("merge_decisions", []),
+            "temporal_conflicts": plan_res.get("temporal_conflicts", []),
+            "token_telemetry": plan_res.get("token_telemetry") or (plan_res.get("confidence_indicators") or {}).get("token_telemetry", {}),
             "input_overflow_warning": plan_res.get("input_overflow_warning"),
             "cache_hit": bool(plan_res.get("cache_hit", False)),
         }
@@ -2716,17 +2812,22 @@ class RelayOrchestrator:
                 return None
             proj_d = dict(proj)
 
+            cr_diag_cols = {r[1] for r in conn.execute("PRAGMA table_info(client_requirements)").fetchall()}
+            opt_cr = ", temporal_metadata_json, reconciliation_action" if {"temporal_metadata_json", "reconciliation_action"}.issubset(cr_diag_cols) else ""
             req_rows = rows_to_dicts(conn.execute(
-                """
+                f"""
                 SELECT id, plan_version_id, field_key, value_json, extraction_status,
                        source_document_id, source_location, supporting_quote, confidence_estimate,
-                       validation_status, review_required, corrected_by, correction_reason
+                       validation_status, review_required, corrected_by, correction_reason{opt_cr}
                 FROM client_requirements
                 WHERE project_id = ?
                 ORDER BY plan_version_id ASC, id ASC
                 """,
                 (project_id,),
             ).fetchall())
+            for r in req_rows:
+                raw_tm = r.pop("temporal_metadata_json", None)
+                r["temporal_metadata"] = json.loads(raw_tm) if raw_tm else None
 
             clar_rows = rows_to_dicts(conn.execute(
                 "SELECT * FROM clarification_requests WHERE project_id = ? ORDER BY round_number DESC, id ASC",
@@ -2835,6 +2936,7 @@ class RelayOrchestrator:
                 "created_at": pv.get("created_at"),
                 "missing_fields": sum_obj.get("missing_fields", []),
                 "contradictions": sum_obj.get("contradictions", []),
+                "diagnostics": sum_obj.get("diagnostics", {}),
                 "forecast": sum_obj.get("forecast", {}),
                 "tracks": tracks_diag,
                 "allocations": pv.get("allocations") or [],
@@ -2875,6 +2977,7 @@ class RelayOrchestrator:
 
         traces_out: List[Dict[str, Any]] = []
         for tr in trace_rows:
+            conf_ind = json.loads(tr.get("confidence_indicators_json") or "{}")
             traces_out.append({
                 "id": tr.get("id"),
                 "run_id": tr.get("run_id"),
@@ -2899,7 +3002,8 @@ class RelayOrchestrator:
                 "max_output_tokens": tr.get("max_output_tokens"),
                 "params_used": json.loads(tr.get("params_json") or "{}") if tr.get("params_json") else {},
                 "validation_results": json.loads(tr.get("validation_results_json") or "[]"),
-                "confidence_indicators": json.loads(tr.get("confidence_indicators_json") or "{}"),
+                "confidence_indicators": conf_ind,
+                "token_telemetry": conf_ind.get("token_telemetry", {}),
                 "error_category": tr.get("error_category"),
                 "error_message": tr.get("error_message"),
                 "timestamp": tr.get("timestamp"),

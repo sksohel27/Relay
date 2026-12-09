@@ -7408,5 +7408,475 @@ class TestRealModelClarificationDefectsFixesAToI(unittest.TestCase):
                 self.assertEqual(r2["forecast"]["grand_total_paise"], 11550000)
 
 
+class TestTenPointTargetedCorrectionsSuite(unittest.TestCase):
+    """Comprehensive verification of the 10-point targeted corrections."""
+
+    @staticmethod
+    def _make_po(**kw: Any) -> Any:
+        from relay.schemas import ExtractedField, PlannerOutput
+
+        def _ef() -> ExtractedField:
+            return ExtractedField(value=None, extraction_status="UNKNOWN", supporting_quote="", confidence_estimate=0.0)
+
+        defaults: Dict[str, Any] = {
+            "client_name": _ef(), "contact_name": _ef(), "contact_email": _ef(), "role_title": _ef(),
+            "location": _ef(), "headcount": _ef(), "work_mode": _ef(), "training_mode_preference": _ef(),
+            "preferred_vendor": _ef(), "start_date": _ef(), "interview_date": _ef(), "offer_date": _ef(), "joining_date": _ef(),
+        }
+        defaults.update(kw)
+        return PlannerOutput(**defaults)
+
+    def test_01_clarification_reply_routing_force_new_and_immutability(self) -> None:
+        from relay.api import RelayRouter
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            router = RelayRouter(orch)
+            proj = orch.create_project(client_name="Cobalt Ops", project_code="CB-01", title="Kochi Ops", simulated_date="2027-01-02", location="Kochi")
+            pid = int(proj["id"])
+            r1 = orch.ingest_brief_and_plan(
+                project_id=pid, filename="b1.txt",
+                raw_bytes=b"Cobalt Ops needs around 14 freshers in Kochi starting early February. Computer skills needed.",
+            )
+            pv1 = int(r1["plan_version_id"])
+            self.assertEqual(r1["status"], "NEEDS_CLARIFICATION")
+
+            # Explicit upload without is_clarification_reply / force_new_brief while active clarification exists must be blocked
+            c_blk, b_blk, _ = router.dispatch("POST", f"/api/projects/{pid}/brief", {}, {
+                "filename": "followup.txt",
+                "content_text": "Confirmed: 14 trainees on-site starting 2027-02-04.",
+                "is_clarification_reply": False,
+            })
+            self.assertEqual(c_blk, 400, b_blk)
+            self.assertEqual(b_blk.get("error_category"), "ACTIVE_CLARIFICATION_REQUIRES_MERGE_OR_FORCE")
+
+            # Clarification reply routes into merge -> v2
+            c_ok, b_ok, _ = router.dispatch("POST", f"/api/projects/{pid}/brief", {}, {
+                "filename": "followup.txt",
+                "content_text": "Confirmed: 14 trainees on-site in Kochi, classroom preferred, Computer paid by client, no certification. Start 2027-02-04, interview 2027-02-12.",
+                "is_clarification_reply": True,
+            })
+            self.assertEqual(c_ok, 200, b_ok)
+            pv2 = int(b_ok["plan_version_id"])
+            self.assertEqual(b_ok["version_number"], 2)
+
+            # Force new brief overrides guard cleanly
+            c_force, b_force, _ = router.dispatch("POST", f"/api/projects/{pid}/brief", {}, {
+                "filename": "fresh.txt",
+                "content_text": "Fresh intake: 10 trainees in Kochi starting 2027-05-03.",
+                "is_clarification_reply": False,
+                "force_new_brief": True,
+            })
+            self.assertEqual(c_force, 200, b_force)
+
+            # Plan v1 requirement snapshot rows remain intact & immutable
+            with orch.db.read() as conn:
+                v1_rows = [dict(x) for x in conn.execute("SELECT field_key, value_json FROM client_requirements WHERE project_id = ? AND plan_version_id = ?", (pid, pv1)).fetchall()]
+                v2_rows = [dict(x) for x in conn.execute("SELECT field_key, value_json FROM client_requirements WHERE project_id = ? AND plan_version_id = ?", (pid, pv2)).fetchall()]
+            v1_map = {x["field_key"]: (json.loads(x["value_json"]) if x["value_json"] else None) for x in v1_rows}
+            v2_map = {x["field_key"]: (json.loads(x["value_json"]) if x["value_json"] else None) for x in v2_rows}
+            self.assertIn("early", str(v1_map.get("start_date") or "").casefold())
+            self.assertEqual(v2_map.get("start_date"), "2027-02-04")
+
+    def test_02_object_keyed_schemas_and_2048_token_headroom(self) -> None:
+        from relay.agents.llm import load_prompt_template
+        from relay.schemas import (
+            PLANNER_COMPACT_COMBINED_JSON_SCHEMA,
+            PLANNER_PROFILE_JSON_SCHEMA,
+            PLANNER_TIMELINE_JSON_SCHEMA,
+            PLANNER_TRACKS_JSON_SCHEMA,
+            build_planner_fields_schema,
+            validate_planner_payload,
+        )
+        from relay.services.model_manager import estimate_gbnf_overhead_tokens, estimate_tokens
+
+        # Modular schemas stay compact (<450 tokens) and object-keyed
+        for name, sch in (
+            ("profile", PLANNER_PROFILE_JSON_SCHEMA),
+            ("timeline", PLANNER_TIMELINE_JSON_SCHEMA),
+            ("tracks", PLANNER_TRACKS_JSON_SCHEMA),
+        ):
+            tok = estimate_tokens(json.dumps(sch))
+            self.assertLess(tok, 450, f"{name} schema unexpectedly large: {tok}")
+
+        # build_planner_fields_schema forces required keys cleanly
+        k_sch = build_planner_fields_schema(["headcount", "start_date"])
+        self.assertEqual(set(k_sch["properties"]["fields"]["required"]), {"headcount", "start_date"})
+        self.assertEqual(set(k_sch["properties"]["fields"]["properties"].keys()), {"headcount", "start_date"})
+
+        # GBNF overhead estimator is strictly <= raw JSON schema tokens and compact headroom on 2048 ctx >= 420
+        gbnf_tok = estimate_gbnf_overhead_tokens(PLANNER_COMPACT_COMBINED_JSON_SCHEMA)
+        raw_tok = estimate_tokens(json.dumps(PLANNER_COMPACT_COMBINED_JSON_SCHEMA))
+        self.assertLessEqual(gbnf_tok, raw_tok)
+        sys_tok = estimate_tokens(load_prompt_template("planner_v1.txt"))
+        self.assertGreaterEqual(2048 - sys_tok - raw_tok - 350, 420)
+
+        # validate_planner_combined_payload enforces all object-keyed fields & list tracks
+        from relay.schemas import PLANNER_ALL_SCALAR_KEYS, validate_planner_combined_payload
+        _unk2 = {"value": None, "extraction_status": "UNKNOWN", "supporting_quote": "", "confidence_estimate": 0.0}
+        f_full = {k: dict(_unk2) for k in PLANNER_ALL_SCALAR_KEYS}
+        f_full["headcount"] = {"value": 16, "extraction_status": "KNOWN", "supporting_quote": "16 trainees", "confidence_estimate": 0.96}
+        f_full["start_date"] = {"value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Start 2027-01-04", "confidence_estimate": 0.96}
+        out_c, errs_c = validate_planner_combined_payload({
+            "fields": f_full,
+            "tracks": [
+                {"skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Computer required, client pays, no cert", "requirement_quote": "Computer required", "payer_quote": "client pays", "certification_quote": "no cert", "certification_scope_quote": "no cert", "confidence_estimate": 0.96}
+            ],
+            "contradictions": [],
+            "client_questions": [],
+        })
+        self.assertEqual(errs_c, [])
+        self.assertIsNotNone(out_c)
+        self.assertEqual(out_c["fields"]["headcount"].value, 16)
+        self.assertEqual(out_c["tracks"][0].skill, "Computer")
+
+        # Legacy validate_planner_payload 2-tuple remains intact
+        out_p, errs_p = validate_planner_payload({
+            "client_name": {"value": "Cobalt Ops", "extraction_status": "KNOWN", "supporting_quote": "Cobalt Ops", "confidence_estimate": 0.96},
+            "location": {"value": "Kochi", "extraction_status": "KNOWN", "supporting_quote": "in Kochi", "confidence_estimate": 0.96},
+            "headcount": {"value": 16, "extraction_status": "KNOWN", "supporting_quote": "16 trainees", "confidence_estimate": 0.96},
+            "work_mode": {"value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site", "confidence_estimate": 0.96},
+            "start_date": {"value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "Start 2027-01-04", "confidence_estimate": 0.96},
+            "interview_date": {"value": "2027-01-12", "extraction_status": "KNOWN", "supporting_quote": "Interview 2027-01-12", "confidence_estimate": 0.96},
+            "tracks": [
+                {"skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN", "certification_required": False, "certification_status": "KNOWN", "supporting_quote": "Computer required, client pays, no cert", "confidence_estimate": 0.96}
+            ],
+            "missing_fields": [],
+            "clarification_questions": [],
+        })
+        self.assertEqual(errs_p, [])
+        self.assertIsNotNone(out_p)
+        self.assertEqual(out_p.headcount.value, 16)
+        self.assertEqual(out_p.tracks[0].skill, "Computer")
+
+    def test_03_bounded_completeness_recovery_and_prior_skip(self) -> None:
+        from relay.agents.planner import _detect_unextracted_source_cues, run_planner_agent
+        from relay.schemas import ExtractedField
+
+        src = "Kestrel Logistics needs 16 trainees in Kochi starting 2027-01-04. Computer training is mandatory, paid by client, no certification."
+        partial = self._make_po(location=ExtractedField(value="Kochi", extraction_status="KNOWN", supporting_quote="in Kochi", confidence_estimate=0.95))
+        cues_all = _detect_unextracted_source_cues(src, partial, known_skills=["Computer", "Business", "Logic"], known_cities=["Kochi"], known_vendors=[])
+        self.assertIn("headcount", cues_all["missed_scalar_keys"])
+        self.assertIn("start_date", cues_all["missed_scalar_keys"])
+        self.assertIn("Computer", cues_all["missed_tracks"])
+
+        cues_skipped = _detect_unextracted_source_cues(src, partial, known_skills=["Computer"], known_cities=["Kochi"], known_vendors=[], prior_confirmed_keys={"headcount", "start_date"})
+        self.assertNotIn("headcount", cues_skipped["missed_scalar_keys"])
+        self.assertNotIn("start_date", cues_skipped["missed_scalar_keys"])
+
+        # Simulated LLM omits headcount & start_date on pass 1 -> bounded recovery makes <=1 extra call
+        call_counter = {"n": 0}
+        _unk = {"value": None, "extraction_status": "UNKNOWN", "supporting_quote": "", "confidence_estimate": 0.0}
+        _all_keys = (
+            "client_name", "contact_name", "contact_email", "role_title",
+            "location", "headcount", "work_mode", "training_mode_preference",
+            "preferred_vendor", "start_date", "interview_date", "offer_date", "joining_date",
+        )
+
+        def _recovery_transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if endpoint.endswith("/api/version"):
+                return {"version": "0.9.0"}
+            if endpoint.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:t03"}]}
+            if endpoint.endswith("/api/ps"):
+                return {"models": []}
+            call_counter["n"] += 1
+            usr = "\n".join(str(m.get("content") or "") for m in (payload or {}).get("messages", []) if m.get("role") == "user")
+            if "Missing-Field Recovery" in usr or "RECOVERY PASS" in usr:
+                return {
+                    "model": "qwen3:4b",
+                    "done_reason": "stop",
+                    "prompt_eval_count": 410,
+                    "eval_count": 90,
+                    "message": {"content": json.dumps({
+                        "fields": {
+                            "headcount": {"value": 16, "extraction_status": "KNOWN", "supporting_quote": "16 trainees in Kochi", "confidence_estimate": 0.96},
+                            "start_date": {"value": "2027-01-04", "extraction_status": "KNOWN", "supporting_quote": "starting 2027-01-04", "confidence_estimate": 0.96},
+                        }
+                    })},
+                }
+            fields_p1 = {k: dict(_unk) for k in _all_keys}
+            fields_p1["location"] = {"value": "Kochi", "extraction_status": "KNOWN", "supporting_quote": "in Kochi", "confidence_estimate": 0.96}
+            return {
+                "model": "qwen3:4b",
+                "done_reason": "stop",
+                "prompt_eval_count": 510,
+                "eval_count": 120,
+                "message": {"content": json.dumps({
+                    "fields": fields_p1,
+                    "tracks": [
+                        {
+                            "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                            "certification_required": False, "certification_status": "KNOWN",
+                            "supporting_quote": "Computer training is mandatory, paid by client, no certification.",
+                            "requirement_quote": "Computer training is mandatory",
+                            "payer_quote": "paid by client",
+                            "certification_quote": "no certification",
+                            "certification_scope_quote": "no certification",
+                            "confidence_estimate": 0.96,
+                        }
+                    ],
+                    "contradictions": [],
+                    "client_questions": [],
+                })},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_recovery_transport, allow_fallback=False)
+            res = run_planner_agent(
+                brief_text=src,
+                catalog_batches=[],
+                reserved_by_batch={},
+                policy=orch.db.get_active_policy(),
+                model_manager=orch.model_manager,
+                doc_id=1,
+                allow_fallback=False,
+                use_cache=False,
+                default_year=2027,
+            )
+            self.assertTrue(res["ok"], res.get("error_message"))
+            self.assertEqual(call_counter["n"], 2)  # Primary call + AT MOST 1 recovery pass!
+            po = res["planner_output"]
+            self.assertEqual(po.headcount.value, 16)
+            self.assertEqual(po.start_date.value, "2027-01-04")
+            self.assertEqual(po.tracks[0].skill, "Computer")
+
+    def test_04_attribute_specific_quote_grounding_and_single_quote_reuse(self) -> None:
+        from relay.agents.planner import validate_tracks_semantic
+        from relay.schemas import TrackRequirement
+
+        src = "Computer training is required. Client will pay for Computer training. Certification is not required."
+        bad_tracks = [
+            TrackRequirement(
+                skill="Computer", required=True, payer="CLIENT", payer_status="KNOWN",
+                certification_required=False, certification_status="KNOWN",
+                supporting_quote="Computer training is required.",
+                evidence_by_attribute={
+                    "required": "Computer training is required.",
+                    "payer": "Computer training is required.",
+                    "certification": "Computer training is required.",
+                },
+            )
+        ]
+        errs_bad, _ = validate_tracks_semantic(bad_tracks, src, known_skills=["Computer"])
+        self.assertTrue(errs_bad)
+        self.assertIn("single-quote reuse rejected", " ".join(errs_bad).lower())
+
+        good_tracks = [
+            TrackRequirement(
+                skill="Computer", required=True, payer="CLIENT", payer_status="KNOWN",
+                certification_required=False, certification_status="KNOWN",
+                supporting_quote="Computer training is required. Client will pay for Computer training. Certification is not required.",
+                evidence_by_attribute={
+                    "required": "Computer training is required.",
+                    "payer": "Client will pay for Computer training.",
+                    "certification": "Certification is not required.",
+                },
+            )
+        ]
+        errs_good, _ = validate_tracks_semantic(good_tracks, src, known_skills=["Computer"])
+        self.assertEqual(errs_good, [])
+
+    def test_05_token_telemetry_in_traces_and_diagnostic_export(self) -> None:
+        _unk = {"value": None, "extraction_status": "UNKNOWN", "supporting_quote": "", "confidence_estimate": 0.0}
+        _all_keys = (
+            "client_name", "contact_name", "contact_email", "role_title",
+            "location", "headcount", "work_mode", "training_mode_preference",
+            "preferred_vendor", "start_date", "interview_date", "offer_date", "joining_date",
+        )
+
+        def _tel_transport(endpoint: str, payload: Any, timeout: int) -> Dict[str, Any]:
+            if endpoint.endswith("/api/version"):
+                return {"version": "0.9.0"}
+            if endpoint.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:4b", "model": "qwen3:4b", "digest": "sha256:t05"}]}
+            if endpoint.endswith("/api/ps"):
+                return {"models": []}
+            fields_tel = {k: dict(_unk) for k in _all_keys}
+            fields_tel["location"] = {"value": "Surat", "extraction_status": "KNOWN", "supporting_quote": "15 trainees in Surat", "confidence_estimate": 0.96}
+            fields_tel["headcount"] = {"value": 15, "extraction_status": "KNOWN", "supporting_quote": "15 trainees in Surat", "confidence_estimate": 0.96}
+            return {
+                "model": "qwen3:4b",
+                "done_reason": "stop",
+                "prompt_eval_count": 530,
+                "eval_count": 135,
+                "message": {"content": json.dumps({
+                    "fields": fields_tel,
+                    "tracks": [
+                        {
+                            "skill": "Computer", "required": True, "payer": "CLIENT", "payer_status": "KNOWN",
+                            "certification_required": False, "certification_status": "KNOWN",
+                            "supporting_quote": "Computer required, client pays, no certification.",
+                            "requirement_quote": "Computer required",
+                            "payer_quote": "client pays",
+                            "certification_quote": "no certification",
+                            "certification_scope_quote": "no certification",
+                            "confidence_estimate": 0.96,
+                        }
+                    ],
+                    "contradictions": [],
+                    "client_questions": [],
+                })},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td, transport_fn=_tel_transport, allow_fallback=False)
+            p = orch.create_project(client_name="Telemetry Co", project_code="TM-05", title="Tel", simulated_date="2027-01-01", location="Surat")
+            pid = int(p["id"])
+            res = orch.ingest_brief_and_plan(
+                project_id=pid, filename="brief.txt",
+                raw_bytes=b"We need 15 trainees in Surat. Computer required, client pays, no certification.",
+                use_llm=True, use_cache=False,
+            )
+            self.assertTrue(res["ok"], res.get("error_message"))
+            tel = res.get("token_telemetry") or {}
+            self.assertGreaterEqual(int(tel.get("total_prompt_eval_tokens") or 0), 530)
+            self.assertGreaterEqual(int(tel.get("total_eval_tokens") or 0), 135)
+            diag = orch.export_project_diagnostics(pid)
+            self.assertIsNotNone(diag)
+            self.assertTrue(any(
+                int((t.get("token_telemetry") or {}).get("total_prompt_eval_tokens") or 0) >= 530
+                for t in diag.get("traces", [])
+            ))
+            self.assertTrue(any(
+                int(((pv.get("diagnostics") or {}).get("token_telemetry") or {}).get("total_eval_tokens") or 0) >= 135
+                for pv in diag.get("plan_versions", [])
+            ))
+
+    def test_06_incremental_reconciliation_taxonomy_and_human_verified_protection(self) -> None:
+        from relay.agents.planner import merge_planner_with_existing
+        from relay.schemas import ExtractedField, TrackRequirement
+
+        prior = {
+            "location": {"value": "Nagpur", "extraction_status": "KNOWN", "supporting_quote": "in Nagpur", "confidence_estimate": 0.95},
+            "headcount": {"value": 20, "extraction_status": "HUMAN_VERIFIED", "supporting_quote": "Human signoff", "confidence_estimate": 1.0},
+            "work_mode": {"value": "on_site", "extraction_status": "KNOWN", "supporting_quote": "on-site role", "confidence_estimate": 0.95},
+            "_tracks": [
+                {"skill": "Computer", "required": True, "payer": "CLIENT", "certification_required": None, "supporting_quote": "Computer needed", "confidence_estimate": 0.9},
+                {"skill": "Logic", "required": True, "payer": "ABC", "certification_required": False, "supporting_quote": "Logic needed", "confidence_estimate": 0.9},
+            ],
+        }
+        new_po = self._make_po(
+            location=ExtractedField(value="Nagpur", extraction_status="KNOWN", supporting_quote="still in Nagpur", confidence_estimate=0.95, source_document_id=2),
+            headcount=ExtractedField(value=15, extraction_status="KNOWN", supporting_quote="only 15 freshers", confidence_estimate=0.95, source_document_id=2),
+            work_mode=ExtractedField(value="remote", extraction_status="KNOWN", supporting_quote="Correction: the role is remote", confidence_estimate=0.96, source_document_id=2),
+            start_date=ExtractedField(value="2027-04-05", extraction_status="KNOWN", supporting_quote="starts 2027-04-05", confidence_estimate=0.96, source_document_id=2),
+            tracks=[
+                TrackRequirement(skill="Computer", required=True, payer="CLIENT", payer_status="KNOWN", certification_required=True, certification_status="KNOWN", supporting_quote="Computer certification is required", confidence_estimate=0.96, source_document_id=2),
+                TrackRequirement(skill="Logic", required=False, payer="UNKNOWN", certification_required=None, supporting_quote="Remove Logic training", confidence_estimate=0.98, source_document_id=2),
+            ],
+        )
+        decs: List[Dict[str, Any]] = []
+        merge_planner_with_existing(new_po, prior, doc_id=2, merge_decisions_out=decs)
+        act_by_key = {d["field_key"]: d["action"] for d in decs}
+        self.assertEqual(act_by_key.get("location"), "CONFIRM")
+        self.assertEqual(act_by_key.get("headcount"), "NO_CHANGE")
+        self.assertEqual(new_po.headcount.value, 20)
+        self.assertEqual(new_po.headcount.extraction_status, "HUMAN_VERIFIED")
+        self.assertEqual(act_by_key.get("work_mode"), "CORRECT")
+        self.assertEqual(new_po.work_mode.value, "remote")
+        self.assertEqual(act_by_key.get("start_date"), "ADD")
+        self.assertEqual(act_by_key.get("track:Computer"), "REFINE")
+        self.assertEqual(act_by_key.get("track:Logic"), "REMOVE")
+
+    def test_07_temporal_intervals_refinement_and_true_conflicts(self) -> None:
+        from relay.agents.planner import extract_temporal_metadata, merge_planner_with_existing
+        from relay.schemas import ExtractedField
+
+        for raw, quote, doc_d, exp_prec, exp_s, exp_e in (
+            ("early January", "starting early January", None, "part_of_month", "2027-01-01", "2027-01-10"),
+            ("late Jan - early Feb", "late Jan - early Feb", None, "multi_month_window", "2027-01-21", "2027-02-10"),
+            ("Q2 2027", "Q2 2027", None, "quarter", "2027-04-01", "2027-06-30"),
+            ("first week of May 2027", "first week of May 2027", None, "week_of_month", "2027-05-01", "2027-05-07"),
+            ("next week", "next week", "2027-03-03", "relative", "2027-03-08", "2027-03-14"),
+        ):
+            tm = extract_temporal_metadata(raw, quote=quote, default_year=2027, doc_date_iso=doc_d)
+            self.assertIsNotNone(tm)
+            self.assertEqual(tm["precision"], exp_prec)
+            self.assertIsNone(tm["normalized_date"])
+            self.assertEqual(tm["interval_start"], exp_s)
+            self.assertEqual(tm["interval_end"], exp_e)
+
+        # Refinement inside window produces REFINE, zero conflict
+        prior_win = {
+            "start_date": {
+                "value": "early January", "extraction_status": "UNCONFIRMED", "supporting_quote": "starting early January",
+                "confidence_estimate": 0.65,
+                "temporal_metadata": extract_temporal_metadata("early January", quote="starting early January", default_year=2026),
+            },
+            "_tracks": [],
+        }
+        c_ok: List[Dict[str, Any]] = []
+        d_ok: List[Dict[str, Any]] = []
+        m_ref = self._make_po(start_date=ExtractedField(value="2027-01-05", extraction_status="KNOWN", supporting_quote="Start 2027-01-05", confidence_estimate=0.98))
+        merge_planner_with_existing(m_ref, prior_win, doc_id=2, merge_decisions_out=d_ok, temporal_conflicts_out=c_ok)
+        self.assertEqual(m_ref.start_date.extraction_status, "KNOWN")
+        self.assertEqual(c_ok, [])
+        self.assertEqual([d["action"] for d in d_ok if d["field_key"] == "start_date"][0], "REFINE")
+
+        # Out-of-window date without correction cue flags CONFLICT
+        c_bad: List[Dict[str, Any]] = []
+        m_conf = self._make_po(start_date=ExtractedField(value="2027-04-12", extraction_status="KNOWN", supporting_quote="Start 2027-04-12", confidence_estimate=0.98))
+        merge_planner_with_existing(m_conf, prior_win, doc_id=2, temporal_conflicts_out=c_bad)
+        self.assertEqual(m_conf.start_date.extraction_status, "CONFLICTED")
+        self.assertEqual(len(c_bad), 1)
+
+    def test_08_clarification_question_and_draft_synchronization(self) -> None:
+        from relay.services.communication_service import create_draft
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _make_temp_orch(td)
+            p = orch.create_project(client_name="Indore Health", project_code="IH-08", title="Sync", simulated_date="2027-01-02", location="Indore")
+            pid = int(p["id"])
+            r1 = orch.ingest_brief_and_plan(
+                project_id=pid, filename="b1.txt",
+                raw_bytes=b"Need around 14 trainees in Indore. Logic and Computer skills.",
+            )
+            _, did = create_draft(
+                orch.db, project_id=pid, purpose="CLIENT_CLARIFICATION",
+                recipient_role="CLIENT", recipient_ref="c:1", recipient_name="IH", recipient_contact="ih@example.com",
+                subject="Need clarifications", body="Please confirm headcount and tracks",
+                supporting_fact_ids=[f"pv:{r1['plan_version_id']}"], idempotency_key="sync_d1",
+            )
+            r2 = orch.ingest_brief_and_plan(
+                project_id=pid, filename="b2.txt",
+                raw_bytes=b"Confirmed: 14 trainees in Indore on-site, online training preferred. Computer paid by client, no certification. Logic training is not required. Start 2027-02-01, interview 2027-02-12.",
+                is_clarification_reply=True,
+            )
+            with orch.db.read() as conn:
+                draft = dict(conn.execute("SELECT approval_status FROM message_drafts WHERE id = ?", (did,)).fetchone())
+                qs = [dict(x) for x in conn.execute("SELECT field_key, status, answer_text FROM clarification_requests WHERE project_id = ?", (pid,)).fetchall()]
+            self.assertEqual(r2["version_number"], 2)
+            self.assertEqual(draft["approval_status"], "REJECTED")
+            logic_qs = [q for q in qs if "logic" in str(q["field_key"]).casefold()]
+            self.assertTrue(all(q["status"] in {"CLOSED", "ANSWERED"} for q in logic_qs))
+
+    def test_09_cache_key_isolation_and_migration_007_additive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "mig_test.db")
+            db.migrate()
+            with db.read() as conn:
+                req_cols = {r[1] for r in conn.execute("PRAGMA table_info(client_requirements)").fetchall()}
+                pv_cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_versions)").fetchall()}
+            self.assertIn("temporal_metadata_json", req_cols)
+            self.assertIn("reconciliation_action", req_cols)
+            self.assertIn("diagnostics_json", pv_cols)
+
+            mm = OllamaModelManager(RelayConfig(), db)
+            k1 = mm._build_cache_key(source_hash="s", model_id="m", model_digest="d1", prompt_version="p1", schema_version="sv1", validation_version="v1", context_hash="c", requirement_version="rv1", params_hash="ph", policy_version="pol")
+            k2 = mm._build_cache_key(source_hash="s", model_id="m", model_digest="d2", prompt_version="p1", schema_version="sv1", validation_version="v1", context_hash="c", requirement_version="rv1", params_hash="ph", policy_version="pol")
+            k3 = mm._build_cache_key(source_hash="s", model_id="m", model_digest="d1", prompt_version="p1", schema_version="sv1", validation_version="v1", context_hash="c", requirement_version="rv2", params_hash="ph", policy_version="pol")
+            self.assertNotEqual(k1, k2)
+            self.assertNotEqual(k1, k3)
+
+    def test_10_eval_harness_unseen_20_passes_honestly(self) -> None:
+        from relay.evaluation.run_eval import run_unseen_generic_benchmark
+
+        rep = run_unseen_generic_benchmark(include_live_llm=False)
+        self.assertEqual(rep["offline_summary"]["total"], 20)
+        self.assertEqual(rep["offline_summary"]["passed"], 20, rep["offline_cases"])
+        self.assertEqual(rep["live_summary"]["execution_status"], "SKIPPED_BY_FLAG")
+
+
 if __name__ == "__main__":
     unittest.main()

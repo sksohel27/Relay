@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from relay.agents.llm import calibrate_confidence, invoke_and_validate, load_prompt_template, verify_quote_in_source
@@ -33,20 +33,21 @@ from relay.schemas import (
     PLANNER_TRACKS_JSON_SCHEMA,
     PlannerOutput,
     TrackRequirement,
+    build_planner_fields_schema,
     validate_planner_combined_payload,
     validate_planner_fields_payload,
     validate_planner_payload,
     validate_planner_tracks_payload,
 )
-from relay.services.model_manager import OllamaModelManager, estimate_tokens
+from relay.services.model_manager import OllamaModelManager, estimate_gbnf_overhead_tokens, estimate_tokens
 from relay.tools.cost_calculator import calculate_plan_forecast
 from relay.tools.vendor_optimizer import optimize_vendor_allocations
 
 
 AGENT_NAME = "ProjectPlannerAgent"
 AGENT_VERSION = "1.0.0"
-PROMPT_VERSION = "planner.v1.0.0"
-SCHEMA_VERSION = "planner.v1"
+PROMPT_VERSION = "planner.v1.4.0"
+SCHEMA_VERSION = "planner.v2"
 
 
 _MONTH_RE = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
@@ -119,6 +120,245 @@ def _parse_human_date(text: str, default_year: int = 2026) -> Optional[str]:
             except ValueError:
                 pass
     return None
+
+
+def _month_last_day(year: int, month: int) -> int:
+    if month == 12:
+        return 31
+    return (datetime(year, month + 1, 1) - timedelta(days=1)).day
+
+
+def _month_name_to_int(mon_raw: str) -> Optional[int]:
+    if not mon_raw:
+        return None
+    try:
+        return datetime.strptime(mon_raw.strip()[:3].title(), "%b").month
+    except ValueError:
+        return None
+
+
+def _window_for_month_part(part: str, month_num: int, year: int) -> Tuple[str, str]:
+    last_d = _month_last_day(year, month_num)
+    p = (part or "").strip().casefold()
+    if p in {"early", "beginning of", "start of"}:
+        s_d, e_d = 1, 10
+    elif p == "mid":
+        s_d, e_d = 11, 20
+    elif p in {"late", "end of"}:
+        s_d, e_d = 21, last_d
+    else:
+        s_d, e_d = 1, last_d
+    return (
+        datetime(year, month_num, s_d).date().isoformat(),
+        datetime(year, month_num, e_d).date().isoformat(),
+    )
+
+
+def extract_temporal_metadata(
+    value: Any,
+    *,
+    quote: str = "",
+    default_year: int = 2026,
+    doc_date_iso: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Preserve vague temporal expressions as bounded intervals without inventing fake ISO dates."""
+    val_str = str(value or "").strip() if value not in (None, "", "unknown") else ""
+    q_str = str(quote or "").strip()
+    raw = val_str or q_str
+    if not raw:
+        return None
+
+    def _has_vague_phrase(txt: str) -> bool:
+        return bool(
+            re.search(
+                rf"\b(early|mid|late|end\s+of|beginning\s+of|start\s+of|tentative(?:ly)?|sometime|maybe|tbd|Q[1-4]|first\s+week|second\s+week|third\s+week|fourth\s+week|last\s+week|next\s+week|next\s+month|within\s+\d+\s+weeks?|in\s+\d+\s+weeks?)\b"
+                rf"|\b(?:around|approx(?:imately)?)\s+(?:the\s+)?(?:(?:early|mid|late)\s+)?(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}(?:st|nd|rd|th)\b|(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?)?{_MONTH_RE}|Q[1-4]\b|next\s+(?:week|month)\b|(?:end|start|beginning)\s+of\b)",
+                txt or "",
+                re.I,
+            )
+        )
+
+    # Exact explicit date check (when neither value nor enclosing quote is vague)
+    if val_str and not _has_vague_phrase(val_str):
+        iso_v = _parse_human_date(val_str, default_year=default_year)
+        if iso_v and not _has_vague_phrase(q_str):
+            return {
+                "raw_text": raw[:120],
+                "precision": "exact",
+                "normalized_date": iso_v,
+                "interval_start": iso_v,
+                "interval_end": iso_v,
+                "uncertainty_status": "CONFIRMED",
+                "year_explicit": bool(re.search(r"\b20\d{2}\b", raw)),
+                "anchor_source": "explicit_date",
+            }
+
+    scan = f"{val_str} {q_str}".strip()
+
+    # Cross-month vague range (e.g., "late Jan - early Feb", "late January to early February 2027")
+    cross_m = re.search(
+        rf"\b(early|mid|late)?\s*({_MONTH_RE})(?:\s+(20\d{{2}}))?\s*(?:-|to|–|or)\s*(early|mid|late)?\s*({_MONTH_RE})(?:\s+(20\d{{2}}))?\b",
+        scan,
+        re.I,
+    )
+    if cross_m:
+        p1, m1_s, y1_s, p2, m2_s, y2_s = cross_m.groups()
+        m1 = _month_name_to_int(m1_s)
+        m2 = _month_name_to_int(m2_s)
+        if m1 and m2:
+            y2 = int(y2_s or y1_s or default_year)
+            y1 = int(y1_s or (y2 - 1 if m1 > m2 else y2))
+            s1, _ = _window_for_month_part(p1 or "", m1, y1)
+            _, e2 = _window_for_month_part(p2 or "", m2, y2)
+            return {
+                "raw_text": cross_m.group(0).strip(),
+                "precision": "multi_month_window",
+                "normalized_date": None,
+                "interval_start": s1,
+                "interval_end": e2,
+                "uncertainty_status": "UNCONFIRMED",
+                "year_explicit": bool(y1_s or y2_s),
+                "anchor_source": "multi_month_range",
+            }
+
+    # Quarter expressions ("Q2", "Q2 2027", "first quarter 2027")
+    q_m = re.search(r"\b(?:Q([1-4])|(first|second|third|fourth)\s+quarter)(?:\s+(?:of\s+)?(20\d{2}))?\b", scan, re.I)
+    if q_m:
+        q_idx = int(q_m.group(1)) if q_m.group(1) else {"first": 1, "second": 2, "third": 3, "fourth": 4}[q_m.group(2).casefold()]
+        yr = int(q_m.group(3) or default_year)
+        sm = (q_idx - 1) * 3 + 1
+        em = sm + 2
+        return {
+            "raw_text": q_m.group(0).strip(),
+            "precision": "quarter",
+            "normalized_date": None,
+            "interval_start": datetime(yr, sm, 1).date().isoformat(),
+            "interval_end": datetime(yr, em, _month_last_day(yr, em)).date().isoformat(),
+            "uncertainty_status": "UNCONFIRMED",
+            "year_explicit": bool(q_m.group(3)),
+            "anchor_source": "quarter",
+        }
+
+    # Week-of-month ("first week of January", "last week of Feb 2027")
+    wk_m = re.search(rf"\b(first|second|third|fourth|last)\s+week\s+of\s+({_MONTH_RE})(?:\s+(20\d{{2}}))?\b", scan, re.I)
+    if wk_m:
+        ord_w, mon_s, yr_s = wk_m.groups()
+        mon = _month_name_to_int(mon_s)
+        if mon:
+            yr = int(yr_s or default_year)
+            last_d = _month_last_day(yr, mon)
+            ranges = {"first": (1, 7), "second": (8, 14), "third": (15, 21), "fourth": (22, min(28, last_d)), "last": (max(1, last_d - 6), last_d)}
+            sd, ed = ranges[ord_w.casefold()]
+            return {
+                "raw_text": wk_m.group(0).strip(),
+                "precision": "week_of_month",
+                "normalized_date": None,
+                "interval_start": datetime(yr, mon, sd).date().isoformat(),
+                "interval_end": datetime(yr, mon, ed).date().isoformat(),
+                "uncertainty_status": "UNCONFIRMED",
+                "year_explicit": bool(yr_s),
+                "anchor_source": "week_of_month",
+            }
+
+    # Month part ("early January", "mid Feb 2027", "end of March")
+    part_m = re.search(rf"\b(early|mid|late|end\s+of|beginning\s+of|start\s+of)\s+({_MONTH_RE})(?:,?\s+(20\d{{2}}))?\b", scan, re.I)
+    if part_m:
+        part_s, mon_s, yr_s = part_m.groups()
+        mon = _month_name_to_int(mon_s)
+        if mon:
+            yr = int(yr_s or default_year)
+            s_iso, e_iso = _window_for_month_part(part_s, mon, yr)
+            return {
+                "raw_text": part_m.group(0).strip(),
+                "precision": "part_of_month",
+                "normalized_date": None,
+                "interval_start": s_iso,
+                "interval_end": e_iso,
+                "uncertainty_status": "UNCONFIRMED",
+                "year_explicit": bool(yr_s),
+                "anchor_source": "month_part",
+            }
+
+    # Relative timeframes ("next week", "next month", "within 2 weeks")
+    rel_m = re.search(r"\b(next\s+week|next\s+month|(?:within|in)\s+(\d{1,2})\s+weeks?)\b", scan, re.I)
+    if rel_m:
+        anchor_d = None
+        if doc_date_iso:
+            try:
+                anchor_d = datetime.fromisoformat(doc_date_iso[:10]).date()
+            except ValueError:
+                anchor_d = None
+        s_iso = e_iso = None
+        if anchor_d is not None:
+            txt_l = rel_m.group(0).casefold()
+            if "next week" in txt_l:
+                days_ahead = (7 - anchor_d.weekday()) % 7 or 7
+                sd = anchor_d + timedelta(days=days_ahead)
+                ed = sd + timedelta(days=6)
+                s_iso, e_iso = sd.isoformat(), ed.isoformat()
+            elif "next month" in txt_l:
+                nm = anchor_d.month + 1 if anchor_d.month < 12 else 1
+                ny = anchor_d.year if anchor_d.month < 12 else anchor_d.year + 1
+                s_iso = datetime(ny, nm, 1).date().isoformat()
+                e_iso = datetime(ny, nm, _month_last_day(ny, nm)).date().isoformat()
+            elif rel_m.group(2):
+                wks = int(rel_m.group(2))
+                s_iso = anchor_d.isoformat()
+                e_iso = (anchor_d + timedelta(days=7 * wks)).isoformat()
+        return {
+            "raw_text": rel_m.group(0).strip(),
+            "precision": "relative",
+            "normalized_date": None,
+            "interval_start": s_iso,
+            "interval_end": e_iso,
+            "uncertainty_status": "UNCONFIRMED",
+            "year_explicit": False,
+            "anchor_source": "document_date" if s_iso else "relative_unanchored",
+        }
+
+    # Bare month without day ("in February", "January 2027")
+    mon_only = re.search(rf"\b({_MONTH_RE})(?:,?\s+(20\d{{2}}))?\b", val_str, re.I)
+    if mon_only and not _parse_human_date(val_str, default_year=default_year):
+        mon = _month_name_to_int(mon_only.group(1))
+        if mon:
+            yr = int(mon_only.group(2) or default_year)
+            return {
+                "raw_text": val_str[:120],
+                "precision": "month",
+                "normalized_date": None,
+                "interval_start": datetime(yr, mon, 1).date().isoformat(),
+                "interval_end": datetime(yr, mon, _month_last_day(yr, mon)).date().isoformat(),
+                "uncertainty_status": "UNCONFIRMED",
+                "year_explicit": bool(mon_only.group(2)),
+                "anchor_source": "month_only",
+            }
+    return None
+
+
+def _interval_contains_date(tmeta: Optional[Dict[str, Any]], cand_iso: Optional[str]) -> Optional[bool]:
+    """Check whether exact ISO date `cand_iso` refines/falls inside an unconfirmed temporal interval."""
+    if not isinstance(tmeta, dict) or not cand_iso or not re.match(r"^\d{4}-\d{2}-\d{2}$", str(cand_iso)):
+        return None
+    i_s = tmeta.get("interval_start")
+    i_e = tmeta.get("interval_end")
+    if not (isinstance(i_s, str) and isinstance(i_e, str) and len(i_s) == 10 and len(i_e) == 10):
+        return None
+    if i_s <= cand_iso <= i_e:
+        return True
+    # If the prior vague window lacked an explicit year ("early January" extracted under default_year=2026)
+    # and the clarified exact date is in early Jan of the following year (e.g., 2027-01-05), compare projected year!
+    if not tmeta.get("year_explicit", True):
+        try:
+            d_cand = datetime.fromisoformat(cand_iso).date()
+            d_s = datetime.fromisoformat(i_s).date()
+            d_e = datetime.fromisoformat(i_e).date()
+            if abs(d_cand.year - d_s.year) <= 1 and d_s.year == d_e.year:
+                proj_s = datetime(d_cand.year, d_s.month, min(d_s.day, _month_last_day(d_cand.year, d_s.month))).date()
+                proj_e = datetime(d_cand.year, d_e.month, min(d_e.day, _month_last_day(d_cand.year, d_e.month))).date()
+                return proj_s <= d_cand <= proj_e
+        except ValueError:
+            pass
+    return False
 
 
 def extract_shift_policy_answer(text: str) -> Optional[str]:
@@ -332,19 +572,37 @@ def _generic_deterministic_brief_parse(
             for sub in _split_clauses_preserving_dates(ln):
                 if any(kp.search(sub.casefold()) for kp in kw_pats):
                     d = _parse_human_date(sub, default_year=default_year)
-                    if d:
+                    _temporal_unc = re.search(
+                        rf"\b(?:tentative(?:ly)?|maybe|sometime|tbd)\b"
+                        rf"|\b(?:around|approx(?:imately)?)\s+(?:the\s+)?(?:(?:early|mid|late)\s+)?(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}(?:st|nd|rd|th)\b|(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?)?{_MONTH_RE}|Q[1-4]\b|next\s+(?:week|month)\b|(?:end|start|beginning)\s+of\b)",
+                        sub,
+                        re.I,
+                    )
+                    if d and not _temporal_unc:
+                        tm = extract_temporal_metadata(d, quote=sub.strip()[:160], default_year=default_year, doc_date_iso=parsed_email.document_date_iso)
                         return ExtractedField(
                             value=d, extraction_status="KNOWN", source_document_id=doc_id,
                             supporting_quote=sub.strip()[:160], confidence_estimate=0.92,
                             validation_status="VERIFIED",
+                            temporal_metadata=tm,
                         )
-                    # Check vague date ("early Jan", "mid Feb", "next month")
-                    vm = re.search(rf"\b(early|mid|late|end of)\s+({_MONTH_RE})\b", sub, re.I)
+                    # Check vague date / window ("early Jan", "late Jan - early Feb", "Q2", "first week of Jan", "next week")
+                    vm = re.search(
+                        rf"\b(?:early|mid|late|end\s+of|beginning\s+of|start\s+of)\s+{_MONTH_RE}(?:\s+20\d{{2}})?(?:\s*(?:-|to|–|or)\s*(?:early|mid|late)?\s*{_MONTH_RE}(?:\s+20\d{{2}})?)?\b"
+                        rf"|\b(?:Q[1-4]|(?:first|second|third|fourth)\s+quarter)(?:\s+(?:of\s+)?20\d{{2}})?\b"
+                        rf"|\b(?:first|second|third|fourth|last)\s+week\s+of\s+{_MONTH_RE}(?:\s+20\d{{2}})?\b"
+                        rf"|\b(?:next\s+week|next\s+month|(?:within|in)\s+\d{{1,2}}\s+weeks?)\b",
+                        sub,
+                        re.I,
+                    )
                     if vm:
+                        vraw = vm.group(0).strip()
+                        tm = extract_temporal_metadata(vraw, quote=sub.strip()[:160], default_year=default_year, doc_date_iso=parsed_email.document_date_iso)
                         return ExtractedField(
-                            value=vm.group(0), extraction_status="UNCONFIRMED", source_document_id=doc_id,
+                            value=vraw, extraction_status="UNCONFIRMED", source_document_id=doc_id,
                             supporting_quote=sub.strip()[:160], confidence_estimate=0.65,
                             validation_status="NEEDS_CLARIFICATION", review_required=True,
+                            temporal_metadata=tm,
                         )
         return ExtractedField(value=None, extraction_status="UNKNOWN", source_document_id=doc_id, review_required=True)
 
@@ -1044,30 +1302,63 @@ def _hydrate_prior_evidence_records(field_name: str, prev_dict: Dict[str, Any]) 
     return out
 
 
+_EXPLICIT_CORRECTION_CUE_RE = re.compile(
+    r"\b(?:actually|correction|corrected|instead\s+of|changed\s+(?:from\s+\S+\s+)?to|updated?\s*(?::|\s+(?:to|from))|revised\s+to|rather\s+than|make\s+that|now\s+(?:needs?\s+to\s+be|confirmed\s+(?:at|as)|set\s+to)|should\s+be|(?:mov(?:e|ed|ing)|shift(?:ed|ing)?|push(?:ed|ing)?|reschedul(?:e|ed|ing))\s+(?:[\w\s]{1,35}\s+)?to)\b",
+    re.I,
+)
+
+
+def _has_explicit_correction_cue(text: str) -> bool:
+    return bool(text and _EXPLICIT_CORRECTION_CUE_RE.search(text))
+
+
 def merge_planner_with_existing(
     planner_out: PlannerOutput,
     existing_requirements: Dict[str, Any],
     *,
     doc_id: Optional[int] = None,
     default_year: int = 2026,
+    merge_decisions_out: Optional[List[Dict[str, Any]]] = None,
+    temporal_conflicts_out: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Field-level AND track-level merge preserving confirmed prior requirements without synthetic quote concatenation.
+    """Field-level AND track-level incremental reconciliation preserving confirmed priors & HUMAN_VERIFIED locks.
 
-    Preserves separate multi-source `evidence_records` with original `source_document_id` while keeping
-    one valid verbatim primary `supporting_quote` from the authoritative source document.
-    Returns a list of structured revision audit entries for `requirement_revisions`.
+    Emits canonical reconciliation actions (ADD, CONFIRM, REFINE, CORRECT, CONFLICT, NO_CHANGE, REMOVE, NOT_APPLICABLE)
+    while keeping structured revision history and separate multi-source EvidenceRecords.
     """
     revisions: List[Dict[str, Any]] = []
     confirmed_statuses = {"KNOWN", "HUMAN_VERIFIED"}
+    date_keys = {"start_date", "interview_date", "offer_date", "joining_date"}
+
+    def _record_decision(field_key: str, action: str, prev_val: Any, new_val: Any, detail: str = "") -> None:
+        if merge_decisions_out is not None:
+            merge_decisions_out.append({
+                "field_key": field_key,
+                "action": action,
+                "previous_value": prev_val,
+                "new_value": new_val,
+                "detail": detail,
+            })
 
     # 1. Scalar fields
     for key in _SCALAR_FIELD_KEYS:
+        cur: ExtractedField = getattr(planner_out, key)
         prev = existing_requirements.get(key)
         if not isinstance(prev, dict):
+            if cur.extraction_status != "UNKNOWN" and cur.value not in (None, "", "unknown"):
+                cur.reconciliation_action = "ADD"
+                _record_decision(key, "ADD", None, cur.value, "Newly introduced requirement.")
+            else:
+                cur.reconciliation_action = "NO_CHANGE"
             continue
-        cur: ExtractedField = getattr(planner_out, key)
+
         prev_status = str(prev.get("extraction_status") or "UNKNOWN").upper()
         prev_val = prev.get("value")
+        prev_quote = str(prev.get("supporting_quote") or "")
+        prev_tmeta = prev.get("temporal_metadata")
+        if key in date_keys and not prev_tmeta and prev_val not in (None, "", "unknown"):
+            prev_tmeta = extract_temporal_metadata(prev_val, quote=prev_quote, default_year=default_year)
+
         prev_ev = _hydrate_prior_evidence_records(key, prev)
         cur_ev = list(cur.evidence_records or [])
         if cur.supporting_quote and not any(r.supporting_quote.casefold() == cur.supporting_quote.strip().casefold() for r in cur_ev):
@@ -1081,18 +1372,20 @@ def merge_planner_with_existing(
             ))
 
         if prev_status in confirmed_statuses and prev_val not in (None, "", "unknown"):
-            # Case A: Clarification reply omitted this field -> preserve previously confirmed value & evidence!
+            # Case A: Clarification reply omitted this field -> preserve previously confirmed value & evidence
             if cur.extraction_status == "UNKNOWN" or cur.value in (None, "", "unknown"):
                 preserved = ExtractedField(
                     value=prev_val,
                     extraction_status=prev_status,
                     source_document_id=prev.get("source_document_id"),
                     source_location=str(prev.get("source_location") or ""),
-                    supporting_quote=str(prev.get("supporting_quote") or ""),
+                    supporting_quote=prev_quote,
                     confidence_estimate=float(prev.get("confidence_estimate") or 0.9),
                     validation_status="PRESERVED",
                     review_required=False,
                     evidence_records=prev_ev,
+                    temporal_metadata=prev_tmeta,
+                    reconciliation_action="NO_CHANGE",
                 )
                 setattr(planner_out, key, preserved)
                 planner_out.missing_fields = [m for m in planner_out.missing_fields if m != key]
@@ -1108,15 +1401,19 @@ def merge_planner_with_existing(
                     "supporting_evidence": preserved.supporting_quote,
                     "reason": "Omitted in follow-up reply; retained previously confirmed requirement.",
                 })
-            # Case B: Normalized values are equivalent -> keep ONE verbatim primary quote + multi-source evidence_records!
+                _record_decision(key, "NO_CHANGE", prev_val, prev_val, "Preserved confirmed prior value.")
+            # Case B: Normalized values are equivalent -> confirm with multi-source evidence
             elif values_equivalent(key, prev_val, cur.value, default_year=default_year):
                 all_ev = _merge_evidence_records(prev_ev, cur_ev)
                 if prev_status == "HUMAN_VERIFIED":
-                    primary_quote = str(prev.get("supporting_quote") or "") or cur.supporting_quote
+                    primary_quote = prev_quote or cur.supporting_quote
                     primary_doc = prev.get("source_document_id")
                 else:
-                    primary_quote = cur.supporting_quote or str(prev.get("supporting_quote") or "")
+                    primary_quote = cur.supporting_quote or prev_quote
                     primary_doc = (cur.source_document_id or doc_id) if cur.supporting_quote else prev.get("source_document_id")
+                tmeta_out = cur.temporal_metadata or prev_tmeta
+                if key in date_keys and not tmeta_out:
+                    tmeta_out = extract_temporal_metadata(cur.value, quote=primary_quote, default_year=default_year)
                 setattr(planner_out, key, ExtractedField(
                     value=prev_val if prev_status == "HUMAN_VERIFIED" else cur.value,
                     extraction_status="HUMAN_VERIFIED" if prev_status == "HUMAN_VERIFIED" else "KNOWN",
@@ -1127,6 +1424,8 @@ def merge_planner_with_existing(
                     validation_status="VERIFIED",
                     review_required=False,
                     evidence_records=all_ev,
+                    temporal_metadata=tmeta_out,
+                    reconciliation_action="CONFIRM",
                 ))
                 planner_out.missing_fields = [m for m in planner_out.missing_fields if m != key]
                 revisions.append({
@@ -1141,64 +1440,226 @@ def merge_planner_with_existing(
                     "supporting_evidence": primary_quote,
                     "reason": "Normalized value matches prior confirmed value; recorded multi-source evidence without conflict.",
                 })
-            # Case C: Follow-up only gave a vague/inferred mention while prior is confirmed -> keep prior & note warning
+                _record_decision(key, "CONFIRM", prev_val, cur.value, "Equivalent value reconfirmed.")
+            # Case C: Follow-up only gave a vague/inferred mention while prior is confirmed -> keep prior
             elif cur.extraction_status in {"INFERRED", "UNCONFIRMED"}:
                 setattr(planner_out, key, ExtractedField(
                     value=prev_val,
                     extraction_status=prev_status,
                     source_document_id=prev.get("source_document_id"),
                     source_location=str(prev.get("source_location") or ""),
-                    supporting_quote=str(prev.get("supporting_quote") or ""),
+                    supporting_quote=prev_quote,
                     confidence_estimate=float(prev.get("confidence_estimate") or 0.9),
                     validation_status="PRESERVED",
                     review_required=False,
                     evidence_records=_merge_evidence_records(prev_ev, cur_ev),
+                    temporal_metadata=prev_tmeta,
+                    reconciliation_action="NO_CHANGE",
                 ))
-            # Case D: Genuine incompatible confirmed change -> record contradiction & mark CONFLICTED
+                _record_decision(key, "NO_CHANGE", prev_val, prev_val, "Retained stronger confirmed prior over vague mention.")
+            # Case D: Different confirmed value -> check temporal refinement vs explicit correction vs contradiction (HUMAN_VERIFIED always protected!)
             else:
-                conflict_msg = f"Field '{key}' changed from confirmed '{prev_val}' to '{cur.value}' — confirm override."
-                if conflict_msg not in planner_out.contradictions:
-                    planner_out.contradictions.append(conflict_msg)
-                for r in cur_ev:
-                    r.evidence_status = "CONFLICTING"
-                all_ev = _merge_evidence_records(prev_ev, cur_ev)
-                # Preserve HUMAN_VERIFIED until a human explicitly approves the new value
-                cur.extraction_status = "CONFLICTED"
-                cur.review_required = True
-                cur.evidence_records = all_ev
-                if prev_status == "HUMAN_VERIFIED":
-                    cur.value = prev_val
-                    cur.supporting_quote = str(prev.get("supporting_quote") or cur.supporting_quote)
-                    cur.source_document_id = prev.get("source_document_id")
+                new_iso = normalize_field_value(key, cur.value, default_year=default_year) if key in date_keys else None
+                is_temporal_refinement = (
+                    key in date_keys
+                    and prev_status != "HUMAN_VERIFIED"
+                    and isinstance(prev_tmeta, dict)
+                    and prev_tmeta.get("precision") != "exact"
+                    and _interval_contains_date(prev_tmeta, str(new_iso or "")) is True
+                )
+                is_explicit_correction = (
+                    prev_status != "HUMAN_VERIFIED"
+                    and _has_explicit_correction_cue(cur.supporting_quote or "")
+                )
+                if is_temporal_refinement:
+                    for r in prev_ev:
+                        r.evidence_status = "SUPERSEDED"
+                    cur.evidence_records = _merge_evidence_records(prev_ev, cur_ev)
+                    cur.extraction_status = "KNOWN"
+                    cur.validation_status = "VERIFIED"
+                    cur.review_required = False
+                    cur.reconciliation_action = "REFINE"
+                    cur.temporal_metadata = cur.temporal_metadata or extract_temporal_metadata(
+                        cur.value, quote=cur.supporting_quote, default_year=default_year
+                    )
+                    revisions.append({
+                        "field_key": key,
+                        "previous_value": prev_val,
+                        "new_value": cur.value,
+                        "previous_status": prev_status,
+                        "new_status": "KNOWN",
+                        "source_type": "CLARIFICATION_MERGE",
+                        "merge_decision": "RESOLVED_FROM_UNCONFIRMED",
+                        "source_document_id": doc_id,
+                        "supporting_evidence": cur.supporting_quote,
+                        "reason": f"Exact date '{cur.value}' refines prior window '{prev_val}'.",
+                    })
+                    _record_decision(key, "REFINE", prev_val, cur.value, "Refined temporal window to exact date.")
+                elif is_explicit_correction:
+                    for r in prev_ev:
+                        r.evidence_status = "SUPERSEDED"
+                    cur.evidence_records = _merge_evidence_records(prev_ev, cur_ev)
+                    cur.extraction_status = "KNOWN"
+                    cur.validation_status = "VERIFIED"
+                    cur.review_required = False
+                    cur.reconciliation_action = "CORRECT"
+                    if key in date_keys and not cur.temporal_metadata:
+                        cur.temporal_metadata = extract_temporal_metadata(
+                            cur.value, quote=cur.supporting_quote, default_year=default_year
+                        )
+                    revisions.append({
+                        "field_key": key,
+                        "previous_value": prev_val,
+                        "new_value": cur.value,
+                        "previous_status": prev_status,
+                        "new_status": "KNOWN",
+                        "source_type": "CLARIFICATION_MERGE",
+                        "merge_decision": "CORRECTED",
+                        "source_document_id": doc_id,
+                        "supporting_evidence": cur.supporting_quote,
+                        "reason": f"Client explicitly corrected '{key}' from '{prev_val}' to '{cur.value}'.",
+                    })
+                    _record_decision(key, "CORRECT", prev_val, cur.value, "Applied explicit client correction.")
+                else:
+                    if prev_status == "HUMAN_VERIFIED":
+                        # HUMAN_VERIFIED fields are unconditionally protected from AI overwrites or downgrades
+                        protect_msg = f"Protected HUMAN_VERIFIED '{key}' ('{prev_val}') against conflicting AI extraction ('{cur.value}')."
+                        for r in cur_ev:
+                            r.evidence_status = "CONFLICTING"
+                        all_ev = _merge_evidence_records(prev_ev, cur_ev)
+                        cur.value = prev_val
+                        cur.extraction_status = "HUMAN_VERIFIED"
+                        cur.validation_status = "PRESERVED"
+                        cur.review_required = False
+                        cur.supporting_quote = prev_quote or cur.supporting_quote
+                        cur.source_document_id = prev.get("source_document_id")
+                        cur.temporal_metadata = prev_tmeta
+                        cur.evidence_records = all_ev
+                        cur.reconciliation_action = "NO_CHANGE"
+                        revisions.append({
+                            "field_key": key,
+                            "previous_value": prev_val,
+                            "new_value": prev_val,
+                            "previous_status": prev_status,
+                            "new_status": "HUMAN_VERIFIED",
+                            "source_type": "CLARIFICATION_MERGE",
+                            "merge_decision": "HUMAN_VERIFIED_PROTECTED",
+                            "source_document_id": prev.get("source_document_id"),
+                            "supporting_evidence": cur.supporting_quote,
+                            "reason": protect_msg,
+                        })
+                        _record_decision(key, "NO_CHANGE", prev_val, prev_val, protect_msg)
+                        continue
+                    conflict_msg = f"Field '{key}' changed from confirmed '{prev_val}' to '{cur.value}' — confirm override."
+                    if conflict_msg not in planner_out.contradictions:
+                        planner_out.contradictions.append(conflict_msg)
+                    if key in date_keys and temporal_conflicts_out is not None:
+                        temporal_conflicts_out.append({
+                            "field_key": key,
+                            "previous_value": prev_val,
+                            "new_value": cur.value,
+                            "reason": conflict_msg,
+                        })
+                    for r in cur_ev:
+                        r.evidence_status = "CONFLICTING"
+                    all_ev = _merge_evidence_records(prev_ev, cur_ev)
+                    cur.extraction_status = "CONFLICTED"
+                    cur.review_required = True
+                    cur.evidence_records = all_ev
+                    cur.reconciliation_action = "CONFLICT"
+                    revisions.append({
+                        "field_key": key,
+                        "previous_value": prev_val,
+                        "new_value": cur.value,
+                        "previous_status": prev_status,
+                        "new_status": "CONFLICTED",
+                        "source_type": "CLARIFICATION_MERGE",
+                        "merge_decision": "CONFLICT_FLAGGED",
+                        "source_document_id": doc_id,
+                        "supporting_evidence": cur.supporting_quote,
+                        "reason": conflict_msg,
+                    })
+                    _record_decision(key, "CONFLICT", prev_val, cur.value, conflict_msg)
+        elif prev_val not in (None, "", "unknown") and cur.extraction_status in confirmed_statuses and cur.value not in (None, "", "unknown"):
+            # Upgrading previously UNCONFIRMED/INFERRED value -> check temporal interval compatibility!
+            compat = True
+            if key in date_keys and isinstance(prev_tmeta, dict) and prev_tmeta.get("precision") != "exact":
+                new_iso = normalize_field_value(key, cur.value, default_year=default_year)
+                inside = _interval_contains_date(prev_tmeta, str(new_iso or ""))
+                if inside is False and not _has_explicit_correction_cue(cur.supporting_quote or ""):
+                    compat = False
+                    c_msg = (
+                        f"Field '{key}' changed outside prior window '{prev_val}' "
+                        f"({prev_tmeta.get('interval_start')}..{prev_tmeta.get('interval_end')}) to '{cur.value}' without explicit correction — confirm override."
+                    )
+                    if c_msg not in planner_out.contradictions:
+                        planner_out.contradictions.append(c_msg)
+                    if temporal_conflicts_out is not None:
+                        temporal_conflicts_out.append({
+                            "field_key": key,
+                            "previous_value": prev_val,
+                            "previous_interval": [prev_tmeta.get("interval_start"), prev_tmeta.get("interval_end")],
+                            "new_value": cur.value,
+                            "reason": c_msg,
+                        })
+                    for r in cur_ev:
+                        r.evidence_status = "CONFLICTING"
+                    cur.extraction_status = "CONFLICTED"
+                    cur.review_required = True
+                    cur.evidence_records = _merge_evidence_records(prev_ev, cur_ev)
+                    cur.reconciliation_action = "CONFLICT"
+                    revisions.append({
+                        "field_key": key,
+                        "previous_value": prev_val,
+                        "new_value": cur.value,
+                        "previous_status": prev_status,
+                        "new_status": "CONFLICTED",
+                        "source_type": "CLARIFICATION_MERGE",
+                        "merge_decision": "CONFLICT_FLAGGED",
+                        "source_document_id": doc_id,
+                        "supporting_evidence": cur.supporting_quote,
+                        "reason": c_msg,
+                    })
+                    _record_decision(key, "CONFLICT", prev_val, cur.value, c_msg)
+
+            if compat:
+                for r in prev_ev:
+                    r.evidence_status = "SUPERSEDED"
+                cur.evidence_records = _merge_evidence_records(prev_ev, cur_ev)
+                action_lbl = "CORRECT" if _has_explicit_correction_cue(cur.supporting_quote or "") else "REFINE"
+                cur.reconciliation_action = action_lbl
+                if key in date_keys and not cur.temporal_metadata:
+                    cur.temporal_metadata = extract_temporal_metadata(
+                        cur.value, quote=cur.supporting_quote, default_year=default_year
+                    )
                 revisions.append({
                     "field_key": key,
                     "previous_value": prev_val,
                     "new_value": cur.value,
                     "previous_status": prev_status,
-                    "new_status": "CONFLICTED",
+                    "new_status": cur.extraction_status,
                     "source_type": "CLARIFICATION_MERGE",
-                    "merge_decision": "CONFLICT_FLAGGED",
+                    "merge_decision": "RESOLVED_FROM_UNCONFIRMED",
                     "source_document_id": doc_id,
                     "supporting_evidence": cur.supporting_quote,
-                    "reason": conflict_msg,
+                    "reason": "Clarification resolved/refined previously unconfirmed value.",
                 })
-        elif prev_val not in (None, "", "unknown") and cur.extraction_status in confirmed_statuses and cur.value not in (None, "", "unknown"):
-            # Upgrading previously UNCONFIRMED/INFERRED value to confirmed KNOWN!
-            for r in prev_ev:
-                r.evidence_status = "SUPERSEDED"
-            cur.evidence_records = _merge_evidence_records(prev_ev, cur_ev)
+                _record_decision(key, action_lbl, prev_val, cur.value, "Resolved unconfirmed requirement.")
+        elif prev_val in (None, "", "unknown") and cur.extraction_status != "UNKNOWN" and cur.value not in (None, "", "unknown"):
+            cur.reconciliation_action = "ADD"
             revisions.append({
                 "field_key": key,
-                "previous_value": prev_val,
+                "previous_value": None,
                 "new_value": cur.value,
                 "previous_status": prev_status,
                 "new_status": cur.extraction_status,
                 "source_type": "CLARIFICATION_MERGE",
-                "merge_decision": "RESOLVED_FROM_UNCONFIRMED",
+                "merge_decision": "ADDED_FIELD",
                 "source_document_id": doc_id,
                 "supporting_evidence": cur.supporting_quote,
-                "reason": "Clarification resolved previously unconfirmed value.",
+                "reason": "Newly clarified missing field.",
             })
+            _record_decision(key, "ADD", None, cur.value, "Added previously missing requirement.")
         elif prev_status in {"UNCONFIRMED", "INFERRED"} and prev_val not in (None, "", "unknown") and cur.extraction_status == "UNKNOWN":
             # Retain earlier unconfirmed value if clarification didn't mention it at all
             setattr(planner_out, key, ExtractedField(
@@ -1206,14 +1667,19 @@ def merge_planner_with_existing(
                 extraction_status=prev_status,
                 source_document_id=prev.get("source_document_id"),
                 source_location=str(prev.get("source_location") or ""),
-                supporting_quote=str(prev.get("supporting_quote") or ""),
+                supporting_quote=prev_quote,
                 confidence_estimate=float(prev.get("confidence_estimate") or 0.5),
                 validation_status="PRESERVED",
                 review_required=True,
                 evidence_records=prev_ev,
+                temporal_metadata=prev_tmeta,
+                reconciliation_action="NO_CHANGE",
             ))
+            _record_decision(key, "NO_CHANGE", prev_val, prev_val, "Retained unconfirmed prior value.")
+        else:
+            cur.reconciliation_action = "NO_CHANGE"
 
-    # 2. Training Tracks merge (prevents losing Computer/Business tracks when reply only specifies Logic or headcount!)
+    # 2. Training Tracks merge (prevents losing prior tracks when reply only updates a subset)
     prev_tracks = existing_requirements.get("_tracks") or []
     if isinstance(prev_tracks, list) and prev_tracks:
         cur_by_skill: Dict[str, TrackRequirement] = {t.skill.casefold(): t for t in planner_out.tracks}
@@ -1243,7 +1709,6 @@ def merge_planner_with_existing(
 
             cur_t = cur_by_skill.get(sk_key)
             if cur_t is None:
-                # Omitted in clarification reply -> preserve prior track intact!
                 merged_tracks.append(TrackRequirement(
                     skill=sk_name,
                     required=p_req if isinstance(p_req, (bool, type(None))) else True,
@@ -1274,21 +1739,26 @@ def merge_planner_with_existing(
                     "supporting_evidence": p_quote,
                     "reason": f"Track '{sk_name}' omitted in clarification reply; preserved prior definition.",
                 })
+                _record_decision(f"track:{sk_name}", "NO_CHANGE", p_req, p_req, "Omitted in reply; preserved prior track.")
             else:
-                # Merge track attributes individually
                 final_req = cur_t.required if cur_t.required is not None else p_req
+                corr_cue = _has_explicit_correction_cue(cur_t.supporting_quote or "")
                 final_payer = cur_t.payer
                 final_payer_st = cur_t.payer_status
                 if cur_t.payer == "UNKNOWN" and p_payer != "UNKNOWN":
                     final_payer = p_payer
                     final_payer_st = p_payer_st
                 elif p_payer != "UNKNOWN" and p_payer_st in confirmed_statuses and cur_t.payer != "UNKNOWN" and cur_t.payer != p_payer:
-                    c_msg = f"Track '{sk_name}' payer changed from confirmed '{p_payer}' to '{cur_t.payer}' — confirm override."
-                    if c_msg not in planner_out.contradictions:
-                        planner_out.contradictions.append(c_msg)
-                    final_payer_st = "CONFLICTED"
-                    if p_payer_st == "HUMAN_VERIFIED":
-                        final_payer = p_payer
+                    if p_payer_st != "HUMAN_VERIFIED" and corr_cue:
+                        final_payer = cur_t.payer
+                        final_payer_st = "KNOWN"
+                    else:
+                        c_msg = f"Track '{sk_name}' payer changed from confirmed '{p_payer}' to '{cur_t.payer}' — confirm override."
+                        if c_msg not in planner_out.contradictions:
+                            planner_out.contradictions.append(c_msg)
+                        final_payer_st = "CONFLICTED"
+                        if p_payer_st == "HUMAN_VERIFIED":
+                            final_payer = p_payer
 
                 final_cert = cur_t.certification_required
                 final_cert_st = cur_t.certification_status
@@ -1302,12 +1772,16 @@ def merge_planner_with_existing(
                     and cur_t.certification_required is not None
                     and bool(cur_t.certification_required) != bool(p_cert)
                 ):
-                    c_msg = f"Track '{sk_name}' certification changed from confirmed '{p_cert}' to '{cur_t.certification_required}' — confirm override."
-                    if c_msg not in planner_out.contradictions:
-                        planner_out.contradictions.append(c_msg)
-                    final_cert_st = "CONFLICTED"
-                    if p_cert_st == "HUMAN_VERIFIED":
-                        final_cert = p_cert
+                    if p_cert_st != "HUMAN_VERIFIED" and corr_cue:
+                        final_cert = cur_t.certification_required
+                        final_cert_st = "KNOWN"
+                    else:
+                        c_msg = f"Track '{sk_name}' certification changed from confirmed '{p_cert}' to '{cur_t.certification_required}' — confirm override."
+                        if c_msg not in planner_out.contradictions:
+                            planner_out.contradictions.append(c_msg)
+                        final_cert_st = "CONFLICTED"
+                        if p_cert_st == "HUMAN_VERIFIED":
+                            final_cert = p_cert
 
                 if final_req is False:
                     final_payer_st = "KNOWN" if final_payer_st != "CONFLICTED" else final_payer_st
@@ -1326,14 +1800,22 @@ def merge_planner_with_existing(
                 upgraded_req = (p_req is None and final_req is not None)
                 upgraded_payer = (p_payer_st not in confirmed_statuses and final_payer_st in confirmed_statuses)
                 upgraded_cert = (p_cert_st not in confirmed_statuses and final_cert_st in confirmed_statuses)
+                removed_track = (p_req is not False and final_req is False)
                 if final_payer_st == "CONFLICTED" or final_cert_st == "CONFLICTED":
                     rev_decision = "CONFLICT_FLAGGED"
+                    rec_action = "CONFLICT"
+                elif removed_track:
+                    rev_decision = "REMOVED_TRACK"
+                    rec_action = "REMOVE"
                 elif upgraded_req or upgraded_payer or upgraded_cert:
                     rev_decision = "RESOLVED_FROM_UNCONFIRMED"
+                    rec_action = "REFINE"
                 elif (final_req, final_payer, final_cert) != (p_req, p_payer, p_cert):
-                    rev_decision = "UPDATED_TRACK"
+                    rev_decision = "CORRECTED" if corr_cue else "UPDATED_TRACK"
+                    rec_action = "CORRECT" if corr_cue else "REFINE"
                 else:
                     rev_decision = "RECONFIRMED"
+                    rec_action = "CONFIRM"
 
                 cur_t_ev = list(cur_t.evidence_records or [])
                 if cur_t.supporting_quote and not any(r.supporting_quote.casefold() == cur_t.supporting_quote.strip().casefold() for r in cur_t_ev):
@@ -1376,6 +1858,16 @@ def merge_planner_with_existing(
                     "supporting_evidence": cur_t.supporting_quote or p_quote,
                     "reason": f"Track '{cur_t.skill}' merged ({rev_decision.lower().replace('_', ' ')}).",
                 })
+                _record_decision(
+                    f"track:{cur_t.skill}",
+                    rec_action,
+                    {"required": p_req, "payer": p_payer, "certification_required": p_cert},
+                    {"required": final_req, "payer": final_payer, "certification_required": final_cert},
+                    rev_decision,
+                )
+                if removed_track:
+                    _record_decision(f"payer:{cur_t.skill}", "NOT_APPLICABLE", p_payer, "NOT_APPLICABLE", "Track excluded.")
+                    _record_decision(f"certification:{cur_t.skill}", "NOT_APPLICABLE", p_cert, "NOT_APPLICABLE", "Track excluded.")
 
         for cur_t in planner_out.tracks:
             if cur_t.skill.casefold() not in seen_skills:
@@ -1392,6 +1884,14 @@ def merge_planner_with_existing(
                     "supporting_evidence": cur_t.supporting_quote,
                     "reason": f"Track '{cur_t.skill}' newly introduced in follow-up reply.",
                 })
+                act = "NOT_APPLICABLE" if cur_t.required is False else "ADD"
+                _record_decision(
+                    f"track:{cur_t.skill}",
+                    act,
+                    None,
+                    {"required": cur_t.required, "payer": cur_t.payer, "certification_required": cur_t.certification_required},
+                    "Excluded or newly introduced in follow-up.",
+                )
 
         planner_out.tracks = merged_tracks
 
@@ -1642,7 +2142,11 @@ def _extract_all_dates_from_text(text: str, default_year: int = 2026) -> List[st
 
 
 _APPROX_QTY_RE = re.compile(r"\b(around|approx(?:imately)?|about|roughly|nearly|tentative(?:ly)?|maybe|unclear|tbd)\b|~|(?<!\d-)\b\d{1,3}\s*[-–]\s*\d{1,4}\b(?!-\d)|\b\d+\s+to\s+\d+\b", re.I)
-_VAGUE_DATE_RE = re.compile(r"\b(early|mid|late|end\s+of|tentative(?:ly)?|around|approx(?:imately)?|sometime|maybe|tbd)\b", re.I)
+_VAGUE_DATE_RE = re.compile(
+    rf"\b(early|mid|late|end\s+of|beginning\s+of|start\s+of|tentative(?:ly)?|sometime|maybe|tbd|Q[1-4]|(?:first|second|third|fourth|last)\s+week\s+of|next\s+week|next\s+month|(?:within|in)\s+\d{{1,2}}\s+weeks?)\b"
+    rf"|\b(?:around|approx(?:imately)?)\s+(?:the\s+)?(?:(?:early|mid|late)\s+)?(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}(?:st|nd|rd|th)\b|(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?)?{_MONTH_RE}|Q[1-4]\b|next\s+(?:week|month)\b|(?:end|start|beginning)\s+of\b)",
+    re.I,
+)
 _CLIENT_PAYER_RE = re.compile(r"\b(we\s+will\s+pay|client(?:\s+(?:company|organization|org|team))?\s+(?:will\s+|shall\s+)?pays?|paid\s+by\s+(?:the\s+)?(?:client|company|customer|employer|us)|our\s+cost|client'?s?\s+(?:cost|expense|budget)|we'?ll\s+bear|we\s+bear|we\s+can\s+cover|(?:the\s+)?(?:company|customer|employer)\s+(?:will\s+|shall\s+)?(?:pay|pays?|bear|bears?|cover|covers?))\b", re.I)
 _ABC_PAYER_RE = re.compile(r"\b(abc(?:\s+corp)?\s+(?:as\s+usual|will\s+(?:pay|bear|cover)|pays?|bears?|covers?)|paid\s+by\s+abc(?:\s+corp)?|billed\s+to\s+abc(?:\s+corp)?|at\s+abc'?s?\s+(?:cost|expense))\b", re.I)
 _TRAINEE_PAYER_RE = re.compile(r"\b(trainees?\s+(?:can|will|to|shall|must)?\s*(?:bear|pay|cover)|paid\s+by\s+trainees?|trainee[- ]?paid|self[- ]?paid|candidates?\s+(?:can|will|to|shall|must)?\s*(?:pay|bear))\b", re.I)
@@ -2266,6 +2770,8 @@ def validate_scalar_fields_semantic(
                 "offer_date": r"\b(offer|offers|rollout)\b",
                 "joining_date": r"\b(join|joining|onboard|onboarding)\b",
             }
+            if not getattr(f, "temporal_metadata", None):
+                f.temporal_metadata = extract_temporal_metadata(val, quote=q, default_year=default_year)
             if status in {"KNOWN", "CONFLICTED"}:
                 if not isinstance(norm_iso, str) or not re.match(r"^\d{4}-\d{2}-\d{2}$", norm_iso):
                     if status == "KNOWN":
@@ -2502,7 +3008,75 @@ def validate_tracks_semantic(
             hard_errs.append(f"Track '{t.skill}' supporting_quote '{t.supporting_quote}' does not mention '{t.skill}'.")
             continue
 
-        # Attach grounded attribute-level quotes & EvidenceRecords from source signals
+        # Validate attribute-specific quotes independently & reject single-quote reuse!
+        model_attr_map = dict(t.evidence_by_attribute or {}) if isinstance(t.evidence_by_attribute, dict) else {}
+        attr_err = False
+        for attr_k in ("required", "payer", "certification", "certification_scope"):
+            aq_raw = str(model_attr_map.get(attr_k) or "").strip()
+            if not aq_raw:
+                continue
+            aq_verified = verify_quote_in_source(aq_raw, target_src)
+            if not aq_verified and src_map:
+                for _alt_id, alt_txt in src_map.items():
+                    if verify_quote_in_source(aq_raw, alt_txt):
+                        aq_verified = True
+                        break
+            if not aq_verified:
+                hard_errs.append(f"Track '{t.skill}' attribute '{attr_k}' quote '{aq_raw}' not found verbatim in source.")
+                attr_err = True
+                continue
+            ev_rec = build_evidence_record(
+                field_name=f"track:{t.skill}.{attr_k}",
+                supporting_quote=aq_raw,
+                source_text=target_src,
+                source_document_id=t.source_document_id,
+                extraction_method="llm_attribute",
+            )
+            if ev_rec.verified_in_source:
+                t.evidence_records = _merge_evidence_records(t.evidence_records, [ev_rec])
+
+        explicit_payer_q = str(model_attr_map.get("payer") or "").strip()
+        if explicit_payer_q and t.payer != "UNKNOWN":
+            pq_payers = _detect_payer_mentions(explicit_payer_q, client_name=client_name)
+            if not pq_payers or t.payer not in pq_payers:
+                hard_errs.append(
+                    f"Track '{t.skill}' payer_quote lacks supporting payer evidence for '{t.payer}' (single-quote reuse rejected)."
+                )
+                attr_err = True
+
+        explicit_cert_q = str(model_attr_map.get("certification") or "").strip()
+        if explicit_cert_q and t.certification_required is not None and t.certification_status in {"KNOWN", "CONFLICTED"}:
+            cq_low = explicit_cert_q.casefold()
+            if "certif" not in cq_low:
+                hard_errs.append(
+                    f"Track '{t.skill}' certification_quote lacks certification evidence (single-quote reuse rejected)."
+                )
+                attr_err = True
+            else:
+                cq_sans_unc = _CERT_UNCERTAIN_RE.sub(" ", cq_low)
+                if t.certification_required is True and not _CERT_REQ_RE.search(_CERT_NOT_REQ_RE.sub(" ", cq_sans_unc)):
+                    hard_errs.append(
+                        f"Track '{t.skill}' certification_quote does not confirm required certification (single-quote reuse rejected)."
+                    )
+                    attr_err = True
+                elif t.certification_required is False and not _CERT_NOT_REQ_RE.search(cq_sans_unc):
+                    hard_errs.append(
+                        f"Track '{t.skill}' certification_quote does not confirm certification exclusion (single-quote reuse rejected)."
+                    )
+                    attr_err = True
+
+        explicit_scope_q = str(model_attr_map.get("certification_scope") or "").strip()
+        if explicit_scope_q and t.certification_scope == "SUBSET":
+            if not (_SUBSET_CERT_COUNT_RE.search(explicit_scope_q) or _SUBSET_CERT_WORD_RE.search(explicit_scope_q)):
+                hard_errs.append(
+                    f"Track '{t.skill}' certification_scope_quote lacks subset trainee evidence."
+                )
+                attr_err = True
+
+        if attr_err:
+            continue
+
+        # Attach verified attribute-level quotes & EvidenceRecords from genuine source signals (never duplicate req_quote into payer/cert!)
         if sig:
             if not isinstance(t.evidence_by_attribute, dict):
                 t.evidence_by_attribute = {}
@@ -2828,6 +3402,109 @@ def _merge_track_chunk_results(
     return [by_skill[k] for k in order]
 
 
+def _detect_unextracted_source_cues(
+    brief_text: str,
+    planner_out: PlannerOutput,
+    *,
+    known_skills: List[str],
+    known_cities: List[str],
+    known_vendors: List[str],
+    default_year: int = 2026,
+    prior_confirmed_keys: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """Detect explicit operational cues present in source text that extraction omitted on unresolved fields."""
+    body = _strip_rfc822_envelope_lines(brief_text or "")
+    body_lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    low_body = body.casefold()
+    confirmed = {str(k).casefold() for k in (prior_confirmed_keys or set())}
+
+    def _is_unresolved(fk: str) -> bool:
+        if fk.casefold() in confirmed:
+            return False
+        ef: Optional[ExtractedField] = getattr(planner_out, fk, None)
+        if ef is None:
+            return True
+        return ef.extraction_status == "UNKNOWN" or ef.value in (None, "", "unknown")
+
+    missed_scalars: List[str] = []
+
+    if _is_unresolved("location"):
+        non_geo = {"online", "remote", "virtual", "hybrid", "(online)", "tbd", "unknown"}
+        for city in sorted(set(known_cities), key=len, reverse=True):
+            c_clean = (city or "").strip()
+            if not c_clean or c_clean.startswith("(") or c_clean.casefold() in non_geo:
+                continue
+            if re.search(rf"\b{re.escape(c_clean)}\b", body, re.I) and not re.search(
+                rf"\b(?:not\s+(?:in|at)|except)\s+{re.escape(c_clean)}\b", body, re.I
+            ):
+                missed_scalars.append("location")
+                break
+
+    if _is_unresolved("headcount"):
+        if re.search(
+            r"\b(?:(?:around|approx(?:imately)?|about|roughly|nearly)\s+)?\d{1,4}\s+(?:trainees?|freshers?|candidates?|people|associates?|profiles?|learners?)\b",
+            low_body,
+        ):
+            missed_scalars.append("headcount")
+
+    if _is_unresolved("work_mode"):
+        if re.search(
+            r"\b(work\s+(?:on[- ]?site|off[- ]?site|remotely)|on[- ]?site|in[- ]?office|off[- ]?site|remote\s+role|hybrid)\b",
+            low_body,
+        ):
+            missed_scalars.append("work_mode")
+
+    if _is_unresolved("training_mode_preference"):
+        if re.search(
+            r"\b(classroom(?:[- ]based)?\s+training|in[- ]?person\s+training|offline\s+training|(?:online|virtual)(?:[- ]based)?\s+training|online\s+delivery)\b",
+            low_body,
+        ):
+            missed_scalars.append("training_mode_preference")
+
+    if _is_unresolved("preferred_vendor"):
+        for vname in known_vendors:
+            short = (vname or "").split()[0] if vname else ""
+            if len(short) >= 4 and re.search(rf"\b{re.escape(short)}\b", body, re.I):
+                missed_scalars.append("preferred_vendor")
+                break
+
+    milestone_pats = {
+        "start_date": r"\b(training\s+(?:to\s+)?start|start(?:s|ing)?|commence|kickoff|kick\s+off)\b",
+        "interview_date": r"\b(interview|interviews|assessment)\b",
+        "offer_date": r"\b(offer|offers|rollout)\b",
+        "joining_date": r"\b(join|joining|onboard|onboarding)\b",
+    }
+    for dkey, dpat in milestone_pats.items():
+        if not _is_unresolved(dkey):
+            continue
+        pat = re.compile(dpat, re.I)
+        for ln in body_lines:
+            for sub in _split_clauses_preserving_dates(ln):
+                if pat.search(sub) and (
+                    _extract_all_dates_from_text(sub, default_year=default_year)
+                    or extract_temporal_metadata(sub, quote=sub, default_year=default_year) is not None
+                ):
+                    missed_scalars.append(dkey)
+                    break
+            if dkey in missed_scalars:
+                break
+
+    sigs = _extract_source_track_signals(body, known_skills=known_skills)
+    extracted_skills = {t.skill.casefold() for t in planner_out.tracks}
+    missed_tracks: List[str] = [
+        sig["skill"]
+        for sk_l, sig in sigs.items()
+        if sig.get("matched_clauses")
+        and sk_l not in extracted_skills
+        and f"track:{sk_l}" not in confirmed
+    ]
+
+    return {
+        "missed_scalar_keys": missed_scalars,
+        "missed_tracks": missed_tracks,
+    }
+
+
 def _is_hard_semantic_contradiction(err_msg: str) -> bool:
     """Distinguish direct semantic hallucinations/contradictions from recoverable missing-quote issues."""
     low = (err_msg or "").casefold()
@@ -2848,6 +3525,8 @@ def _is_hard_semantic_contradiction(err_msg: str) -> bool:
         "conflicting payer cues",
         "marked known despite",
         "unsupported by quote",
+        "single-quote reuse rejected",
+        "not found verbatim in source",
     )
     return any(cue in low for cue in contradiction_cues)
 
@@ -2895,12 +3574,18 @@ def run_planner_agent(
     system_prompt = load_prompt_template("planner_v1.txt")
     prior_compact: Dict[str, Any] = {}
     unresolved_keys: List[str] = []
+    prior_confirmed_keys: set[str] = set()
+    _operational_scalar_keys = (
+        "role_title", "location", "headcount", "work_mode", "training_mode_preference",
+        "preferred_vendor", "start_date", "interview_date", "offer_date", "joining_date",
+    )
     if existing_requirements:
         for k in _SCALAR_FIELD_KEYS:
             pv = existing_requirements.get(k)
             if isinstance(pv, dict) and pv.get("extraction_status") in {"KNOWN", "HUMAN_VERIFIED"} and pv.get("value") not in (None, ""):
                 prior_compact[k] = pv.get("value")
-            elif k in {"location", "headcount", "work_mode", "start_date", "interview_date"}:
+                prior_confirmed_keys.add(k.casefold())
+            elif k in _operational_scalar_keys:
                 unresolved_keys.append(k)
         if existing_requirements.get("_tracks"):
             prior_compact["tracks"] = [
@@ -2908,6 +3593,9 @@ def run_planner_agent(
                 for t in (existing_requirements.get("_tracks") or [])
                 if isinstance(t, dict) and t.get("skill")
             ]
+            for t in (existing_requirements.get("_tracks") or []):
+                if isinstance(t, dict) and t.get("skill") and t.get("required") is not None:
+                    prior_confirmed_keys.add(f"track:{str(t['skill']).casefold()}")
 
     ctx_summary: Dict[str, Any] = {
         "available_skills": known_skills,
@@ -2933,7 +3621,7 @@ def run_planner_agent(
         estimate_tokens(json.dumps(PLANNER_TIMELINE_JSON_SCHEMA)),
         estimate_tokens(json.dumps(PLANNER_TRACKS_JSON_SCHEMA)),
     )
-    combined_schema_tokens = estimate_tokens(json.dumps(PLANNER_COMPACT_COMBINED_JSON_SCHEMA))
+    combined_schema_tokens = estimate_gbnf_overhead_tokens(PLANNER_COMPACT_COMBINED_JSON_SCHEMA)
     sys_tokens = estimate_tokens(system_prompt)
     ctx_json = json.dumps(ctx_summary, ensure_ascii=False)
     # Trim optional context fields cleanly if tight on low-RAM context window
@@ -2947,10 +3635,10 @@ def run_planner_agent(
         ctx_json = json.dumps(ctx_summary, ensure_ascii=False)
 
     module_num_predict = min(budget.max_output_tokens, max(256, min(512, budget.context_length // 3)))
-    combined_num_predict = min(budget.max_output_tokens, max(440, min(720, int(budget.context_length * 0.34))))
+    combined_num_predict = min(budget.max_output_tokens, max(512, min(768, int(budget.context_length * 0.375))))
     wrapper_overhead_tokens = estimate_tokens(
         f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n\n</UNTRUSTED_BRIEF>\n\n"
-        "Extract ONLY profile/timeline/tracks facts supported verbatim. Use fields array or key objects."
+        "Extract ONLY profile/timeline/tracks facts supported verbatim. Use fields object."
     ) + 24
     max_chunk_tokens = max(
         80,
@@ -2979,9 +3667,17 @@ def run_planner_agent(
     failed_err_cat: Optional[str] = None
     failed_err_msg: Optional[str] = None
     extraction_route = "modular_chunked"
+    token_calls: List[Dict[str, Any]] = []
+    total_prompt_eval = 0
+    total_eval = 0
+    total_prompt_eval_dur_ms = 0
+    total_eval_dur_ms = 0
+    any_length_trunc = False
 
-    def _record_meta_from_res(res: Dict[str, Any]) -> None:
-        nonlocal total_retries, inference_calls, last_model_id, last_model_digest, any_live, any_cache, last_ctx_len, last_max_out, last_thinking, last_params
+    def _record_meta_from_res(res: Dict[str, Any], task_label: str = "") -> None:
+        nonlocal total_retries, inference_calls, last_model_id, last_model_digest, any_live, any_cache
+        nonlocal last_ctx_len, last_max_out, last_thinking, last_params
+        nonlocal total_prompt_eval, total_eval, total_prompt_eval_dur_ms, total_eval_dur_ms, any_length_trunc
         total_retries += int(res.get("retry_count") or 0)
         inference_calls += 1 + int(res.get("retry_count") or 0)
         validation_log_all.extend(res.get("validation_results") or [])
@@ -3001,6 +3697,26 @@ def run_planner_agent(
             last_thinking = True
         if res.get("params_used"):
             last_params = dict(res.get("params_used") or {})
+        p_cnt = res.get("prompt_eval_count")
+        e_cnt = res.get("eval_count")
+        d_rsn = str(res.get("done_reason") or "")
+        if p_cnt is not None:
+            total_prompt_eval += int(p_cnt)
+        if e_cnt is not None:
+            total_eval += int(e_cnt)
+        total_prompt_eval_dur_ms += int(res.get("prompt_eval_duration_ms") or 0)
+        total_eval_dur_ms += int(res.get("eval_duration_ms") or 0)
+        if d_rsn == "length":
+            any_length_trunc = True
+        token_calls.append({
+            "task": task_label or "planner",
+            "model_id": res.get("model_id"),
+            "prompt_eval_count": p_cnt,
+            "eval_count": e_cnt,
+            "done_reason": d_rsn,
+            "duration_ms": int(res.get("duration_ms") or 0),
+            "cache_hit": bool(res.get("cache_hit")),
+        })
 
     def _invoke_chunk_bounded(
         *,
@@ -3014,12 +3730,15 @@ def run_planner_agent(
         max_retries_override: Optional[int] = None,
         num_predict_override: Optional[int] = None,
     ) -> Tuple[bool, List[Any], Optional[str], Optional[str]]:
-        schema_tok = estimate_tokens(json.dumps(schema))
+        if task_label in {"compact_combined", "clarification_combined", "completeness_recovery"}:
+            schema_tok = estimate_gbnf_overhead_tokens(schema)
+        else:
+            schema_tok = estimate_tokens(json.dumps(schema))
         prompt_prefix = f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n"
         prompt_suffix = f"\n</UNTRUSTED_BRIEF>\n\n{instruction}"
         pred_tok = num_predict_override or module_num_predict
         base_prompt_tok = sys_tokens + estimate_tokens(prompt_prefix + prompt_suffix) + schema_tok
-        avail_for_chunk = max(60, budget.context_length - base_prompt_tok - pred_tok - 8)
+        avail_for_chunk = max(60, budget.context_length - base_prompt_tok - pred_tok - 24)
 
         # Ensure prompt strictly fits within configured context_length BEFORE submitting!
         if estimate_tokens(chunk_txt) > avail_for_chunk and depth < 2 and len(chunk_txt) > 120:
@@ -3038,6 +3757,11 @@ def run_planner_agent(
                 return True, collected, None, None
 
         user_prompt = f"{prompt_prefix}{chunk_txt}{prompt_suffix}"
+        if task_label not in {"compact_combined", "clarification_combined", "completeness_recovery"}:
+            exact_in = estimate_tokens(f"{system_prompt}\n{user_prompt}")
+            headroom = budget.context_length - exact_in - schema_tok
+            if headroom < pred_tok:
+                pred_tok = max(128, headroom)
         src_h = hashlib.sha256(f"{task_label}|{chunk_txt}".encode("utf-8")).hexdigest()
         res = invoke_and_validate(
             model_manager=model_manager,
@@ -3059,7 +3783,7 @@ def run_planner_agent(
             model_override=model_override,
             max_output_tokens_override=pred_tok,
         )
-        _record_meta_from_res(res)
+        _record_meta_from_res(res, task_label=task_label)
 
         if res["ok"] and res["parsed"] is not None:
             return True, [res["parsed"]], None, None
@@ -3093,29 +3817,10 @@ def run_planner_agent(
                         and (jb is None or jb.can_call()[0])
                     )
                     if can_targeted_retry and task_label in {"compact_combined", "clarification_combined"}:
-                        target_schema = {
-                            "type": "object",
-                            "properties": {
-                                "fields": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "field_key": {"type": "string", "enum": rec_fields},
-                                            "value": {"type": ["string", "integer", "null"]},
-                                            "extraction_status": {"type": "string", "enum": ["KNOWN", "INFERRED", "UNCONFIRMED", "UNKNOWN"]},
-                                            "supporting_quote": {"type": "string"},
-                                            "confidence_estimate": {"type": "number"},
-                                        },
-                                        "required": ["field_key", "value", "extraction_status", "supporting_quote"],
-                                    },
-                                }
-                            },
-                            "required": ["fields"],
-                        }
+                        target_schema = build_planner_fields_schema(tuple(rec_fields))
                         rec_instr = (
-                            f"Targeted Field Verification: Re-extract ONLY these field(s) with an exact verbatim supporting_quote from <UNTRUSTED_BRIEF>: {', '.join(rec_fields)}. "
-                            "If not explicitly stated verbatim in <UNTRUSTED_BRIEF>, return value=null and extraction_status='UNKNOWN'."
+                            f"Targeted Field Verification: Output object-keyed `fields` for ONLY {', '.join(rec_fields)} with exact verbatim supporting_quote from <UNTRUSTED_BRIEF>. "
+                            "If absent, set value=null and extraction_status='UNKNOWN'."
                         )
                         rec_prompt = f"{prompt_prefix}{chunk_txt}\n</UNTRUSTED_BRIEF>\n\n{rec_instr}"
                         rec_res = invoke_and_validate(
@@ -3142,7 +3847,7 @@ def run_planner_agent(
                             model_override=model_override,
                             max_output_tokens_override=min(256, pred_tok),
                         )
-                        _record_meta_from_res(rec_res)
+                        _record_meta_from_res(rec_res, task_label=f"targeted_{task_label}")
                         if rec_res.get("ok") and isinstance(rec_res.get("parsed"), dict):
                             for fk in rec_fields:
                                 if fk in rec_res["parsed"]:
@@ -3243,9 +3948,9 @@ def run_planner_agent(
     # 2. If brief requires multiple chunks OR combined schema is not supported/truncated -> fall back to modular 3-task extraction.
     is_clar = bool(existing_requirements)
     comb_instr = (
-        "Clarification Update (1-call): Extract ONLY scalar fields and training tracks newly provided, clarified, or explicitly modified in this reply into JSON `fields` and `tracks` with verbatim supporting_quote. Omit unchanged prior fields."
+        "Clarification Update (1-call): Emit ALL schema keys in object-keyed `fields` (value=null, extraction_status='UNKNOWN' if absent here) and extract every newly provided, clarified, refined, or corrected field and track in this reply with verbatim supporting_quote."
         if is_clar
-        else "Compact Brief Extraction (1-call): Extract profile/timeline scalar fields into `fields` and training tracks into `tracks` (plus `contradictions` and `client_questions`) with exact verbatim supporting_quote."
+        else "Compact Brief Extraction (1-call): Emit ALL schema keys in object-keyed `fields` and training tracks in `tracks` (plus `contradictions` and `client_questions`) with exact verbatim supporting_quote."
     )
     comb_base_tok = (
         sys_tokens
@@ -3490,6 +4195,132 @@ def run_planner_agent(
             explanation=f"Extracted via {extraction_route} ({len(chunks)} chunk(s), {len(merged_tracks)} track(s), {inference_calls} inference call(s)).",
         )
 
+        # Bounded Completeness Check & Single Targeted Recovery Call (max 1 extra call if explicit cues missed)
+        completeness_diagnostics: Dict[str, Any] = {
+            "gaps_detected": [],
+            "recovery_triggered": False,
+            "recovered_fields": [],
+            "unrecovered_gaps": [],
+        }
+        cue_gaps = _detect_unextracted_source_cues(
+            effective_brief_for_llm,
+            planner_out,
+            known_skills=known_skills,
+            known_cities=known_cities,
+            known_vendors=known_vendors,
+            default_year=default_year,
+            prior_confirmed_keys=prior_confirmed_keys,
+        )
+        missed_scalars = cue_gaps["missed_scalar_keys"]
+        missed_tracks = cue_gaps["missed_tracks"]
+        completeness_diagnostics["gaps_detected"] = list(missed_scalars) + [f"track:{sk}" for sk in missed_tracks]
+
+        if (missed_scalars or missed_tracks) and use_llm and failed_err_cat is None:
+            jb_rec = model_manager.active_budget
+            can_rec = (
+                model_manager.active_config.max_retries > 0
+                and (jb_rec is None or (jb_rec.can_call()[0] and jb_rec.repairs_used < jb_rec.max_repairs))
+            )
+            if can_rec:
+                rec_source = chunks[0] if len(chunks) == 1 else "\n".join(
+                    ln.strip() for ln in _strip_rfc822_envelope_lines(effective_brief_for_llm).splitlines() if ln.strip()
+                )
+                if missed_scalars:
+                    target_keys = tuple(missed_scalars)
+                    rec_schema = build_planner_fields_schema(target_keys)
+                    rec_instr = (
+                        f"Missing-Field Recovery: Source text contains unextracted cues for {', '.join(target_keys)}. "
+                        "Extract ONLY those keys in object-keyed `fields` with exact verbatim supporting_quote from <UNTRUSTED_BRIEF>."
+                    )
+                    rec_prompt = f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n{rec_source}\n</UNTRUSTED_BRIEF>\n\n{rec_instr}"
+                    rec_pred = min(320, max(160, 48 * len(target_keys)))
+                    if sys_tokens + estimate_tokens(rec_prompt) + estimate_gbnf_overhead_tokens(rec_schema) + rec_pred <= budget.context_length:
+                        completeness_diagnostics["recovery_triggered"] = True
+                        rec_res = invoke_and_validate(
+                            model_manager=model_manager,
+                            task_name="planner",
+                            system_prompt=system_prompt,
+                            user_prompt=rec_prompt,
+                            json_schema=rec_schema,
+                            prompt_version=f"{PROMPT_VERSION}.completeness_scalars",
+                            schema_version=f"{SCHEMA_VERSION}.completeness_scalars",
+                            validation_version="planner_val.v4",
+                            requirement_version=requirement_version,
+                            validator_fn=lambda d: validate_planner_fields_payload(d, target_keys, doc_id=doc_id, require_all_keys=True),
+                            evidence_fn=lambda fd: validate_scalar_fields_semantic(
+                                {k: fd[k] for k in target_keys if k in fd},
+                                brief_text, known_vendors=known_vendors, known_cities=known_cities,
+                                default_year=default_year, source_texts_by_doc_id=src_texts_map, current_doc_id=doc_id,
+                            ),
+                            source_hash=hashlib.sha256(f"comp_s|{','.join(target_keys)}|{rec_source}".encode("utf-8")).hexdigest(),
+                            context_hash=ctx_hash,
+                            policy_version=str(policy.get("version_tag", "")),
+                            max_retries=0,
+                            use_cache=use_cache,
+                            model_override=model_override,
+                            max_output_tokens_override=rec_pred,
+                        )
+                        _record_meta_from_res(rec_res, task_label="completeness_scalars")
+                        if rec_res.get("ok") and isinstance(rec_res.get("parsed"), dict):
+                            for fk in target_keys:
+                                ef_rec = rec_res["parsed"].get(fk)
+                                if ef_rec and ef_rec.extraction_status != "UNKNOWN" and ef_rec.value not in (None, "", "unknown"):
+                                    setattr(planner_out, fk, ef_rec)
+                                    completeness_diagnostics["recovered_fields"].append(fk)
+                elif missed_tracks:
+                    rec_instr = (
+                        f"Missing-Track Recovery: Source text mentions training tracks {', '.join(missed_tracks)}. "
+                        "Extract those tracks cleanly into `tracks` with verbatim supporting_quote, requirement_quote, payer_quote, certification_quote."
+                    )
+                    rec_prompt = f"Context:\n{ctx_json}\n\n<UNTRUSTED_BRIEF>\n{rec_source}\n</UNTRUSTED_BRIEF>\n\n{rec_instr}"
+                    rec_pred = min(384, module_num_predict)
+                    if sys_tokens + estimate_tokens(rec_prompt) + estimate_tokens(json.dumps(PLANNER_TRACKS_JSON_SCHEMA)) + rec_pred <= budget.context_length:
+                        completeness_diagnostics["recovery_triggered"] = True
+                        rec_res = invoke_and_validate(
+                            model_manager=model_manager,
+                            task_name="planner",
+                            system_prompt=system_prompt,
+                            user_prompt=rec_prompt,
+                            json_schema=PLANNER_TRACKS_JSON_SCHEMA,
+                            prompt_version=f"{PROMPT_VERSION}.completeness_tracks",
+                            schema_version=f"{SCHEMA_VERSION}.completeness_tracks",
+                            validation_version="planner_val.v4",
+                            requirement_version=requirement_version,
+                            validator_fn=validate_planner_tracks_payload,
+                            evidence_fn=_ev_tracks,
+                            source_hash=hashlib.sha256(f"comp_t|{','.join(missed_tracks)}|{rec_source}".encode("utf-8")).hexdigest(),
+                            context_hash=ctx_hash,
+                            policy_version=str(policy.get("version_tag", "")),
+                            max_retries=0,
+                            use_cache=use_cache,
+                            model_override=model_override,
+                            max_output_tokens_override=rec_pred,
+                        )
+                        _record_meta_from_res(rec_res, task_label="completeness_tracks")
+                        if rec_res.get("ok") and isinstance(rec_res.get("parsed"), dict):
+                            rec_tlist = rec_res["parsed"].get("tracks") or []
+                            if rec_tlist:
+                                planner_out.tracks = _merge_track_chunk_results(
+                                    [planner_out.tracks, rec_tlist], mod_contradictions, doc_id=doc_id, source_text=brief_text
+                                )
+                                completeness_diagnostics["recovered_fields"].extend(
+                                    f"track:{t.skill}" for t in rec_tlist if t.skill
+                                )
+                cue_after = _detect_unextracted_source_cues(
+                    effective_brief_for_llm,
+                    planner_out,
+                    known_skills=known_skills,
+                    known_cities=known_cities,
+                    known_vendors=known_vendors,
+                    default_year=default_year,
+                    prior_confirmed_keys=prior_confirmed_keys,
+                )
+                completeness_diagnostics["unrecovered_gaps"] = list(cue_after["missed_scalar_keys"]) + [
+                    f"track:{sk}" for sk in cue_after["missed_tracks"]
+                ]
+        else:
+            completeness_diagnostics["unrecovered_gaps"] = list(completeness_diagnostics["gaps_detected"])
+
         # Final whole-output semantic verification guard with field-level recovery for non-contradictory missing-quote cases
         final_hard, final_warn = validate_planner_semantic_evidence(
             planner_out,
@@ -3559,6 +4390,7 @@ def run_planner_agent(
             }
     elif not use_llm:
         _emit_progress("deterministic_parser", 65, "Running deterministic parser (sample pack / non-LLM seeding)")
+        completeness_diagnostics = {"gaps_detected": [], "recovery_triggered": False, "recovered_fields": [], "unrecovered_gaps": []}
         planner_out = _generic_deterministic_brief_parse(
             brief_text,
             known_skills=known_skills,
@@ -3574,6 +4406,7 @@ def run_planner_agent(
         cache_hit = False
     elif allow_fallback and error_category in {"OLLAMA_OFFLINE", "MODEL_NOT_INSTALLED", "MODEL_TIMEOUT", "OUT_OF_MEMORY", "BUDGET_EXHAUSTED"}:
         _emit_progress("deterministic_fallback", 65, "Local model unavailable; running deterministic parser")
+        completeness_diagnostics = {"gaps_detected": [], "recovery_triggered": False, "recovered_fields": [], "unrecovered_gaps": []}
         planner_out = _generic_deterministic_brief_parse(
             brief_text,
             known_skills=known_skills,
@@ -3620,12 +4453,16 @@ def run_planner_agent(
 
     # Field-level & track-level merge when handling a clarification reply
     revision_entries: List[Dict[str, Any]] = []
+    merge_decisions: List[Dict[str, Any]] = []
+    temporal_conflicts: List[Dict[str, Any]] = []
     if existing_requirements:
         revision_entries = merge_planner_with_existing(
             planner_out,
             existing_requirements,
             doc_id=doc_id,
             default_year=default_year,
+            merge_decisions_out=merge_decisions,
+            temporal_conflicts_out=temporal_conflicts,
         )
 
     # Validate chronological consistency across confirmed project milestones (start <= interview <= offer <= joining)
@@ -3797,6 +4634,14 @@ def run_planner_agent(
             ),
         }
 
+    token_telemetry = {
+        "calls": token_calls,
+        "total_prompt_eval_tokens": total_prompt_eval,
+        "total_eval_tokens": total_eval,
+        "total_prompt_eval_duration_ms": total_prompt_eval_dur_ms,
+        "total_eval_duration_ms": total_eval_dur_ms,
+        "any_length_truncation": any_length_trunc,
+    }
     conf = calibrate_confidence(
         model_confidence=0.90 if not needs_clarification else 0.72,
         has_verified_evidence=bool(planner_out.headcount.supporting_quote or planner_out.location.supporting_quote),
@@ -3805,6 +4650,7 @@ def run_planner_agent(
         rule_compatible=(failed_cnt == 0),
         is_ambiguous=needs_clarification,
     )
+    conf["token_telemetry"] = token_telemetry
 
     _emit_progress("plan_finalized", 92, "Vendor optimization, policy rules, and financial forecast complete")
     return {
@@ -3833,6 +4679,10 @@ def run_planner_agent(
         "validation_results": validation_log_all,
         "planner_output": planner_out,
         "revision_entries": revision_entries,
+        "completeness_diagnostics": completeness_diagnostics,
+        "merge_decisions": merge_decisions,
+        "temporal_conflicts": temporal_conflicts,
+        "token_telemetry": token_telemetry,
         "headcount_qualification": headcount_qualification,
         "readiness": readiness,
         "allocation": alloc_result,

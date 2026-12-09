@@ -128,6 +128,8 @@ class ExtractedField:
     validation_status: str = "PENDING"
     review_required: bool = False
     evidence_records: List[EvidenceRecord] = field(default_factory=list)
+    temporal_metadata: Optional[Dict[str, Any]] = None
+    reconciliation_action: str = ""
 
     def validate(self) -> List[str]:
         errs: List[str] = []
@@ -141,6 +143,10 @@ class ExtractedField:
         d = asdict(self)
         if not d.get("evidence_records"):
             d.pop("evidence_records", None)
+        if not d.get("temporal_metadata"):
+            d.pop("temporal_metadata", None)
+        if not d.get("reconciliation_action"):
+            d.pop("reconciliation_action", None)
         return d
 
 
@@ -391,47 +397,38 @@ PLANNER_TIMELINE_KEYS: Tuple[str, ...] = (
     "joining_date",
 )
 
-PLANNER_PROFILE_JSON_SCHEMA: Dict[str, Any] = {
+_COMPACT_SCALAR_DEF: Dict[str, Any] = {
     "type": "object",
     "properties": {
-        "fields": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "field_key": {"type": "string", "enum": list(PLANNER_PROFILE_KEYS)},
-                    "value": {},
-                    "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
-                    "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number"},
-                },
-                "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
-            },
-        },
+        "value": {},
+        "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
+        "supporting_quote": {"type": "string"},
+        "confidence_estimate": {"type": "number"},
     },
-    "required": ["fields"],
+    "required": ["value", "extraction_status", "supporting_quote", "confidence_estimate"],
 }
 
-PLANNER_TIMELINE_JSON_SCHEMA: Dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "fields": {
-            "type": "array",
-            "items": {
+
+def build_planner_fields_schema(keys: Tuple[str, ...] | List[str]) -> Dict[str, Any]:
+    """Build a compact JSON Schema with explicit required field keys so GBNF cannot silently omit fields."""
+    ordered = [str(k) for k in keys if str(k)]
+    return {
+        "type": "object",
+        "$defs": {"f": _COMPACT_SCALAR_DEF},
+        "properties": {
+            "fields": {
                 "type": "object",
-                "properties": {
-                    "field_key": {"type": "string", "enum": list(PLANNER_TIMELINE_KEYS)},
-                    "value": {},
-                    "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
-                    "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number"},
-                },
-                "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
+                "properties": {k: {"$ref": "#/$defs/f"} for k in ordered},
+                "required": ordered,
             },
         },
-    },
-    "required": ["fields"],
-}
+        "required": ["fields"],
+    }
+
+
+PLANNER_PROFILE_JSON_SCHEMA: Dict[str, Any] = build_planner_fields_schema(PLANNER_PROFILE_KEYS)
+
+PLANNER_TIMELINE_JSON_SCHEMA: Dict[str, Any] = build_planner_fields_schema(PLANNER_TIMELINE_KEYS)
 
 PLANNER_TRACKS_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -453,10 +450,22 @@ PLANNER_TRACKS_JSON_SCHEMA: Dict[str, Any] = {
                     "requirement_quote": {"type": "string"},
                     "payer_quote": {"type": "string"},
                     "certification_quote": {"type": "string"},
+                    "certification_scope_quote": {"type": "string"},
                     "confidence_estimate": {"type": "number"},
                     "notes": {"type": "string"},
                 },
-                "required": ["skill", "required", "payer", "certification_required", "supporting_quote", "confidence_estimate"],
+                "required": [
+                    "skill",
+                    "required",
+                    "payer",
+                    "certification_required",
+                    "supporting_quote",
+                    "requirement_quote",
+                    "payer_quote",
+                    "certification_quote",
+                    "certification_scope_quote",
+                    "confidence_estimate",
+                ],
             },
         },
         "contradictions": {"type": "array", "items": {"type": "string"}},
@@ -469,20 +478,12 @@ PLANNER_ALL_SCALAR_KEYS: Tuple[str, ...] = PLANNER_PROFILE_KEYS + PLANNER_TIMELI
 
 PLANNER_COMPACT_COMBINED_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
+    "$defs": {"f": _COMPACT_SCALAR_DEF},
     "properties": {
         "fields": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "field_key": {"type": "string", "enum": list(PLANNER_ALL_SCALAR_KEYS)},
-                    "value": {},
-                    "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
-                    "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number"},
-                },
-                "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
-            },
+            "type": "object",
+            "properties": {k: {"$ref": "#/$defs/f"} for k in PLANNER_ALL_SCALAR_KEYS},
+            "required": list(PLANNER_ALL_SCALAR_KEYS),
         },
         "tracks": PLANNER_TRACKS_JSON_SCHEMA["properties"]["tracks"],
         "contradictions": {"type": "array", "items": {"type": "string"}},
@@ -491,26 +492,7 @@ PLANNER_COMPACT_COMBINED_JSON_SCHEMA: Dict[str, Any] = {
     "required": ["fields", "tracks"],
 }
 
-PLANNER_FIELD_REPAIR_JSON_SCHEMA: Dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "fields": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "field_key": {"type": "string", "enum": list(PLANNER_ALL_SCALAR_KEYS)},
-                    "value": {},
-                    "extraction_status": {"type": "string", "enum": LLM_EXTRACTION_STATUSES},
-                    "supporting_quote": {"type": "string"},
-                    "confidence_estimate": {"type": "number"},
-                },
-                "required": ["field_key", "value", "extraction_status", "supporting_quote", "confidence_estimate"],
-            },
-        },
-    },
-    "required": ["fields"],
-}
+PLANNER_FIELD_REPAIR_JSON_SCHEMA: Dict[str, Any] = build_planner_fields_schema(PLANNER_ALL_SCALAR_KEYS)
 
 EXTRACTOR_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -574,7 +556,12 @@ def _extract_attr_evidence_dict(t: Dict[str, Any]) -> Dict[str, Any]:
         for k, v in t["evidence_by_attribute"].items():
             if v:
                 out[str(k)] = str(v).strip()[:300]
-    for attr_key, src_key in (("required", "requirement_quote"), ("payer", "payer_quote"), ("certification", "certification_quote")):
+    for attr_key, src_key in (
+        ("required", "requirement_quote"),
+        ("payer", "payer_quote"),
+        ("certification", "certification_quote"),
+        ("certification_scope", "certification_scope_quote"),
+    ):
         q_val = str(t.get(src_key) or "").strip()
         if q_val:
             out[attr_key] = q_val[:300]
@@ -725,8 +712,15 @@ def validate_planner_fields_payload(
     data: Any,
     allowed_keys: Tuple[str, ...],
     doc_id: Optional[int] = None,
+    *,
+    require_all_keys: bool = True,
 ) -> Tuple[Optional[Dict[str, ExtractedField]], List[str]]:
-    """Validate compact modular scalar-fields extraction payload (accepts `fields[]` or direct key-object dicts)."""
+    """Validate modular scalar-fields extraction payload.
+
+    Enforces strict completeness when `fields` is an explicit key-mapped object
+    (matching the required keys in `build_planner_fields_schema`), while preserving
+    backward compatibility for legacy `fields[]` arrays used in unit-test fixtures.
+    """
     if not isinstance(data, dict):
         return None, ["Planner module output must be a JSON object."]
     errors: List[str] = []
@@ -754,17 +748,29 @@ def validate_planner_fields_payload(
         return ef
 
     if "fields" in data:
-        raw_list = data.get("fields")
-        if not isinstance(raw_list, list):
-            return None, ["Field 'fields' must be a list."]
-        for i, item in enumerate(raw_list):
-            if not isinstance(item, dict):
-                errors.append(f"fields[{i}] must be an object.")
-                continue
-            fk = str(item.get("field_key") or "").strip()
-            if fk not in allowed_set:
-                continue
-            parsed[fk] = _build_ef(fk, item)
+        raw_fields = data.get("fields")
+        if isinstance(raw_fields, dict):
+            for k in allowed_keys:
+                if k not in raw_fields:
+                    if require_all_keys:
+                        errors.append(f"Missing required key '{k}' in fields object.")
+                    continue
+                val_obj = raw_fields.get(k)
+                if not isinstance(val_obj, dict):
+                    errors.append(f"Field '{k}' must be an object.")
+                    continue
+                parsed[k] = _build_ef(k, val_obj)
+        elif isinstance(raw_fields, list):
+            for i, item in enumerate(raw_fields):
+                if not isinstance(item, dict):
+                    errors.append(f"fields[{i}] must be an object.")
+                    continue
+                fk = str(item.get("field_key") or "").strip()
+                if fk not in allowed_set:
+                    continue
+                parsed[fk] = _build_ef(fk, item)
+        else:
+            return None, ["Field 'fields' must be an object or array."]
     elif any(k in data for k in allowed_keys):
         for k in allowed_keys:
             raw = data.get(k)
@@ -773,7 +779,7 @@ def validate_planner_fields_payload(
             elif raw is not None:
                 errors.append(f"Field '{k}' must be an object.")
     else:
-        return None, ["Planner module output missing 'fields' array."]
+        return None, ["Planner module output missing 'fields' payload."]
 
     for k in allowed_keys:
         if k not in parsed:

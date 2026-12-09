@@ -130,6 +130,19 @@ def estimate_tokens(text: str) -> int:
     return max(1, int(len(text or "") / 3.5))
 
 
+def estimate_gbnf_overhead_tokens(json_schema: Any) -> int:
+    """Calibrated KV/token reserve for constrained JSON Schema GBNF decoding.
+
+    GBNF grammars run on the CPU sampler state machine rather than occupying full prompt KV slots,
+    so reserving raw schema text 1:1 starves num_ctx=2048 runs while still guarding headroom safely.
+    """
+    if not json_schema:
+        return 0
+    raw_txt = json_schema if isinstance(json_schema, str) else json.dumps(json_schema)
+    raw_tok = estimate_tokens(raw_txt)
+    return min(raw_tok, max(96, int(round(raw_tok * 0.25))))
+
+
 def classify_model_capabilities(
     name: str,
     tag_entry: Optional[Dict[str, Any]] = None,
@@ -1190,7 +1203,8 @@ class OllamaModelManager:
 
         # Pre-inference token-budget enforcement: NEVER submit requests exceeding configured context_length!
         est_in = estimate_tokens(system_prompt + user_prompt)
-        schema_reserve = estimate_tokens(json.dumps(json_schema))
+        raw_schema_toks = estimate_tokens(json.dumps(json_schema))
+        schema_reserve = estimate_gbnf_overhead_tokens(json_schema)
         est_total = est_in + schema_reserve + num_predict
         if est_total > budget.context_length:
             return {
@@ -1203,6 +1217,7 @@ class OllamaModelManager:
                 ),
                 "estimated_input_tokens": est_in,
                 "estimated_schema_tokens": schema_reserve,
+                "estimated_raw_schema_tokens": raw_schema_toks,
                 "estimated_total_tokens": est_total,
                 "prompt_truncated_warning": True,
                 "model_id": target_model,
